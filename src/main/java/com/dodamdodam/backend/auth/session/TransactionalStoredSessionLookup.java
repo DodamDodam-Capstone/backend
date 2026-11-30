@@ -1,6 +1,7 @@
 package com.dodamdodam.backend.auth.session;
 
 import java.sql.Connection;
+import org.jspecify.annotations.NullMarked;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
@@ -25,8 +26,9 @@ public class TransactionalStoredSessionLookup {
     private final JdbcIndexedSessionRepository reader;
     private final JdbcTemplate jdbc;
 
-    /** 주 저장소와 같은 변환 서비스 우선순위·ClassLoader·정렬된 customizer를 적용한다. */
+    /** 주 저장소와 설정을 맞추며 선택적 변환 Bean의 부재는 기본 직렬화로 처리한다. */
     public TransactionalStoredSessionLookup(JdbcTemplate jdbc, ConfigurableBeanFactory beans,
+            @SuppressWarnings("SpringJavaInjectionPointsAutowiringInspection")
             @Qualifier("springSessionConversionService") ObjectProvider<ConversionService> sessionConversion,
             @Qualifier("conversionService") ObjectProvider<ConversionService> generalConversion,
             ObjectProvider<SessionRepositoryCustomizer<JdbcIndexedSessionRepository>> customizers) {
@@ -34,6 +36,7 @@ public class TransactionalStoredSessionLookup {
         reader = new JdbcIndexedSessionRepository(jdbc, TransactionOperations.withoutTransaction()) {
             /** 만료는 조회 실패로만 반환하며 물리 삭제는 원래 Spring Session 저장소에 맡긴다. */
             @Override
+            @NullMarked
             public void deleteById(String sessionId) {
                 // 업무 롤백 여부가 프레임워크 세션 정리의 커밋을 결정하지 않게 한다.
             }

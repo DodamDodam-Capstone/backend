@@ -2,6 +2,7 @@ package com.dodamdodam.backend.home.api;
 
 import com.dodamdodam.backend.TestcontainersConfiguration;
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
+import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.zaxxer.hikari.HikariDataSource;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.conversation.application.AllowedTextPolicy;
@@ -12,6 +13,8 @@ import com.dodamdodam.backend.conversation.application.TurnAcceptanceService.Acc
 import com.dodamdodam.backend.conversation.application.TurnResultService;
 import com.dodamdodam.backend.conversation.domain.TextVisibility;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
+import com.dodamdodam.backend.conversation.infrastructure.ConversationClosureRepository;
+import com.dodamdodam.backend.home.dto.ChildHome;
 import com.jayway.jsonpath.JsonPath;
 import jakarta.servlet.http.Cookie;
 import java.net.URI;
@@ -31,6 +34,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.time.temporal.ChronoUnit;
 import java.util.function.Consumer;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -101,6 +106,8 @@ class ChildHomeContractTests {
     @Autowired private HikariDataSource dataSource;
     @LocalServerPort private int port;
     @MockitoSpyBean private ConversationRepository conversations;
+    @MockitoSpyBean private ConversationClosureRepository expiration;
+    @MockitoSpyBean private AuthenticatedSessionService authentication;
     private HttpClient client;
 
     @BeforeEach
@@ -832,6 +839,175 @@ class ChildHomeContractTests {
         assertThat(businessRows()).isEqualTo(before);
     }
 
+    /** 초기 만료 시점보다 늦은 최종 시각까지의 만료를 두 HTTP 조회 경로에서 검사한다. */
+    @ParameterizedTest
+    @CsvSource({"false,true,-1", "false,true,0", "false,true,1", "true,true,-1", "true,true,0", "true,true,1",
+            "false,false,0", "true,false,0"})
+    void finalHomeTimeAlsoDeterminesActiveTurnExpiration(boolean recheck, boolean linked, long microseconds) throws Exception {
+        var deadline = NOW.plusNanos(123_456_000);
+        var fixture = prepareFinalTimeFixture(false, deadline);
+        if (!linked) {
+            jdbc.update("DELETE FROM conversation_session_links WHERE conversation_id = ?", fixture.conversation());
+        }
+        var terminalBefore = terminalRows(fixture.conversation());
+        var expectedAt = deadline.plusNanos(microseconds * 1_000);
+        Runnable advance = () -> doReturn(fixture.initialAt(), fixture.initialAt(), expectedAt).when(conversations).currentTime();
+        if (!recheck) {
+            advance.run();
+        }
+        var response = racedHome(fixture.browser(), fixture.child(), () -> {
+            if (recheck) {
+                advance.run();
+            } else {
+                assertExpirationAt(fixture, expectedAt);
+            }
+        });
+
+        assertOk(response);
+        assertExpirationAt(fixture, expectedAt);
+        assertThat(conversation(fixture.conversation())).containsEntry("status", "ACTIVE").containsEntry("ended_at", null);
+        assertThat(object(response, "$.data")).containsEntry("activeConversationId", linked ? fixture.conversation().toString() : null);
+        assertThat(terminalRows(fixture.conversation()).stream().filter(row -> !row.get("id").equals(fixture.pending().turn().turnId())).toList())
+                .isEqualTo(terminalBefore);
+        assertThat(OffsetDateTime.parse(JsonPath.read(response.body(), "$.data.availability.serverTime")))
+                .isEqualTo(expectedAt.truncatedTo(ChronoUnit.SECONDS));
+    }
+
+    /** 실제 발화·연결 잠금 대기 중 deadline 또는 자정에 도달시킨다. */
+    @ParameterizedTest
+    @CsvSource({"false,TURN,ACTIVE,DEADLINE", "true,TURN,ACTIVE,DEADLINE",
+            "false,LINK,ACTIVE,DEADLINE", "true,LINK,ACTIVE,DEADLINE",
+            "false,TURN,CLOSING,DEADLINE", "true,TURN,CLOSING,DEADLINE",
+            "false,LINK,ACTIVE,MIDNIGHT", "true,LINK,ACTIVE,MIDNIGHT"})
+    void lockWaitExpirationUsesTheSameHomeCutoff(boolean recheck, String lock, String state, String boundary) throws Exception {
+        var deadline = boundary.equals("MIDNIGHT") ? MIDNIGHT : NOW.plusNanos(123_456_000);
+        var fixture = prepareFinalTimeFixture(state.equals("CLOSING"), deadline);
+        var pause = recheck ? responseGate.pauseNext() : null;
+        var pending = new AtomicReference<CompletableFuture<HttpResponse<String>>>();
+        try {
+            if (pause != null) {
+                pending.set(client.sendAsync(homeRequest(fixture.browser(), fixture.child()), HttpResponse.BodyHandlers.ofString()));
+                assertThat(pause.ready.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+            new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+                lockHomeRow(fixture, lock, fixture.browser().contextId());
+                int blocker = Objects.requireNonNull(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                if (pause != null) {
+                    pause.resume.countDown();
+                } else {
+                    pending.set(client.sendAsync(homeRequest(fixture.browser(), fixture.child()), HttpResponse.BodyHandlers.ofString()));
+                }
+                awaitDatabaseWait(blocker);
+                now(deadline);
+            });
+            var response = Objects.requireNonNull(pending.get()).get(20, TimeUnit.SECONDS);
+            assertOk(response);
+            assertExpirationAt(fixture, deadline);
+            boolean ended = state.equals("CLOSING") || boundary.equals("MIDNIGHT");
+            assertThat(conversation(fixture.conversation())).containsEntry("status", ended ? "ENDED" : "ACTIVE");
+            assertThat(object(response, "$.data")).containsEntry("activeConversationId", ended ? null : fixture.conversation().toString());
+            assertAvailability(response, !boundary.equals("MIDNIGHT"), boundary.equals("MIDNIGHT") ? "OUTSIDE_SERVICE_HOURS" : null);
+            var settled = businessRows();
+            assertOk(home(fixture.browser(), fixture.child()));
+            assertThat(businessRows()).isEqualTo(settled);
+        } finally {
+            if (pause != null) {
+                pause.resume.countDown();
+            }
+        }
+    }
+
+    /** 마지막 인증 검사 중 경계를 지나도 정리와 맞춘 업무 판정 시각을 바꾸지 않는다. */
+    @ParameterizedTest
+    @CsvSource({"false,false,DEADLINE", "true,false,DEADLINE", "false,true,DEADLINE", "true,true,DEADLINE",
+            "false,false,MIDNIGHT", "true,false,MIDNIGHT", "false,true,MIDNIGHT", "true,true,MIDNIGHT"})
+    void finalAuthenticationDoesNotAdvanceTheBusinessCutoff(boolean recheck, boolean closing, String boundary) throws Exception {
+        var deadline = boundary.equals("MIDNIGHT") ? MIDNIGHT : NOW.plusNanos(123_456_000);
+        var fixture = prepareFinalTimeFixture(closing, deadline);
+        var armed = new AtomicBoolean(!recheck);
+        var settled = new AtomicBoolean();
+        var advanced = new AtomicBoolean();
+        new TransactionTemplate(transactions).executeWithoutResult(_ -> doAnswer(invocation -> {
+            var result = invocation.callRealMethod();
+            if (armed.get()) {
+                settled.set(true);
+            }
+            return result;
+        }).when(expiration).expireProcessing(any(), any()));
+        doAnswer(invocation -> {
+            var result = invocation.callRealMethod();
+            if (armed.get() && settled.compareAndSet(true, false)) {
+                advanced.set(true);
+                armed.set(false);
+                now(deadline.plusNanos(1_000));
+            }
+            return result;
+        }).when(authentication).requireCurrentStoredSession(any(), any());
+
+        var pause = responseGate.pauseNext();
+        var pending = client.sendAsync(homeRequest(fixture.browser(), fixture.child()), HttpResponse.BodyHandlers.ofString());
+        try {
+            assertThat(pause.ready.await(10, TimeUnit.SECONDS)).isTrue();
+            assertExpirationAt(fixture, fixture.initialAt());
+            if (recheck) {
+                armed.set(true);
+            } else {
+                assertThat(advanced.get()).isTrue();
+                assertThat(pause.home.get().availability().serverTime()).isEqualTo(fixture.initialAt().truncatedTo(ChronoUnit.SECONDS));
+                assertThat(pause.home.get().availability().serviceDate()).isEqualTo(fixture.initialAt().toLocalDate());
+                assertThat(pause.home.get().daysTogether()).isEqualTo(3);
+            }
+        } finally {
+            pause.resume.countDown();
+        }
+        var response = pending.get(20, TimeUnit.SECONDS);
+        assertOk(response);
+        assertThat(advanced.get()).isTrue();
+        if (recheck) {
+            assertExpirationAt(fixture, fixture.initialAt());
+            assertThat(OffsetDateTime.parse(JsonPath.read(response.body(), "$.data.availability.serverTime")))
+                    .isEqualTo(fixture.initialAt().truncatedTo(ChronoUnit.SECONDS));
+            assertThat(object(response, "$.data")).containsEntry("daysTogether", 3)
+                    .containsEntry("activeConversationId", closing ? null : fixture.conversation().toString());
+            assertAvailability(response, !closing, closing ? "CONVERSATION_CLOSING" : null);
+        }
+    }
+
+    /** 동시에 한 PROCESSING만 만들고 나머지 terminal 행은 보존 검증용으로 준비한다. */
+    private HomeRecheck prepareFinalTimeFixture(boolean closing, OffsetDateTime deadline) throws Exception {
+        var browser = authenticated();
+        var child = child(browser.accountId(), JOINED);
+        now(deadline.minusMinutes(4));
+        var conversation = start(browser, child);
+        terminal(browser, child, conversation, deadline.minusSeconds(150), true);
+        terminal(browser, child, conversation, deadline.minusSeconds(140), false);
+        var pending = accept(browser, child, conversation, deadline.minusSeconds(60));
+        assertThat(pending.processingDeadlineAt()).isEqualTo(deadline);
+        if (closing) {
+            end(browser, child, conversation, deadline.minusSeconds(10));
+        }
+        now(deadline.minusNanos(1_000));
+        return new HomeRecheck(browser, child, conversation, pending, deadline.minusNanos(1_000), deadline);
+    }
+
+    /** 응답의 초 정밀도 대신 내부 시각과 PostgreSQL 저장값으로 deadline 경계를 검증한다. */
+    private void assertExpirationAt(HomeRecheck fixture, OffsetDateTime cutoff) {
+        boolean expired = !cutoff.isBefore(fixture.pending().processingDeadlineAt());
+        assertThat(turn(fixture.pending().turn().turnId())).containsEntry("status", expired ? "FAILED" : "PROCESSING")
+                .containsEntry("error_code", expired ? "AI_TIMEOUT" : null);
+        assertThat(time("SELECT processing_deadline_at FROM conversation_turns WHERE id = ?", fixture.pending().turn().turnId()))
+                .isEqualTo(fixture.pending().processingDeadlineAt().toInstant());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM conversation_turns WHERE conversation_id = ? AND status = 'PROCESSING' AND processing_deadline_at <= ?",
+                Integer.class, fixture.conversation(), cutoff)).isZero();
+        if (expired) {
+            assertThat(time("SELECT completed_at FROM conversation_turns WHERE id = ?", fixture.pending().turn().turnId())).isEqualTo(cutoff.toInstant());
+        }
+    }
+
+    private List<Map<String, Object>> terminalRows(UUID conversation) {
+        return jdbc.queryForList("SELECT * FROM conversation_turns WHERE conversation_id = ? AND status <> 'PROCESSING' ORDER BY sequence", conversation);
+    }
+
     /** 최초 조회 전후와 재조회 경계를 분리하며 발화 기한은 실제 수락 서비스가 계산하게 한다. */
     private HomeRecheck prepareHomeRecheck(String boundary) throws Exception {
         var browser = authenticated();
@@ -1266,6 +1442,7 @@ class ChildHomeContractTests {
     static class Pause {
         final CountDownLatch ready = new CountDownLatch(1);
         final CountDownLatch resume = new CountDownLatch(1);
+        final AtomicReference<ChildHome> home = new AtomicReference<>();
     }
 
     /** 기존 대화 HTTP 테스트와 같은 응답 게이트이며 Home Controller에만 적용한다. */
@@ -1303,6 +1480,7 @@ class ChildHomeContractTests {
                 Class<? extends HttpMessageConverter<?>> converterType, ServerHttpRequest request, ServerHttpResponse response) {
             var pause = body instanceof Map<?, ?> data && data.containsKey("data") ? next.getAndSet(null) : null;
             if (pause != null) {
+                pause.home.set((ChildHome) ((Map<?, ?>) body).get("data"));
                 pause.ready.countDown();
                 try {
                     if (!pause.resume.await(15, TimeUnit.SECONDS)) {

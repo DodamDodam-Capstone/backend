@@ -6,6 +6,7 @@ import com.dodamdodam.backend.conversation.infrastructure.ConversationClosurePro
 import com.dodamdodam.backend.conversation.infrastructure.ConversationClosureRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationClosureRepository.ClosureState;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
+import java.time.OffsetDateTime;
 import java.util.UUID;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Service;
@@ -49,12 +50,12 @@ public class ConversationClosureCoordinator {
         recheckAuthentication.run();
         var checkedAt = clock.currentTime();
         if (state.status().equals("ENDED")) {
-            return new ClosureResult(state, false);
+            return new ClosureResult(state, false, checkedAt);
         }
         if (state.status().equals("ACTIVE")) {
             boolean midnight = !checkedAt.isBefore(state.scheduledEndAt());
             if (!midnight && trigger != Trigger.REQUEST_END) {
-                return new ClosureResult(state, false);
+                return new ClosureResult(state, false, checkedAt);
             }
             repository.beginClosing(conversationId, midnight ? state.scheduledEndAt() : checkedAt, midnight ? "MIDNIGHT" : "MANUAL");
             state = requireState(childId, conversationId);
@@ -62,9 +63,10 @@ public class ConversationClosureCoordinator {
 
         repository.lockProcessingTurns(conversationId);
         recheckAuthentication.run();
-        repository.expireProcessing(conversationId, clock.currentTime());
+        var expirationCheckedAt = clock.currentTime();
+        repository.expireProcessing(conversationId, expirationCheckedAt);
         if (repository.hasProcessing(conversationId)) {
-            return new ClosureResult(state, false);
+            return new ClosureResult(state, false, expirationCheckedAt);
         }
         repository.lockLinks(conversationId);
         recheckAuthentication.run();
@@ -72,7 +74,7 @@ public class ConversationClosureCoordinator {
         var summaryDeadline = repository.hasSummaryInput(conversationId) ? endedAt.plus(properties.summaryProcessingTimeout()) : null;
         repository.finishClosing(conversationId, endedAt, summaryDeadline);
         repository.grantRecovery(childId, conversationId, state.endRequestedAt(), endedAt);
-        return new ClosureResult(requireState(childId, conversationId), true);
+        return new ClosureResult(requireState(childId, conversationId), true, endedAt);
     }
 
     /** 미존재·다른 자녀의 대화는 같은 404로 처리하고 부모-자식 관계가 없는 상태는 반환하지 않는다. */
@@ -83,6 +85,6 @@ public class ConversationClosureCoordinator {
     /** 자동 관측과 명시적 종료 요청을 구분하며 해당 API나 worker 자체를 구현하지 않는다. */
     public enum Trigger { OBSERVE, REQUEST_END }
 
-    /** endedNow는 최초 전이 실행자 표시이며 요약 AI 실행·성공을 의미하지 않는다. */
-    public record ClosureResult(ClosureState state, boolean endedNow) { }
+    /** checkedAt은 반환 상태의 업무 판정 시각이며 endedNow는 기존 최초 종료 전이 실행자 표시다. */
+    public record ClosureResult(ClosureState state, boolean endedNow, OffsetDateTime checkedAt) { }
 }
