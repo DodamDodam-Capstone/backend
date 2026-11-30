@@ -8,6 +8,7 @@ import com.dodamdodam.backend.home.dto.ChildHome;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Map;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RestController;
@@ -31,9 +32,13 @@ public class ChildHomeController {
     @GetMapping("/api/v1/children/{childId}/home")
     public ResponseEntity<Map<String, ChildHome>> getHome(HttpServletRequest request, @PathVariable String childId) {
         var current = authentication.requireAuthenticatedSession(request);
+        var session = request.getSession(false);
+        if (session == null) {
+            throw new InsufficientAuthenticationException("로그인이 필요합니다.");
+        }
         var parsedChildId = StartConversationRequest.parseChildId(childId);
         children.requireChildAccess(current.accountId(), parsedChildId);
-        var home = homes.getHome(current, parsedChildId);
+        var home = homes.getHome(current, parsedChildId, session.getId());
         ChildHomeResponseFilter.protect(request, current, parsedChildId);
         return ResponseEntity.ok(Map.of("data", home));
     }

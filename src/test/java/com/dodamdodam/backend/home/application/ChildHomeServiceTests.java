@@ -1,6 +1,7 @@
 package com.dodamdodam.backend.home.application;
 
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
+import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.child.application.ChildService;
 import com.dodamdodam.backend.child.dto.ChildContext;
@@ -34,6 +35,7 @@ import org.springframework.transaction.interceptor.TransactionInterceptor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
@@ -60,7 +62,9 @@ class ChildHomeServiceTests {
     private final ConversationRepository conversations = mock(ConversationRepository.class);
     private final ConversationClosureRepository expiration = mock(ConversationClosureRepository.class);
     private final ConversationClosureCoordinator closure = mock(ConversationClosureCoordinator.class);
-    private final ChildHomeService service = new ChildHomeService(security, children, conversations, expiration, closure);
+    private static final String SESSION_ID = UUID.randomUUID().toString();
+    private final AuthenticatedSessionService authentication = mock(AuthenticatedSessionService.class);
+    private final ChildHomeService service = new ChildHomeService(security, children, conversations, expiration, closure, authentication);
 
     @BeforeEach
     void prepare() {
@@ -81,7 +85,7 @@ class ChildHomeServiceTests {
 
     @Test
     void mapsTheOwnedChildThroughTheExistingDtoFactory() {
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.child().childId()).isEqualTo(CHILD);
         assertThat(home.child().name()).isEqualTo("가나");
@@ -101,7 +105,7 @@ class ChildHomeServiceTests {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenReturn(true);
 
-        service.getHome(SESSION, CHILD);
+        service.getHome(SESSION, CHILD, SESSION_ID);
 
         var order = inOrder(security, children, conversations, expiration);
         order.verify(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
@@ -123,7 +127,7 @@ class ChildHomeServiceTests {
         var denied = new InsufficientAuthenticationException("로그인이 필요합니다.");
         doThrow(denied).when(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
 
-        assertThatThrownBy(() -> service.getHome(SESSION, CHILD)).isSameAs(denied);
+        assertThatThrownBy(() -> service.getHome(SESSION, CHILD, SESSION_ID)).isSameAs(denied);
 
         verifyNoInteractions(children, conversations, expiration, closure);
     }
@@ -133,7 +137,7 @@ class ChildHomeServiceTests {
         var denied = ChildException.notFound();
         doThrow(denied).when(children).requireChildAccessForUpdate(SESSION.accountId(), CHILD);
 
-        assertThatThrownBy(() -> service.getHome(SESSION, CHILD)).isSameAs(denied);
+        assertThatThrownBy(() -> service.getHome(SESSION, CHILD, SESSION_ID)).isSameAs(denied);
 
         verify(children, never()).getChildContext(any());
         verifyNoInteractions(conversations, expiration, closure);
@@ -145,7 +149,7 @@ class ChildHomeServiceTests {
         doNothing().doThrow(new InsufficientAuthenticationException("로그인이 필요합니다."))
                 .when(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
 
-        assertThatThrownBy(() -> service.getHome(SESSION, CHILD)).isInstanceOf(InsufficientAuthenticationException.class);
+        assertThatThrownBy(() -> service.getHome(SESSION, CHILD, SESSION_ID)).isInstanceOf(InsufficientAuthenticationException.class);
 
         verifyNoInteractions(expiration, closure);
         verify(conversations, never()).hasLinkForUpdate(any(), any());
@@ -157,7 +161,7 @@ class ChildHomeServiceTests {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenReturn(linked);
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.activeConversationId()).isEqualTo(linked ? CONVERSATION : null);
         assertThat(home.availability().canEnter()).isTrue();
@@ -175,7 +179,7 @@ class ChildHomeServiceTests {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenReturn(true);
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.activeConversationId()).isEqualTo(CONVERSATION);
         assertThat(home.availability().serverTime()).isEqualTo(OffsetDateTime.parse("2026-10-03T08:00:00+09:00"));
@@ -187,7 +191,7 @@ class ChildHomeServiceTests {
                 NOW.toLocalDate().plusDays(1), MIDNIGHT.plusDays(1));
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(future));
 
-        assertThat(service.getHome(SESSION, CHILD).activeConversationId()).isNull();
+        assertThat(service.getHome(SESSION, CHILD, SESSION_ID).activeConversationId()).isNull();
 
         verify(conversations, never()).hasLinkForUpdate(any(), any());
     }
@@ -196,12 +200,12 @@ class ChildHomeServiceTests {
     void keepsClosingWhenTheCoordinatorStillFindsPendingWorkWithoutExpiringTwice() {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(closing()));
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.availability().canEnter()).isFalse();
         assertThat(home.availability().reason()).isEqualTo("CONVERSATION_CLOSING");
         assertThat(home.activeConversationId()).isNull();
-        verify(closure).reconcile(SESSION.accountId(), CHILD, CONVERSATION, Trigger.OBSERVE);
+        verify(closure).reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class));
         verifyNoMoreInteractions(closure);
         verifyNoInteractions(expiration);
         verify(conversations, never()).hasLinkForUpdate(any(), any());
@@ -211,19 +215,19 @@ class ChildHomeServiceTests {
     void reloadsAfterTheCoordinatorFinishesClosingInsteadOfInferringCompletion() {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(closing())).thenReturn(Optional.empty());
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.availability().canEnter()).isTrue();
         assertThat(home.availability().reason()).isNull();
         assertThat(home.activeConversationId()).isNull();
-        verify(closure).reconcile(SESSION.accountId(), CHILD, CONVERSATION, Trigger.OBSERVE);
+        verify(closure).reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class));
         verifyNoInteractions(expiration);
     }
 
     @Test
     void endedRecordsExcludedByTheUnendedQueryDoNotBlockEntry() {
         // 기존 SQL은 ACTIVE/CLOSING만 반환하므로 ENDED만 남은 경우 조회 결과는 비어 있다.
-        assertThat(service.getHome(SESSION, CHILD).availability().canEnter()).isTrue();
+        assertThat(service.getHome(SESSION, CHILD, SESSION_ID).availability().canEnter()).isTrue();
 
         verifyNoInteractions(expiration, closure);
         verify(conversations, never()).findRequestForUpdate(any(), any());
@@ -236,13 +240,13 @@ class ChildHomeServiceTests {
         when(conversations.currentTime()).thenReturn(OffsetDateTime.parse("2026-10-03T" + time + "+09:00"));
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(closing()));
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.availability().reason()).isEqualTo("OUTSIDE_SERVICE_HOURS");
         assertThat(home.availability().canEnter()).isFalse();
         assertThat(home.availability().nextOpensAt()).isEqualTo(OffsetDateTime.parse("2026-10-03T08:00:00+09:00"));
         assertThat(home.activeConversationId()).isNull();
-        verify(closure).reconcile(SESSION.accountId(), CHILD, CONVERSATION, Trigger.OBSERVE);
+        verify(closure).reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class));
         verifyNoInteractions(expiration);
         verify(conversations, never()).hasLinkForUpdate(any(), any());
     }
@@ -255,12 +259,12 @@ class ChildHomeServiceTests {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(previous))
                 .thenReturn(stillClosing ? Optional.of(closing()) : Optional.empty());
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.availability().canEnter()).isEqualTo(!stillClosing);
         assertThat(home.availability().reason()).isEqualTo(stillClosing ? "CONVERSATION_CLOSING" : null);
         assertThat(home.activeConversationId()).isNull();
-        verify(closure).reconcile(SESSION.accountId(), CHILD, CONVERSATION, Trigger.OBSERVE);
+        verify(closure).reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class));
         verifyNoMoreInteractions(closure);
         verifyNoInteractions(expiration);
     }
@@ -271,13 +275,13 @@ class ChildHomeServiceTests {
         when(conversations.currentTime()).thenReturn(before, MIDNIGHT);
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active())).thenReturn(Optional.of(closing()));
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.availability().reason()).isEqualTo("OUTSIDE_SERVICE_HOURS");
         assertThat(home.activeConversationId()).isNull();
         verify(expiration).lockProcessingTurns(CONVERSATION);
         verify(expiration, never()).expireProcessing(any(), any());
-        verify(closure).reconcile(SESSION.accountId(), CHILD, CONVERSATION, Trigger.OBSERVE);
+        verify(closure).reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class));
         verify(conversations, never()).hasLinkForUpdate(any(), any());
     }
 
@@ -289,7 +293,7 @@ class ChildHomeServiceTests {
                 .thenReturn(Optional.of(active())).thenReturn(Optional.of(active())).thenReturn(Optional.of(closing()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenReturn(true);
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.availability().serverTime()).isEqualTo(MIDNIGHT);
         assertThat(home.availability().reason()).isEqualTo("OUTSIDE_SERVICE_HOURS");
@@ -298,7 +302,7 @@ class ChildHomeServiceTests {
         order.verify(expiration).lockProcessingTurns(CONVERSATION);
         order.verify(expiration).expireProcessing(CONVERSATION, before);
         order.verify(conversations).hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION);
-        order.verify(closure).reconcile(SESSION.accountId(), CHILD, CONVERSATION, Trigger.OBSERVE);
+        order.verify(closure).reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class));
         verifyNoMoreInteractions(closure);
     }
 
@@ -308,7 +312,7 @@ class ChildHomeServiceTests {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenReturn(true);
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.availability().serviceDate()).isEqualTo(LocalDate.of(2026, 10, 2));
         assertThat(home.activeConversationId()).isNull();
@@ -329,7 +333,7 @@ class ChildHomeServiceTests {
             return true;
         });
 
-        assertThatThrownBy(() -> service.getHome(SESSION, CHILD)).isInstanceOf(InsufficientAuthenticationException.class);
+        assertThatThrownBy(() -> service.getHome(SESSION, CHILD, SESSION_ID)).isInstanceOf(InsufficientAuthenticationException.class);
     }
 
     @Test
@@ -337,7 +341,7 @@ class ChildHomeServiceTests {
         when(conversations.currentTime()).thenReturn(OffsetDateTime.parse("2026-10-03T07:59:59+09:00"),
                 OffsetDateTime.parse("2026-10-03T08:00:00+09:00"));
 
-        var home = service.getHome(SESSION, CHILD);
+        var home = service.getHome(SESSION, CHILD, SESSION_ID);
 
         assertThat(home.availability().canEnter()).isTrue();
         assertThat(home.availability().serverTime()).isEqualTo(OffsetDateTime.parse("2026-10-03T08:00:00+09:00"));
@@ -347,9 +351,9 @@ class ChildHomeServiceTests {
     void propagatesCoordinatorStorageFailureWithoutReadingALinkOrMakingADto() {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(closing()));
         var failure = new ConversationException(new IllegalStateException("합성 저장 실패"));
-        when(closure.reconcile(SESSION.accountId(), CHILD, CONVERSATION, Trigger.OBSERVE)).thenThrow(failure);
+        when(closure.reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class))).thenThrow(failure);
 
-        assertThatThrownBy(() -> service.getHome(SESSION, CHILD)).isSameAs(failure);
+        assertThatThrownBy(() -> service.getHome(SESSION, CHILD, SESSION_ID)).isSameAs(failure);
 
         verifyNoInteractions(expiration);
         verify(conversations, never()).hasLinkForUpdate(any(), any());
@@ -361,7 +365,7 @@ class ChildHomeServiceTests {
         var status = mock(TransactionStatus.class);
         when(transactions.getTransaction(any())).thenReturn(status);
 
-        transactional(transactions).getHome(SESSION, CHILD);
+        transactional(transactions).getHome(SESSION, CHILD, SESSION_ID);
 
         var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
         verify(transactions).getTransaction(definition.capture());
@@ -384,12 +388,12 @@ class ChildHomeServiceTests {
             }
             return null;
         }).when(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
-        when(closure.reconcile(SESSION.accountId(), CHILD, CONVERSATION, Trigger.OBSERVE)).thenAnswer(_ -> {
+        when(closure.reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class))).thenAnswer(_ -> {
             invalid.set(true);
             return null;
         });
 
-        assertThatThrownBy(() -> transactional(transactions).getHome(SESSION, CHILD))
+        assertThatThrownBy(() -> transactional(transactions).getHome(SESSION, CHILD, SESSION_ID))
                 .isInstanceOf(InsufficientAuthenticationException.class);
 
         verify(transactions).rollback(status);

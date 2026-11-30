@@ -2,6 +2,7 @@ package com.dodamdodam.backend.home.api;
 
 import com.dodamdodam.backend.TestcontainersConfiguration;
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
+import com.zaxxer.hikari.HikariDataSource;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.conversation.application.AllowedTextPolicy;
 import com.dodamdodam.backend.conversation.application.ConversationClosureCoordinator;
@@ -26,6 +27,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
+import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -71,6 +74,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.ArgumentMatchers.any;
 
 /** PostgreSQL·업무 인증·Spring Session·실제 HTTP는 그대로 실행하고 대화 판정 시각만 고정한다. */
 @Import({TestcontainersConfiguration.class, ChildHomeContractTests.ResponseGate.class})
@@ -88,11 +93,12 @@ class ChildHomeContractTests {
     @Autowired private JdbcIndexedSessionRepository sessions;
     @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
     @Autowired private SessionSecurityRepository security;
-    @Autowired private ConversationClosureCoordinator closure;
+    @MockitoSpyBean private ConversationClosureCoordinator closure;
     @Autowired private TurnAcceptanceService acceptance;
     @Autowired private TurnResultService results;
     @Autowired private PlatformTransactionManager transactions;
     @Autowired private ResponseGate responseGate;
+    @Autowired private HikariDataSource dataSource;
     @LocalServerPort private int port;
     @MockitoSpyBean private ConversationRepository conversations;
     private HttpClient client;
@@ -843,6 +849,175 @@ class ChildHomeContractTests {
         var recheckAt = boundary.equals("DEADLINE") ? pending.processingDeadlineAt().plusNanos(1_000) : MIDNIGHT;
         now(initialAt);
         return new HomeRecheck(browser, child, conversation, pending, initialAt, recheckAt);
+    }
+
+    /** 최초 조회와 재조회 모두 실제 행 잠금 대기 중 저장 세션만 무효화한다. */
+    @ParameterizedTest
+    @CsvSource({
+            "false,ACCOUNT,DEADLINE,DELETED", "false,CONTEXT,DEADLINE,DELETED",
+            "false,CHILD,DEADLINE,DELETED", "false,CONVERSATION,MIDNIGHT,DELETED",
+            "false,TURN,DEADLINE,DELETED", "false,LINK,DEADLINE,DELETED",
+            "true,ACCOUNT,DEADLINE,DELETED", "true,CONTEXT,MIDNIGHT,DELETED",
+            "true,CHILD,DEADLINE,DELETED", "true,CONVERSATION,MIDNIGHT,DELETED",
+            "true,TURN,DEADLINE,DELETED", "true,LINK,DEADLINE,DELETED",
+            "true,CLOSURE_TURN,MIDNIGHT,DELETED", "true,CLOSURE_LINK,MIDNIGHT,DELETED",
+            "false,TURN,MIDNIGHT,EXPIRED", "true,CLOSURE_LINK,MIDNIGHT,EXPIRED",
+            "true,CLOSURE_LINK,MIDNIGHT,REPLACED", "true,CLOSURE_LINK,MIDNIGHT,STORE_FAILED",
+            "true,ACCOUNT,MIDNIGHT_ALREADY_EXPIRED,DELETED",
+            "true,TURN,DEADLINE,VALID", "true,CLOSURE_LINK,MIDNIGHT,VALID"})
+    void storedSessionIsRecheckedAfterActualBusinessLockWait(boolean recheck, String lock, String boundary,
+            String invalidation) throws Exception {
+        var fixture = prepareHomeRecheck(boundary);
+        // 교체할 문맥 생성은 Home의 계정 잠금을 얻기 전에 끝낸다.
+        var replacement = invalidation.equals("REPLACED") ? security.createLoginContext(fixture.browser().accountId(), null) : null;
+        UUID lockedContext = fixture.browser().contextId();
+        if (lock.equals("CLOSURE_LINK")) {
+            lockedContext = security.createLoginContext(fixture.browser().accountId(), null).securityContextId();
+            jdbc.update("INSERT INTO conversation_session_links (session_security_id, conversation_id, bound_at) VALUES (?, ?, ?)",
+                    lockedContext, fixture.conversation(), fixture.initialAt().minusSeconds(10));
+        }
+        var pause = recheck ? responseGate.pauseNext() : null;
+        var pending = new AtomicReference<CompletableFuture<HttpResponse<String>>>();
+        var beforeRequest = businessRows();
+        Map<String, List<Map<String, Object>>> afterInitial;
+        HttpResponse<String> response;
+        try {
+            if (pause != null) {
+                pending.set(client.sendAsync(homeRequest(fixture.browser(), fixture.child()), HttpResponse.BodyHandlers.ofString()));
+                assertThat(pause.ready.await(10, TimeUnit.SECONDS)).isTrue();
+            }
+            afterInitial = businessRows();
+            if (boundary.equals("MIDNIGHT_ALREADY_EXPIRED")) {
+                assertThat(afterInitial.get("turns")).isNotEqualTo(beforeRequest.get("turns"));
+            }
+            var context = lockedContext;
+            new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+                lockHomeRow(fixture, lock, context);
+                int blocker = Objects.requireNonNull(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                // 조정기 내부 또는 연결 대기에 진입할 때는 그 앞의 정리도 실제 실행시킨다.
+                if (lock.startsWith("CLOSURE_") || lock.equals("LINK")) {
+                    now(fixture.recheckAt());
+                }
+                if (pause != null) {
+                    pause.resume.countDown();
+                } else {
+                    pending.set(client.sendAsync(homeRequest(fixture.browser(), fixture.child()), HttpResponse.BodyHandlers.ofString()));
+                }
+                awaitDatabaseWait(blocker);
+                if (invalidation.equals("STORE_FAILED")) {
+                    // 같은 Tx의 테이블 읽기 잠금과 DDL을 충돌시키지 않고 실제 역직렬화 장애를 만든다.
+                    jdbc.update("""
+                            UPDATE SPRING_SESSION_ATTRIBUTES SET ATTRIBUTE_BYTES = decode('00', 'hex')
+                            WHERE SESSION_PRIMARY_ID = (SELECT PRIMARY_ID FROM SPRING_SESSION WHERE SESSION_ID = ?)
+                              AND ATTRIBUTE_NAME = 'SPRING_SECURITY_CONTEXT'
+                            """, fixture.browser().sessionId());
+                } else if (replacement != null) {
+                    // 이미 준비한 문맥으로 저장 속성만 바꾸며 업무 문맥은 폐기하지 않는다.
+                    Session stored = sessions.findById(fixture.browser().sessionId());
+                    assertThat(stored).isNotNull();
+                    stored.setAttribute("securityContextId", replacement.securityContextId());
+                } else if (!invalidation.equals("VALID")) {
+                    invalidateStoredSession(fixture.browser(), invalidation);
+                }
+                assertThat(security.isCurrentContext(fixture.browser().accountId(), fixture.browser().contextId())).isTrue();
+                now(fixture.recheckAt());
+            });
+            response = Objects.requireNonNull(pending.get()).get(20, TimeUnit.SECONDS);
+        } finally {
+            if (pause != null) {
+                pause.resume.countDown();
+            }
+        }
+        if (invalidation.equals("VALID")) {
+            assertOk(response);
+            assertThat(turn(fixture.pending().turn().turnId())).containsEntry("status", "FAILED");
+            assertThat(conversation(fixture.conversation())).containsEntry("status", boundary.equals("MIDNIGHT") ? "ENDED" : "ACTIVE");
+        } else {
+            assertError(response, invalidation.equals("STORE_FAILED") ? 503 : 401,
+                    invalidation.equals("STORE_FAILED") ? "AUTH_STATE_UNAVAILABLE" : "AUTHENTICATION_REQUIRED");
+            assertNoRenewalCookie(response);
+            assertThat(response.body()).doesNotContain(fixture.browser().sessionId(), fixture.conversation().toString());
+            assertThat(businessRows()).isEqualTo(afterInitial);
+        }
+    }
+
+    /** 대상 행을 테스트 측에서 먼저 보유하여 HTTP 처리의 실제 잠금 대기를 만든다. */
+    private void lockHomeRow(HomeRecheck fixture, String lock, UUID context) {
+        String sql = switch (lock) {
+            case "ACCOUNT" -> "SELECT id FROM accounts WHERE id = ? FOR UPDATE";
+            case "CONTEXT" -> "SELECT id FROM session_security WHERE id = ? FOR UPDATE";
+            case "CHILD" -> "SELECT id FROM children WHERE id = ? FOR UPDATE";
+            case "CONVERSATION" -> "SELECT id FROM conversations WHERE id = ? FOR UPDATE";
+            case "TURN", "CLOSURE_TURN" -> "SELECT id FROM conversation_turns WHERE id = ? FOR UPDATE";
+            case "LINK", "CLOSURE_LINK" -> "SELECT session_security_id FROM conversation_session_links WHERE session_security_id = ? FOR UPDATE";
+            default -> throw new IllegalArgumentException("Unknown lock fixture");
+        };
+        UUID id = switch (lock) {
+            case "ACCOUNT" -> fixture.browser().accountId();
+            case "CONTEXT" -> fixture.browser().contextId();
+            case "CHILD" -> fixture.child();
+            case "CONVERSATION" -> fixture.conversation();
+            case "TURN", "CLOSURE_TURN" -> fixture.pending().turn().turnId();
+            default -> context;
+        };
+        assertThat(jdbc.queryForList(sql, UUID.class, id)).hasSize(1);
+    }
+
+    /** 풀의 모든 커넥션을 보유한 Home 요청도 검증용 추가 대여 없이 완료해야 한다. */
+    @Test
+    void concurrentHomeTransactionsValidateSessionsWithTheEntirePoolOccupied() throws Exception {
+        int count = dataSource.getMaximumPoolSize();
+        var requests = new ArrayList<HttpRequest>();
+        for (int index = 0; index < count; index++) {
+            var browser = authenticated();
+            requests.add(homeRequest(browser, child(browser.accountId(), JOINED)));
+        }
+        var ready = new CountDownLatch(count);
+        var resume = new CountDownLatch(1);
+        // MANDATORY 메서드의 spy 설정도 실제 프록시의 Tx 전제 안에서 수행한다.
+        new TransactionTemplate(transactions).executeWithoutResult(_ -> doAnswer(invocation -> {
+            var result = invocation.callRealMethod();
+            ready.countDown();
+            if (!resume.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("동시 Home 업무 트랜잭션 대기가 끝나지 않았습니다.");
+            }
+            return result;
+        }).when(conversations).findUnendedForUpdate(any()));
+        var pending = requests.stream().map(request -> client.sendAsync(request, HttpResponse.BodyHandlers.ofString())).toList();
+        try {
+            assertThat(ready.await(10, TimeUnit.SECONDS)).as("모든 풀 커넥션을 Home 업무 Tx가 보유").isTrue();
+            assertThat(dataSource.getHikariPoolMXBean().getActiveConnections()).isEqualTo(count);
+        } finally {
+            resume.countDown();
+        }
+        for (var response : pending) {
+            assertOk(response.get(20, TimeUnit.SECONDS));
+        }
+        assertCounts(0, 0, 0);
+    }
+
+    /** 조정기의 종료·복구 기록 이후 실패도 Home의 같은 Tx 전체를 되돌린다. */
+    @Test
+    void finalStoredSessionFailureRollsBackCompletedClosureAndRecoveryButNotNativeDeletion() throws Exception {
+        var fixture = prepareHomeRecheck("MIDNIGHT");
+        var snapshot = new AtomicReference<Map<String, List<Map<String, Object>>>>();
+        doAnswer(invocation -> {
+            var result = invocation.callRealMethod();
+            assertThat(conversation(fixture.conversation())).containsEntry("status", "ENDED");
+            assertThat(link(fixture.browser(), fixture.conversation()).get("end_recovery_until")).isNotNull();
+            sessions.deleteById(fixture.browser().sessionId());
+            return result;
+        }).when(closure).reconcile(any(), any(), any(), any(), any(Runnable.class));
+        var response = racedHome(fixture.browser(), fixture.child(), () -> {
+            snapshot.set(businessRows());
+            now(MIDNIGHT);
+        });
+
+        assertError(response, 401, "AUTHENTICATION_REQUIRED");
+        assertNoRenewalCookie(response);
+        assertThat(businessRows()).isEqualTo(snapshot.get());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM SPRING_SESSION WHERE SESSION_ID = ?",
+                Integer.class, fixture.browser().sessionId())).isZero();
     }
 
     /** 요청 캐시의 문맥을 유효하게 둔 채 JDBC 저장 세션만 삭제·만료·교체한다. */

@@ -70,6 +70,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.calls;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -127,7 +129,7 @@ class ChildHomeControllerTests {
         when(children.requireChildAccess(CURRENT.accountId(), CHILD)).thenReturn(new ChildView(CHILD,
                 CHILD_CONTEXT.name(), CHILD_CONTEXT.nickname(), CHILD_CONTEXT.birthDate(), ChildView.Gender.FEMALE,
                 CHILD_CONTEXT.interests(), CHILD_CONTEXT.characterId(), CHILD_CONTEXT.createdAt()));
-        when(homes.getHome(CURRENT, CHILD)).thenReturn(ChildHome.from(CHILD_CONTEXT, NOW, ACTIVE, false));
+        when(homes.getHome(eq(CURRENT), eq(CHILD), anyString())).thenReturn(ChildHome.from(CHILD_CONTEXT, NOW, ACTIVE, false));
     }
 
     @Test
@@ -169,9 +171,9 @@ class ChildHomeControllerTests {
         // 처음의 Security·Controller 검증과 응답 필터의 후속 검증을 구분한다.
         order.verify(authentication, calls(2)).requireAuthenticatedSession(any());
         order.verify(children).requireChildAccess(CURRENT.accountId(), CHILD);
-        order.verify(homes, calls(1)).getHome(CURRENT, CHILD);
+        order.verify(homes, calls(1)).getHome(eq(CURRENT), eq(CHILD), anyString());
         order.verify(authentication).requireAuthenticatedSession(any());
-        order.verify(homes).getHome(CURRENT, CHILD);
+        order.verify(homes).getHome(eq(CURRENT), eq(CHILD), anyString());
     }
 
     @Test
@@ -190,7 +192,7 @@ class ChildHomeControllerTests {
     void replacesTheMvcBodyAfterTheControllerSnapshotBecomesStale(String change) throws Exception {
         var latest = ChildHome.from(CHILD_CONTEXT, change.equals("MIDNIGHT") ? NOW.plusDays(1).withHour(0) : NOW,
                 null, change.equals("CLOSING"));
-        responseGate.afterHome(() -> when(homes.getHome(CURRENT, CHILD)).thenReturn(latest));
+        responseGate.afterHome(() -> when(homes.getHome(eq(CURRENT), eq(CHILD), anyString())).thenReturn(latest));
 
         var response = mvc.perform(get(path(CHILD.toString())).session(browser())
                         .header("Origin", "http://localhost:5173"))
@@ -235,13 +237,13 @@ class ChildHomeControllerTests {
         if (response.getHeader("Content-Length") != null) {
             assertThat(response.getContentLength()).isEqualTo(response.getContentAsByteArray().length);
         }
-        verify(homes).getHome(CURRENT, CHILD);
+        verify(homes).getHome(eq(CURRENT), eq(CHILD), anyString());
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"2026-10-03T00:00:00+09:00", "2026-10-03T07:59:59+09:00"})
     void outsideServiceHoursStillReturn200(String time) throws Exception {
-        when(homes.getHome(CURRENT, CHILD)).thenReturn(ChildHome.from(CHILD_CONTEXT, OffsetDateTime.parse(time), ACTIVE, true));
+        when(homes.getHome(eq(CURRENT), eq(CHILD), anyString())).thenReturn(ChildHome.from(CHILD_CONTEXT, OffsetDateTime.parse(time), ACTIVE, true));
 
         var response = mvc.perform(get(path(CHILD.toString())).session(browser()))
                 .andExpect(status().isOk()).andReturn().getResponse();
@@ -256,7 +258,7 @@ class ChildHomeControllerTests {
 
     @Test
     void closingStillReturns200WithAnExplicitNullActiveId() throws Exception {
-        when(homes.getHome(CURRENT, CHILD)).thenReturn(ChildHome.from(CHILD_CONTEXT, NOW, ACTIVE, true));
+        when(homes.getHome(eq(CURRENT), eq(CHILD), anyString())).thenReturn(ChildHome.from(CHILD_CONTEXT, NOW, ACTIVE, true));
 
         var response = mvc.perform(get(path(CHILD.toString())).session(browser()))
                 .andExpect(status().isOk()).andReturn().getResponse();

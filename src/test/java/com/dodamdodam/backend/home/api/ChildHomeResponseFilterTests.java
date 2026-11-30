@@ -96,7 +96,7 @@ class ChildHomeResponseFilterTests {
         response.addHeader("Vary", "Origin");
         when(authentication.requireAuthenticatedSession(any())).thenReturn(SESSION);
         when(authentication.requireCurrentStoredSession(SESSION_ID, SESSION)).thenReturn(new MapSession(SESSION_ID));
-        when(homes.getHome(SESSION, CHILD)).thenReturn(original);
+        when(homes.getHome(SESSION, CHILD, SESSION_ID)).thenReturn(original);
     }
 
     @Test
@@ -110,7 +110,7 @@ class ChildHomeResponseFilterTests {
     void refreshesStateChangedAfterTheOriginalBodyWasPrepared(String change) throws Exception {
         var latest = latest(change);
         filter.doFilter(request, response, successfulResponse("FLUSH_BUFFER",
-                () -> when(homes.getHome(SESSION, CHILD)).thenReturn(latest)));
+                () -> when(homes.getHome(SESSION, CHILD, SESSION_ID)).thenReturn(latest)));
 
         assertThat(response.getStatus()).isEqualTo(200);
         assertThat(response.getContentAsByteArray()).isEqualTo(encoded(latest));
@@ -119,7 +119,7 @@ class ChildHomeResponseFilterTests {
         var order = inOrder(authentication, homes);
         order.verify(authentication).requireAuthenticatedSession(request);
         order.verify(authentication).requireCurrentStoredSession(SESSION_ID, SESSION);
-        order.verify(homes).getHome(SESSION, CHILD);
+        order.verify(homes).getHome(SESSION, CHILD, SESSION_ID);
         verifyNoMoreInteractions(authentication, homes);
     }
 
@@ -128,7 +128,7 @@ class ChildHomeResponseFilterTests {
     void replacesAllCachedWriteModesWithoutMixingOldBytes(String mode) throws Exception {
         var latest = latest("CLOSING");
         filter.doFilter(request, response, successfulResponse(mode,
-                () -> when(homes.getHome(SESSION, CHILD)).thenReturn(latest)));
+                () -> when(homes.getHome(SESSION, CHILD, SESSION_ID)).thenReturn(latest)));
 
         assertThat(response.getContentAsByteArray()).isEqualTo(encoded(latest));
         assertThat(response.getHeader("Set-Cookie")).isEqualTo("JSESSIONID=synthetic-renewal; Path=/; HttpOnly");
@@ -232,7 +232,7 @@ class ChildHomeResponseFilterTests {
         var order = inOrder(authentication, homes);
         order.verify(authentication).requireAuthenticatedSession(request);
         order.verify(authentication).requireCurrentStoredSession(SESSION_ID, SESSION);
-        order.verify(homes).getHome(SESSION, CHILD);
+        order.verify(homes).getHome(SESSION, CHILD, SESSION_ID);
         verifyNoMoreInteractions(authentication, homes);
         assertThat(response.getContentAsByteArray()).isEqualTo(encoded(original));
         assertLengthAndCommonHeaders();
@@ -240,7 +240,7 @@ class ChildHomeResponseFilterTests {
 
     @Test
     void invalidationFoundByTheServiceAlsoUsesTheOuter401Path() throws Exception {
-        doThrow(new InsufficientAuthenticationException("로그인이 필요합니다.")).when(homes).getHome(SESSION, CHILD);
+        doThrow(new InsufficientAuthenticationException("로그인이 필요합니다.")).when(homes).getHome(SESSION, CHILD, SESSION_ID);
         outerAuthenticationFilter().doFilter(request, response,
                 (req, res) -> filter.doFilter(req, res, successfulResponse("WRITER", () -> { })));
 
@@ -259,7 +259,7 @@ class ChildHomeResponseFilterTests {
             case "CONVERSATION_STORE" -> new ConversationException(storeFailure);
             default -> new IllegalStateException("synthetic-sensitive-store-detail");
         };
-        doThrow(failure).when(homes).getHome(SESSION, CHILD);
+        doThrow(failure).when(homes).getHome(SESSION, CHILD, SESSION_ID);
         outerAuthenticationFilter().doFilter(request, response,
                 (req, res) -> filter.doFilter(req, res, successfulResponse("WRITER", () -> { })));
 
@@ -329,7 +329,7 @@ class ChildHomeResponseFilterTests {
 
         assertThat(calls.get()).isEqualTo(2);
         assertThat(nextResponse.getContentAsString()).isEqualTo("unmarked");
-        verify(homes).getHome(SESSION, CHILD);
+        verify(homes).getHome(SESSION, CHILD, SESSION_ID);
         verifyNoMoreInteractions(homes);
     }
 
@@ -360,7 +360,7 @@ class ChildHomeResponseFilterTests {
         proxyFactory.addAdvice(interceptor);
         var transactionalHomes = (ChildHomeService) proxyFactory.getProxy();
         var latest = latest("ENDED");
-        when(homes.getHome(SESSION, CHILD)).thenReturn(original, latest);
+        when(homes.getHome(SESSION, CHILD, SESSION_ID)).thenReturn(original, latest);
         var controller = new ChildHomeController(authentication, mock(ChildService.class), transactionalHomes);
 
         filter(transactionalHomes, json).doFilter(request, response, (req, res) -> {
@@ -372,12 +372,12 @@ class ChildHomeResponseFilterTests {
         var order = inOrder(transactions, authentication, homes);
         order.verify(authentication).requireAuthenticatedSession(request);
         order.verify(transactions).getTransaction(any());
-        order.verify(homes).getHome(SESSION, CHILD);
+        order.verify(homes).getHome(SESSION, CHILD, SESSION_ID);
         order.verify(transactions).commit(first);
         order.verify(authentication).requireAuthenticatedSession(request);
         order.verify(authentication).requireCurrentStoredSession(SESSION_ID, SESSION);
         order.verify(transactions).getTransaction(any());
-        order.verify(homes).getHome(SESSION, CHILD);
+        order.verify(homes).getHome(SESSION, CHILD, SESSION_ID);
         order.verify(transactions).commit(second);
         assertThat(response.getContentAsByteArray()).isEqualTo(encoded(latest));
     }

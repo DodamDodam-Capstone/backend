@@ -125,7 +125,7 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
         }
         // 요청 캐시에만 남은 세션으로 발화 만료·대화 종료 정리 Tx가 실행되지 않게 한다.
         authentication.requireCurrentStoredSession(session.getId(), current);
-        return json.writeValueAsBytes(Map.of("data", homes.getHome(current, expected.childId())));
+        return json.writeValueAsBytes(Map.of("data", homes.getHome(current, expected.childId(), session.getId())));
     }
 
     /** 인증 실패는 기존 외곽 필터로 넘기고 업무·직렬화 실패는 기존 오류 envelope로 처리한다. */

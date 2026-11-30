@@ -6,10 +6,15 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
@@ -24,6 +29,9 @@ import org.springframework.session.Session;
 import org.springframework.session.SessionRepository;
 import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -31,13 +39,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** 요청 객체와 분리된 실제 JDBC 저장 상태로 공통 재검증 계약을 확인한다. */
 @Import(TestcontainersConfiguration.class)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = "spring.session.jdbc.cleanup-cron=-")
+        properties = {"spring.session.jdbc.cleanup-cron=-", "spring.datasource.hikari.maximum-pool-size=2",
+                "spring.datasource.hikari.connection-timeout=1000"})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class StoredSessionValidationTests {
 
     @Autowired private AuthenticatedSessionService authentication;
     @Autowired private JdbcIndexedSessionRepository sessions;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private PlatformTransactionManager transactions;
 
     @BeforeEach
     void clearDatabase() {
@@ -145,6 +155,97 @@ class StoredSessionValidationTests {
     private void assertInvalid(Fixture fixture) {
         assertThatThrownBy(() -> authentication.requireCurrentStoredSession(fixture.session().getId(), fixture.context()))
                 .isInstanceOf(InsufficientAuthenticationException.class);
+    }
+
+    /** 작은 풀을 전부 점유해도 업무 Tx 안의 검증이 추가 커넥션을 요구하지 않는다. */
+    @Test
+    void concurrentTransactionalValidationDoesNotBorrowAnAdditionalConnection() throws Exception {
+        var fixture = authenticated(-1);
+        var ready = new CountDownLatch(2);
+        var resume = new CountDownLatch(1);
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<Void> validate = () -> {
+                new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+                    var connection = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                    ready.countDown();
+                    try {
+                        if (!resume.await(5, TimeUnit.SECONDS)) {
+                            throw new AssertionError("풀 점유 대기가 끝나지 않았습니다.");
+                        }
+                    } catch (InterruptedException failure) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(failure);
+                    }
+                    authentication.requireCurrentStoredSession(fixture.session().getId(), fixture.context());
+                    assertThat(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class)).isEqualTo(connection);
+                });
+                return null;
+            };
+            var first = executor.submit(validate);
+            var second = executor.submit(validate);
+            try {
+                assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            } finally {
+                resume.countDown();
+            }
+            first.get(5, TimeUnit.SECONDS);
+            second.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    /** Spring 메타데이터와 달라도 실제 격리 수준으로 삭제 후 재검증과 업무 롤백을 결정한다. */
+    @ParameterizedTest
+    @CsvSource({"READ COMMITTED,INVALID", "REPEATABLE READ,UNAVAILABLE", "SERIALIZABLE,UNAVAILABLE"})
+    void rejectsDeletedSessionAccordingToTheActualConnectionIsolation(String isolation, String rejection) {
+        var fixture = authenticated(-1);
+        var before = jdbc.queryForMap("SELECT * FROM accounts WHERE id = ?", fixture.context().accountId());
+        Class<? extends RuntimeException> expected = rejection.equals("INVALID")
+                ? InsufficientAuthenticationException.class : AuthStateUnavailableException.class;
+
+        assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+            // SQL로 설정하여 Spring의 DEFAULT 메타데이터만 검사하면 놓치는 조건을 재현한다.
+            jdbc.execute("SET TRANSACTION ISOLATION LEVEL " + isolation);
+            assertThat(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel()).isNull();
+            jdbc.queryForList("SELECT id FROM accounts WHERE id = ? FOR UPDATE", fixture.context().accountId());
+            jdbc.queryForList("SELECT id FROM session_security WHERE id = ? FOR UPDATE", fixture.context().securityContextId());
+            jdbc.update("UPDATE accounts SET email = 'rollback-check@example.invalid' WHERE id = ?", fixture.context().accountId());
+            try {
+                CompletableFuture.runAsync(() -> sessions.deleteById(fixture.session().getId())).get(5, TimeUnit.SECONDS);
+            } catch (Exception failure) {
+                throw new AssertionError("독립된 세션 삭제 커밋을 확인하지 못했습니다.", failure);
+            }
+            authentication.requireCurrentStoredSession(fixture.session().getId(), fixture.context());
+        })).isInstanceOf(expected);
+
+        assertThat(jdbc.queryForMap("SELECT * FROM accounts WHERE id = ?", fixture.context().accountId())).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM SPRING_SESSION WHERE SESSION_ID = ?",
+                Integer.class, fixture.session().getId())).isZero();
+    }
+
+    /** 업무 롤백과 원래 저장소의 독립적인 만료 세션 삭제를 구분한다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void transactionalExpirationValidationLeavesPhysicalCleanupToSpringSession(boolean cleanupBeforeRollback) {
+        var fixture = authenticated(60);
+        updateStoredSession(sessions, fixture.session().getId(), session ->
+                session.setLastAccessedTime(Instant.now().minusSeconds(120)));
+
+        assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+            assertThatThrownBy(() -> authentication.requireCurrentStoredSession(fixture.session().getId(), fixture.context()))
+                    .isInstanceOf(InsufficientAuthenticationException.class);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM SPRING_SESSION WHERE SESSION_ID = ?",
+                    Integer.class, fixture.session().getId())).isEqualTo(1);
+            if (cleanupBeforeRollback) {
+                assertThat((Session) sessions.findById(fixture.session().getId())).isNull();
+            }
+            throw new InsufficientAuthenticationException("로그인이 필요합니다.");
+        })).isInstanceOf(InsufficientAuthenticationException.class);
+
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM SPRING_SESSION WHERE SESSION_ID = ?",
+                Integer.class, fixture.session().getId())).isEqualTo(cleanupBeforeRollback ? 0 : 1);
+        sessions.cleanUpExpiredSessions();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM SPRING_SESSION WHERE SESSION_ID = ?",
+                Integer.class, fixture.session().getId())).isZero();
     }
 
     /** 유효한 업무 문맥과 JDBC 세션을 만들고 원본 객체를 유지한다. */
