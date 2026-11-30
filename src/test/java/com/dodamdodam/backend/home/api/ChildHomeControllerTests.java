@@ -35,6 +35,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -76,6 +77,7 @@ import static org.mockito.Mockito.calls;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -176,6 +178,60 @@ class ChildHomeControllerTests {
         order.verify(homes).getHome(eq(CURRENT), eq(CHILD), anyString());
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"application/json", "*/*", "application/*",
+            "application/vnd.example+json, application/json", "application/json, text/plain, */*",
+            "application/xml;q=1.0, application/json;q=0.5", "application/json;q=0"})
+    void acceptedMediaTypesKeepJsonAndTheFinalHomeRecheck(String accept) throws Exception {
+        var latest = ChildHome.from(CHILD_CONTEXT, NOW.plusSeconds(1), null, false);
+        responseGate.afterHome(() -> when(homes.getHome(eq(CURRENT), eq(CHILD), anyString())).thenReturn(latest));
+        var request = get(path(CHILD.toString())).session(browser());
+        if (accept != null) {
+            request.header("Accept", accept);
+        }
+        // q=0도 허용하는 현재 MVC 동작을 유지하며 엄격한 Accept 검증 계약을 추가하지 않는다.
+        var response = mvc.perform(request).andExpect(status().isOk()).andReturn().getResponse();
+
+        var contentType = MediaType.parseMediaType(response.getContentType());
+        assertThat(contentType.getType()).isEqualTo("application");
+        assertThat(contentType.getSubtype()).isEqualTo("json");
+        assertThat(object(response, "$")).containsOnlyKeys("data");
+        assertThat(object(response, "$.data")).containsEntry("activeConversationId", null);
+        assertThat(object(response, "$.data.availability")).containsEntry("serverTime", "2026-10-03T13:00:01+09:00");
+        verify(homes, times(2)).getHome(eq(CURRENT), eq(CHILD), anyString());
+        assertHeaders(response);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"application/xml", "text/html", "application/vnd.example+json"})
+    void unsupportedAcceptIs406BeforeOwnershipOrHomeLookup(String accept) throws Exception {
+        var response = mvc.perform(get(path(CHILD.toString())).session(browser()).header("Accept", accept))
+                .andExpect(status().isNotAcceptable()).andReturn().getResponse();
+
+        assertThat(response.getContentAsString()).doesNotContain("\"data\"", "별이", "가나", "Exception", "com.dodamdodam");
+        verifyNoInteractions(children, homes);
+        assertHeaders(response);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"application/xml", "text/html", "application/vnd.example+json"})
+    void unsupportedAcceptPrecedesControllerUuidValidation(String accept) throws Exception {
+        mvc.perform(get(path("not-a-uuid")).session(browser()).header("Accept", accept))
+                .andExpect(status().isNotAcceptable());
+        verifyNoInteractions(children, homes);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"application/xml", "text/html", "application/vnd.example+json"})
+    void authenticationPrecedesUnsupportedAccept(String accept) throws Exception {
+        var response = mvc.perform(get(path(CHILD.toString())).header("Accept", accept))
+                .andExpect(status().isUnauthorized()).andReturn().getResponse();
+
+        assertError(response, "AUTHENTICATION_REQUIRED");
+        verifyNoInteractions(children, homes);
+    }
+
     @Test
     void registersHomeFilterOnceBelowSecurityWithoutMovingTheStartFilter() {
         var order = context.getBean(SecurityFilterProperties.class).getOrder();
@@ -271,7 +327,7 @@ class ChildHomeControllerTests {
 
     @Test
     void anonymousRequestIs401BeforeUuidAndOwnershipValidation() throws Exception {
-        var response = mvc.perform(get(path("not-a-uuid")))
+        var response = mvc.perform(get(path("not-a-uuid")).accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isUnauthorized()).andReturn().getResponse();
 
         assertError(response, "AUTHENTICATION_REQUIRED");
@@ -281,7 +337,7 @@ class ChildHomeControllerTests {
     @ParameterizedTest
     @ValueSource(strings = {"not-a-uuid", "1-1-1-1-1", "22222222-2222-4222-8222-22222222222z"})
     void malformedChildIdIs400BeforeOwnershipAndService(String childId) throws Exception {
-        var response = mvc.perform(get(path(childId)).session(browser()))
+        var response = mvc.perform(get(path(childId)).session(browser()).accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isBadRequest()).andReturn().getResponse();
 
         assertError(response, "VALIDATION_FAILED");
@@ -295,7 +351,7 @@ class ChildHomeControllerTests {
         var childId = scenario.equals("MISSING") ? UUID.fromString("33333333-3333-4333-8333-333333333333") : CHILD;
         when(children.requireChildAccess(CURRENT.accountId(), childId)).thenThrow(ChildException.notFound());
 
-        var response = mvc.perform(get(path(childId.toString())).session(browser()))
+        var response = mvc.perform(get(path(childId.toString())).session(browser()).accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isNotFound()).andReturn().getResponse();
 
         assertError(response, "RESOURCE_NOT_FOUND");
@@ -319,7 +375,7 @@ class ChildHomeControllerTests {
     void authenticationStoreFailureKeepsTheExisting503Contract() throws Exception {
         doThrow(new AuthStateUnavailableException()).when(authentication).requireAuthenticatedSession(any());
 
-        var response = mvc.perform(get(path(CHILD.toString())).session(browser()))
+        var response = mvc.perform(get(path(CHILD.toString())).session(browser()).accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isServiceUnavailable()).andReturn().getResponse();
 
         assertError(response, "AUTH_STATE_UNAVAILABLE");

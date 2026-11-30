@@ -15,6 +15,7 @@ import com.dodamdodam.backend.conversation.domain.TextVisibility;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationClosureRepository;
 import com.dodamdodam.backend.home.dto.ChildHome;
+import com.dodamdodam.backend.home.application.ChildHomeService;
 import com.jayway.jsonpath.JsonPath;
 import jakarta.servlet.http.Cookie;
 import java.net.URI;
@@ -45,6 +46,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -80,6 +82,10 @@ import tools.jackson.databind.json.JsonMapper;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.times;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.any;
 
 /** PostgreSQL·업무 인증·Spring Session·실제 HTTP는 그대로 실행하고 대화 판정 시각만 고정한다. */
@@ -108,6 +114,7 @@ class ChildHomeContractTests {
     @MockitoSpyBean private ConversationRepository conversations;
     @MockitoSpyBean private ConversationClosureRepository expiration;
     @MockitoSpyBean private AuthenticatedSessionService authentication;
+    @MockitoSpyBean private ChildHomeService homes;
     private HttpClient client;
 
     @BeforeEach
@@ -160,6 +167,79 @@ class ChildHomeContractTests {
                 .containsEntry("reason", null).containsEntry("nextOpensAt", null);
         assertMenus(response, true);
         assertThat(response.body()).doesNotContain(browser.contextId().toString(), "2020-05-12");
+        assertThat(businessRows()).isEqualTo(before);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"application/json", "*/*", "application/*",
+            "application/vnd.example+json, application/json", "application/json, text/plain, */*",
+            "application/xml;q=1.0, application/json;q=0.5", "application/json;q=0"})
+    void acceptedMediaTypesReturnJsonThroughBothHomeLookups(String accept) throws Exception {
+        var browser = authenticated();
+        var child = child(browser.accountId(), JOINED);
+        var before = businessRows();
+        var request = request("/api/v1/children/" + child + "/home", browser).GET();
+        if (accept != null) {
+            request.header("Accept", accept);
+        }
+        // q=0은 현재 Spring MVC의 알려진 200 동작이며 별도 협상 정책으로 강화하지 않는다.
+        var response = send(request.build());
+
+        assertOk(response);
+        var contentType = MediaType.parseMediaType(response.headers().firstValue("Content-Type").orElseThrow());
+        assertThat(contentType.getType()).isEqualTo("application");
+        assertThat(contentType.getSubtype()).isEqualTo("json");
+        assertThat(object(response, "$")).containsOnlyKeys("data");
+        assertThat(object(response, "$.data.child")).containsEntry("childId", child.toString());
+        verify(homes, times(2)).getHome(any(), eq(child), eq(browser.sessionId()));
+        assertThat(businessRows()).isEqualTo(before);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"application/xml,DEADLINE", "text/html,DEADLINE", "application/vnd.example+json,DEADLINE",
+            "application/xml,MIDNIGHT", "text/html,MIDNIGHT", "application/vnd.example+json,MIDNIGHT"})
+    void rejectsUnsupportedAcceptBeforeExpirationOrClosure(String accept, String boundary) throws Exception {
+        var fixture = prepareHomeRecheck(boundary);
+        now(fixture.recheckAt());
+        var before = businessRows();
+
+        var response = send(request("/api/v1/children/" + fixture.child() + "/home", fixture.browser())
+                .header("Accept", accept).GET().build());
+
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(406);
+        assertThat(response.body()).doesNotContain("\"data\"", "별이", "가나", "Exception", "org.springframework",
+                "com.dodamdodam", fixture.browser().sessionId(), fixture.browser().contextId().toString());
+        assertHeaders(response);
+        verifyNoInteractions(homes);
+        // 세션 갱신·요청 예산과 분리해 발화·대화·연결의 모든 업무 열을 비교한다.
+        assertThat(businessRows()).isEqualTo(before);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"application/xml,ANONYMOUS", "text/html,ANONYMOUS", "application/vnd.example+json,ANONYMOUS",
+            "application/xml,DELETED", "text/html,DELETED", "application/vnd.example+json,DELETED",
+            "application/xml,EXPIRED", "text/html,EXPIRED", "application/vnd.example+json,EXPIRED"})
+    void invalidAuthenticationPrecedesUnsupportedAcceptThroughRealHttp(String accept, String invalidation) throws Exception {
+        var fixture = prepareHomeRecheck("MIDNIGHT");
+        var browser = fixture.browser();
+        now(fixture.recheckAt());
+        var before = businessRows();
+        if (invalidation.equals("DELETED")) {
+            sessions.deleteById(browser.sessionId());
+        } else if (invalidation.equals("EXPIRED")) {
+            jdbc.update("""
+                    UPDATE session_security SET created_at = clock_timestamp() - INTERVAL '2 hours',
+                        expires_at = clock_timestamp() - INTERVAL '1 hour' WHERE id = ?
+                    """, browser.contextId());
+        }
+
+        var response = send(request("/api/v1/children/" + fixture.child() + "/home",
+                invalidation.equals("ANONYMOUS") ? null : browser).header("Accept", accept).GET().build());
+
+        assertError(response, 401, "AUTHENTICATION_REQUIRED");
+        verifyNoInteractions(homes);
+        assertNoRenewalCookie(response);
         assertThat(businessRows()).isEqualTo(before);
     }
 

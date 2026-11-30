@@ -283,7 +283,7 @@ class ChildHomeResponseFilterTests {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {400, 401, 403, 404, 409, 415, 429, 500, 503})
+    @ValueSource(ints = {400, 401, 403, 404, 406, 409, 415, 429, 500, 503})
     void existingErrorResponsesAreCopiedWithoutRechecking(int status) throws Exception {
         byte[] error = "{\"error\":{\"code\":\"existing-error\"}}".getBytes(StandardCharsets.UTF_8);
         filter.doFilter(request, response, (req, res) -> {

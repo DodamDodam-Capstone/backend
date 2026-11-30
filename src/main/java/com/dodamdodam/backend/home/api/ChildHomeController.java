@@ -7,6 +7,7 @@ import com.dodamdodam.backend.home.application.ChildHomeService;
 import com.dodamdodam.backend.home.dto.ChildHome;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Map;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -28,8 +29,8 @@ public class ChildHomeController {
         this.homes = homes;
     }
 
-    /** 인증→UUID 형식→소유권을 확인하고 시간 외·CLOSING도 현재 홈 상태를 200으로 반환한다. */
-    @GetMapping("/api/v1/children/{childId}/home")
+    /** JSON 요청의 인증→UUID 형식→소유권을 확인하고 시간 외·CLOSING도 현재 홈 상태를 200으로 반환한다. */
+    @GetMapping(value = "/api/v1/children/{childId}/home", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<Map<String, ChildHome>> getHome(HttpServletRequest request, @PathVariable String childId) {
         var current = authentication.requireAuthenticatedSession(request);
         var session = request.getSession(false);
