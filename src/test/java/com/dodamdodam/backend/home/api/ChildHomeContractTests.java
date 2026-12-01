@@ -1016,7 +1016,8 @@ class ChildHomeContractTests {
     @CsvSource({"false,false,DEADLINE", "true,false,DEADLINE", "false,true,DEADLINE", "true,true,DEADLINE",
             "false,false,MIDNIGHT", "true,false,MIDNIGHT", "false,true,MIDNIGHT", "true,true,MIDNIGHT"})
     void finalAuthenticationDoesNotAdvanceTheBusinessCutoff(boolean recheck, boolean closing, String boundary) throws Exception {
-        var deadline = boundary.equals("MIDNIGHT") ? MIDNIGHT : NOW.plusNanos(123_456_000);
+        // 경계 전후 1마이크로초 차이를 유지하면서 초 정밀도 응답에서도 두 시각을 구분한다.
+        var deadline = boundary.equals("MIDNIGHT") ? MIDNIGHT : NOW.plusSeconds(1);
         var fixture = prepareFinalTimeFixture(closing, deadline);
         var armed = new AtomicBoolean(!recheck);
         var settled = new AtomicBoolean();
@@ -1031,13 +1032,13 @@ class ChildHomeContractTests {
         AuthenticatedSessionService target = AopTestUtils.getUltimateTargetObject(authentication);
         doAnswer(invocation -> {
             invocation.callRealMethod();
-            var checkedAt = homeClock.get().get();
             if (armed.get() && settled.compareAndSet(true, false)) {
                 advanced.set(true);
                 armed.set(false);
                 now(deadline.plusNanos(1_000));
             }
-            return checkedAt;
+            // 마지막 인증은 경계 이후 시각을 반환해 업무 판정 시각 덮어쓰기를 검출한다.
+            return homeClock.get().get();
         }).when(target).requireCurrentStoredSessionCheckedAt(any(), any());
 
         var pause = responseGate.pauseNext();
