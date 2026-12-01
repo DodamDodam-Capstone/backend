@@ -537,12 +537,19 @@ v2 운영 DB 이관도 수행하지 않는다. 이 저장소는 V4부터 nicknam
 3. CLOSING 또는 예정 자정에 도달한 ACTIVE는 기존 `ConversationClosureCoordinator.reconcile(..., OBSERVE)`에 맡긴다.
    이 경로의 PROCESSING 만료를 중복 실행하지 않는다. 아직 자정 전 ACTIVE는 기존
    `ConversationClosureRepository.lockProcessingTurns/expireProcessing`만 재사용한다.
-4. 실제 `ConversationRepository.currentTime()`으로 잠금 대기 뒤 시간을 다시 읽고 문맥을 재검증한다.
+4. 일반 Home 경로는 잠금 대기 뒤 문맥과 저장 세션을 재검증하고,
+   `AuthenticatedSessionService.requireCurrentStoredSessionCheckedAt()`이 반환한 DB 시각을 업무 판정에 사용한다.
+   대화 종료 조정기 경로는 조정기 내부의 `ConversationRepository.currentTime()`으로 DB 시각을 읽으며,
+   Home은 조정기가 반환한 `ClosureResult.checkedAt()`을 업무 판정 시각으로 보존한다.
    기존 기한 equality부터만 조건부 AI_TIMEOUT/FAILED로 정리하며, 기한이 남은 PROCESSING은 유지한다.
    ACTIVE의 일반 발화 만료만으로 수동 종료를 요청하지 않는다.
 5. `ConversationServiceHours.isOpen`, serviceDate·scheduledEndAt·현재 상태를 확인한 후 필요한 경우에만
-   `hasLinkForUpdate`로 현재 문맥의 기존 연결을 확인한다. 최종 시각/상태를 다시 검사하고,
-   도중 자정이 지났으면 같은 조정기로 정리한 최신 결과를 DTO에 반영한다.
+   `hasLinkForUpdate`로 현재 문맥의 기존 연결을 확인한다. 발화·현재 연결 잠금 뒤 업무 판정 시각이
+   자정에 도달했으면 같은 조정기로 정리한 결과를 DTO에 반영한다.
+
+마지막 `requireCurrentSession()` 인증 검사는 생략하지 않는다. 다만 그 반환 시각으로 정리와 함께
+확정한 업무 판정 시각을 덮어쓰지 않으며, 같은 업무 판정 시각으로 ACTIVE 접근 조건과 Home 응답을 구성한다.
+최초 조회와 응답 직전 재조회 각각에서 이 구분을 유지한다.
 
 이전 날짜 ACTIVE의 최초 경계는 예정 자정/MIDNIGHT이며 기존 MANUAL CLOSING의 경계·원인은 보존한다.
 기한 내 작업이 남으면 CLOSING을 유지한다. 모두 terminal일 때 조정기가 실제 endedAt으로 ENDED를
@@ -609,9 +616,14 @@ UTF-8 OpenAPI를 읽으면 UnicodeDecodeError가 발생했다. 임시 venv의 Py
 원본/v2 스키마 직접 비교는 미실행이다. 별도로 수정 문서 2개의 로컬 파일 링크 94개에서 누락이 없음을 확인했다.
 
 Home 검증은 다음 기존 5개 suite를 사용한다. HTTP 통합은 기존 TestcontainersConfiguration의 PostgreSQL,
-실제 Spring Session JDBC와 임의 포트 서버를 사용한다. 시간 경계만 `ConversationRepository.currentTime()`
-spy로 고정하며 인증·SQL·트랜잭션·상태 전이는 실제 실행한다. ResponseGate/latch와 pg_blocking_pids로
-응답·잠금 대기 순서를 확인하며 sleep으로 추정하지 않는다.
+실제 Spring Session JDBC와 임의 포트 서버를 사용한다. 경계 테스트의 `now(at)`는 일반 Home 경로의
+`requireCurrentStoredSessionCheckedAt()` 반환값에 사용하는 `homeClock`과, 대화 종료 조정기 경로의
+`ConversationRepository.currentTime()` spy 반환값을 같은 `at`으로 함께 설정한다.
+인증 spy는 `invocation.callRealMethod()`로 실제 인증 검사와 SQL을 먼저 실행한 뒤 `homeClock`의 시각을 반환한다.
+저장소 시각은 spy의 반환값만 제어하며, 업무 SQL·트랜잭션·상태 전이는 실제 실행한다. DB 서버 시계 자체를 바꾸지 않는다.
+저장소 시각만 고정하면 자정 경계에서 두 경로가 서로 다른 KST 날짜를 볼 수 있으므로 두 반환 시각을 함께 제어한다.
+마지막 인증 검사는 유지하되 그 반환 시각으로 이미 확정된 업무 판정 시각을 덮어쓰지 않는지도 검증한다.
+ResponseGate/latch와 pg_blocking_pids로 응답·잠금 대기 순서를 확인하며 sleep으로 추정하지 않는다.
 
 | suite | 검증 대상 |
 | --- | --- |

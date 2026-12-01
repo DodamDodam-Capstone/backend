@@ -908,7 +908,13 @@ PIN 이메일·문맥/generation/현재 PIN 버전이 바뀌었으면 해당 발
 `home.api.ChildHomeResponseFilterTests`는 writer/output stream/flushBuffer·길이 교체·오류/다른 경로 격리를 확인합니다.
 `home.api.ChildHomeContractTests`는 실제 PostgreSQL·Spring Session JDBC·HTTP에서 응답 준비 후 자정·종료·
 세션 무효화·연결 소실과 DB 잠금 경합·장애·429를 검증합니다. latch/ResponseGate로 순서를 고정하며
-운영 인증·SQL·상태 전이는 mock으로 대체하지 않습니다. 경계 시각만 `ConversationRepository.currentTime()` spy로 고정합니다.
+운영 인증·SQL·트랜잭션·상태 전이는 실제 실행합니다. 일반 Home 경로의 업무 판정 시각은
+`AuthenticatedSessionService.requireCurrentStoredSessionCheckedAt()`의 반환값이고, 대화 종료 조정기 경로는
+`ConversationRepository.currentTime()`의 반환값을 사용합니다. 경계 테스트의 `now(at)`는 인증 반환값에 사용하는
+`homeClock`과 저장소 `currentTime()` spy의 반환값을 같은 `at`으로 함께 설정합니다.
+인증 spy는 `invocation.callRealMethod()`로 실제 인증 검사와 SQL을 먼저 실행한 뒤 `homeClock`의 시각을 반환합니다.
+DB 서버 시계 자체를 바꾸는 방식은 아니며, 저장소 시각만 고정하면 자정 경계에서 두 경로의 KST 날짜가 달라질 수 있습니다.
+마지막 인증 검사는 생략하지 않고, 그 반환 시각으로 정리와 함께 확정된 업무 판정 시각을 덮어쓰지 않는지도 검증합니다.
 재실행은 `.\gradlew.bat test --tests "com.dodamdodam.backend.home.*"`이며 최종 전체 검증은 `.\gradlew.bat clean check`입니다.
 `child.api.ChildRegistrationContractTests`는 실제 JDBC 세션으로 등록 201·Location·공개 프로필,
 입력 400·인증 401·CSRF 403·소유권 404·중복 409·업무 저장 500·인증 저장 503을 검증합니다.
