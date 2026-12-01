@@ -38,11 +38,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.time.temporal.ChronoUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -72,6 +75,7 @@ import org.springframework.session.SessionRepository;
 import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.session.web.http.CookieSerializer;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -116,6 +120,7 @@ class ChildHomeContractTests {
     @MockitoSpyBean private AuthenticatedSessionService authentication;
     @MockitoSpyBean private ChildHomeService homes;
     private HttpClient client;
+    private final AtomicReference<Supplier<OffsetDateTime>> homeClock = new AtomicReference<>(() -> NOW);
 
     @BeforeEach
     void prepare() {
@@ -131,6 +136,12 @@ class ChildHomeContractTests {
         jdbc.update("DELETE FROM session_security");
         jdbc.update("DELETE FROM accounts");
         jdbc.update("DELETE FROM auth_rate_limits");
+        // 프록시의 MANDATORY를 호출하지 않고 stub을 설치하며 실제 요청에서는 인증 SQL을 모두 실행한다.
+        AuthenticatedSessionService target = AopTestUtils.getUltimateTargetObject(authentication);
+        doAnswer(invocation -> {
+            invocation.callRealMethod();
+            return homeClock.get().get();
+        }).when(target).requireCurrentStoredSessionCheckedAt(any(), any());
         now(NOW);
     }
 
@@ -931,7 +942,10 @@ class ChildHomeContractTests {
         }
         var terminalBefore = terminalRows(fixture.conversation());
         var expectedAt = deadline.plusNanos(microseconds * 1_000);
-        Runnable advance = () -> doReturn(fixture.initialAt(), fixture.initialAt(), expectedAt).when(conversations).currentTime();
+        Runnable advance = () -> {
+            var reads = new AtomicInteger();
+            homeClock.set(() -> reads.getAndIncrement() < 2 ? fixture.initialAt() : expectedAt);
+        };
         if (!recheck) {
             advance.run();
         }
@@ -1014,15 +1028,17 @@ class ChildHomeContractTests {
             }
             return result;
         }).when(expiration).expireProcessing(any(), any()));
+        AuthenticatedSessionService target = AopTestUtils.getUltimateTargetObject(authentication);
         doAnswer(invocation -> {
-            var result = invocation.callRealMethod();
+            invocation.callRealMethod();
+            var checkedAt = homeClock.get().get();
             if (armed.get() && settled.compareAndSet(true, false)) {
                 advanced.set(true);
                 armed.set(false);
                 now(deadline.plusNanos(1_000));
             }
-            return result;
-        }).when(authentication).requireCurrentStoredSession(any(), any());
+            return checkedAt;
+        }).when(target).requireCurrentStoredSessionCheckedAt(any(), any());
 
         var pause = responseGate.pauseNext();
         var pending = client.sendAsync(homeRequest(fixture.browser(), fixture.child()), HttpResponse.BodyHandlers.ofString());
@@ -1051,6 +1067,50 @@ class ChildHomeContractTests {
                     .containsEntry("activeConversationId", closing ? null : fixture.conversation().toString());
             assertAvailability(response, !closing, closing ? "CONVERSATION_CLOSING" : null);
         }
+    }
+
+    /** 반환 시각을 조작하지 않고 마지막 인증을 다음 실제 DB 초까지 지연해 두 조회의 업무 시각 보존을 확인한다. */
+    @Test
+    void realFinalAuthenticationTimeDoesNotReplaceEitherHomeBusinessTime() throws Exception {
+        var browser = authenticated();
+        var child = child(browser.accountId(), JOINED);
+        var observed = new java.util.concurrent.CopyOnWriteArrayList<OffsetDateTime>();
+        var calls = new AtomicInteger();
+        AuthenticatedSessionService target = AopTestUtils.getUltimateTargetObject(authentication);
+        doAnswer(invocation -> {
+            int call = calls.getAndIncrement();
+            if (call % 3 == 2) {
+                var boundary = observed.get(call - 1).truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (jdbc.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class).isBefore(boundary)) {
+                    if (System.nanoTime() > until) {
+                        throw new AssertionError("실제 DB 초 경계를 확인하지 못했습니다.");
+                    }
+                    Thread.yield();
+                }
+            }
+            var checkedAt = (OffsetDateTime) invocation.callRealMethod();
+            observed.add(checkedAt);
+            return checkedAt;
+        }).when(target).requireCurrentStoredSessionCheckedAt(any(), any());
+
+        var pause = responseGate.pauseNext();
+        var pending = client.sendAsync(homeRequest(browser, child), HttpResponse.BodyHandlers.ofString());
+        try {
+            assertThat(pause.ready.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(observed).hasSize(3);
+            assertThat(pause.home.get().availability().serverTime().toInstant())
+                    .isEqualTo(observed.get(1).truncatedTo(ChronoUnit.SECONDS).toInstant())
+                    .isBefore(observed.get(2).truncatedTo(ChronoUnit.SECONDS).toInstant());
+        } finally {
+            pause.resume.countDown();
+        }
+        var response = pending.get(10, TimeUnit.SECONDS);
+        assertOk(response);
+        assertThat(observed).hasSize(6);
+        var serverTime = OffsetDateTime.parse(JsonPath.read(response.body(), "$.data.availability.serverTime"));
+        assertThat(serverTime.toInstant()).isEqualTo(observed.get(4).truncatedTo(ChronoUnit.SECONDS).toInstant())
+                .isBefore(observed.get(5).truncatedTo(ChronoUnit.SECONDS).toInstant());
     }
 
     /** 동시에 한 PROCESSING만 만들고 나머지 terminal 행은 보존 검증용으로 준비한다. */
@@ -1417,6 +1477,7 @@ class ChildHomeContractTests {
     }
 
     private void now(OffsetDateTime at) {
+        homeClock.set(() -> at);
         doReturn(at).when(conversations).currentTime();
     }
 
@@ -1512,6 +1573,96 @@ class ChildHomeContractTests {
     private void assertNoRenewalCookie(HttpResponse<String> response) {
         assertThat(response.headers().allValues("Set-Cookie"))
                 .noneMatch(value -> value.startsWith("JSESSIONID=") && !value.contains("Max-Age=0"));
+    }
+
+    /** 별도 nested 테스트 문맥에서만 풀을 계측하며 기존 fixture와 실제 두 Home Tx를 재사용한다. */
+    @Nested
+    @Import(SqlCounts.SqlConfiguration.class)
+    class SqlCounts {
+        @MockitoSpyBean private HikariDataSource measuredDataSource;
+        @Autowired private com.dodamdodam.backend.conversation.infrastructure.TurnProcessingProperties turnProperties;
+        @Autowired private HomeSqlRecorder recorder;
+
+        @TestConfiguration(proxyBeanMethods = false)
+        static class SqlConfiguration {
+            @org.springframework.context.annotation.Bean
+            HomeSqlRecorder homeSqlRecorder() {
+                return new HomeSqlRecorder();
+            }
+        }
+
+        @ParameterizedTest
+        @CsvSource({"EMPTY,15,15,3", "ACTIVE_LINKED,22,22,4", "ACTIVE_UNLINKED,22,22,4",
+                "ACTIVE_EXPIRED,22,22,4", "CLOSING_PENDING,25,25,4", "CLOSING_EXPIRED,33,15,5",
+                "MIDNIGHT,35,15,5"})
+        void countsActualSqlWithoutCachingAuthenticationOrEitherHomeLookup(
+                String scenario, long initialDataSql, long recheckDataSql, long initialStoredReads) throws Exception {
+            var browser = authenticated();
+            var child = child(browser.accountId(), JOINED);
+            var at = scenario.equals("MIDNIGHT") ? MIDNIGHT : NOW;
+            if (!scenario.equals("EMPTY")) {
+                now(at.minusMinutes(2));
+                var conversation = start(browser, child);
+                if (scenario.equals("ACTIVE_UNLINKED")) {
+                    jdbc.update("DELETE FROM conversation_session_links WHERE conversation_id = ?", conversation);
+                }
+                if (scenario.equals("ACTIVE_EXPIRED") || scenario.startsWith("CLOSING") || scenario.equals("MIDNIGHT")) {
+                    var timeout = turnProperties.processingTimeout();
+                    accept(browser, child, conversation, at.minus(scenario.equals("CLOSING_PENDING") ? timeout.dividedBy(2) : timeout));
+                    if (scenario.startsWith("CLOSING")) {
+                        end(browser, child, conversation, at.minusNanos(1_000));
+                    }
+                }
+            }
+            now(at);
+            // 조정기 시계도 실제 SQL을 실행한 후 반환 시각만 고정해 계측 누락을 막는다.
+            doAnswer(invocation -> {
+                invocation.callRealMethod();
+                return at;
+            }).when(conversations).currentTime();
+            doAnswer(invocation -> recorder.wrap((java.sql.Connection) invocation.callRealMethod()))
+                    .when(measuredDataSource).getConnection();
+            new TransactionTemplate(transactions).executeWithoutResult(_ -> doAnswer(invocation -> {
+                recorder.enterHome();
+                try {
+                    return invocation.callRealMethod();
+                } finally {
+                    recorder.leaveHome();
+                }
+            }).when(homes).getHome(any(), any(), any()));
+
+            HttpResponse<String> response;
+            recorder.start();
+            try {
+                response = home(browser, child);
+            } finally {
+                recorder.stop();
+            }
+            assertOk(response);
+            assertThat(recorder.homeCalls()).isEqualTo(2);
+            assertThat(recorder.counts("INITIAL").dataStatements()).isEqualTo(initialDataSql);
+            assertThat(recorder.counts("RECHECK").dataStatements()).isEqualTo(recheckDataSql);
+            assertThat(recorder.counts("INITIAL").session()).isEqualTo(initialStoredReads);
+            for (var phase : List.of("INITIAL", "RECHECK")) {
+                assertThat(recorder.occurrences(phase, "SELECT ID FROM SESSION_SECURITY WHERE")).isEqualTo(1);
+                assertThat(recorder.occurrences(phase, "SHOW TRANSACTION ISOLATION LEVEL"))
+                        .isEqualTo(recorder.counts(phase).session());
+            }
+            if (scenario.startsWith("ACTIVE")) {
+                for (var phase : List.of("INITIAL", "RECHECK")) {
+                    assertThat(recorder.occurrences(phase, "SELECT ID FROM ACCOUNTS WHERE")).isEqualTo(1);
+                    assertThat(recorder.occurrences(phase, "CLOCK_TIMESTAMP() AS CHECKED_AT")).isEqualTo(9);
+                    assertThat(recorder.occurrences(phase, "SELECT CLOCK_TIMESTAMP()")).isZero();
+                }
+            }
+            // 외곽 세션 갱신의 부수 SQL은 고정하지 않고 실측 합계만 보고한다.
+            var first = recorder.counts("INITIAL");
+            var second = recorder.counts("RECHECK");
+            var outside = recorder.counts("OUTSIDE");
+            System.out.printf("HOME_SQL %s initial=%s recheck=%s outside=%s http=%d%n", scenario,
+                    first, second, outside, first.total() + second.total() + outside.total());
+        }
+
     }
 
     private record Browser(UUID accountId, UUID contextId, String sessionId, Cookie cookie) { }

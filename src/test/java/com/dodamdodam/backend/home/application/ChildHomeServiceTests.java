@@ -2,6 +2,7 @@ package com.dodamdodam.backend.home.application;
 
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
 import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
+import com.dodamdodam.backend.auth.session.AuthStateUnavailableException;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.child.application.ChildService;
 import com.dodamdodam.backend.child.dto.ChildContext;
@@ -38,12 +39,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -70,6 +71,7 @@ class ChildHomeServiceTests {
     @BeforeEach
     void prepare() {
         when(children.getChildContext(CHILD)).thenReturn(CONTEXT);
+        when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(NOW);
         when(conversations.currentTime()).thenReturn(NOW);
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.empty());
         when(closure.reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class)))
@@ -110,20 +112,37 @@ class ChildHomeServiceTests {
 
         service.getHome(SESSION, CHILD, SESSION_ID);
 
-        var order = inOrder(security, children, conversations, expiration);
+        var order = inOrder(security, children, conversations, expiration, authentication);
         order.verify(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
         order.verify(children).requireChildAccessForUpdate(SESSION.accountId(), CHILD);
         order.verify(children).getChildContext(CHILD);
         order.verify(conversations).findUnendedForUpdate(CHILD);
-        order.verify(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
-        order.verify(conversations).currentTime();
+        order.verify(security).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
+        order.verify(authentication).requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION);
         order.verify(expiration).lockProcessingTurns(CONVERSATION);
-        order.verify(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
-        order.verify(conversations).currentTime();
+        order.verify(security).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
+        order.verify(authentication).requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION);
         order.verify(conversations).hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION);
-        order.verify(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
-        order.verify(conversations).currentTime();
+        order.verify(security).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
+        order.verify(authentication).requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION);
         order.verify(expiration).expireProcessing(CONVERSATION, NOW);
+        verify(security, times(1)).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
+        verify(security, times(4)).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
+        verify(conversations, never()).currentTime();
+    }
+
+    /** 문맥 무효와 저장소 장애가 겹쳐도 이전과 같이 문맥의 401을 먼저 반환한다. */
+    @Test
+    void invalidContextStillPrecedesStoredSessionUnavailability() {
+        doThrow(new InsufficientAuthenticationException("로그인이 필요합니다."))
+                .when(security).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
+        when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION))
+                .thenThrow(new AuthStateUnavailableException());
+
+        assertThatThrownBy(() -> service.getHome(SESSION, CHILD, SESSION_ID))
+                .isInstanceOf(InsufficientAuthenticationException.class);
+        verify(authentication, never()).requireCurrentStoredSessionCheckedAt(any(), any());
+        verifyNoInteractions(expiration, closure);
     }
 
     @Test
@@ -150,8 +169,8 @@ class ChildHomeServiceTests {
     @Test
     void rechecksLoginAfterWaitingForChildAndConversationLocksBeforeCleanup() {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(closing()));
-        doNothing().doThrow(new InsufficientAuthenticationException("로그인이 필요합니다."))
-                .when(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
+        doThrow(new InsufficientAuthenticationException("로그인이 필요합니다."))
+                .when(security).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
 
         assertThatThrownBy(() -> service.getHome(SESSION, CHILD, SESSION_ID)).isInstanceOf(InsufficientAuthenticationException.class);
 
@@ -183,7 +202,7 @@ class ChildHomeServiceTests {
         var deadline = NOW.plusNanos(123_456_000);
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenAnswer(_ -> {
-            when(conversations.currentTime()).thenReturn(deadline);
+            when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(deadline);
             return true;
         });
 
@@ -212,7 +231,7 @@ class ChildHomeServiceTests {
 
     @Test
     void usesTheKstServiceDateWhenTheDatabaseClockHasAUtcOffset() {
-        when(conversations.currentTime()).thenReturn(OffsetDateTime.parse("2026-10-02T23:00:00Z"));
+        when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(OffsetDateTime.parse("2026-10-02T23:00:00Z"));
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenReturn(true);
 
@@ -274,6 +293,7 @@ class ChildHomeServiceTests {
     @ParameterizedTest
     @ValueSource(strings = {"00:00:00", "07:59:59"})
     void outsideHoursTakePriorityEvenWhenClosingRemains(String time) {
+        when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(OffsetDateTime.parse("2026-10-03T" + time + "+09:00"));
         when(conversations.currentTime()).thenReturn(OffsetDateTime.parse("2026-10-03T" + time + "+09:00"));
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(closing()));
 
@@ -309,7 +329,8 @@ class ChildHomeServiceTests {
     @Test
     void crossingMidnightWhileWaitingForTurnLocksUsesOnlyTheCoordinatorExpiration() {
         var before = MIDNIGHT.minusNanos(1_000);
-        when(conversations.currentTime()).thenReturn(before, MIDNIGHT);
+        when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(before, MIDNIGHT);
+        when(conversations.currentTime()).thenReturn(MIDNIGHT);
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active())).thenReturn(Optional.of(closing()));
 
         var home = service.getHome(SESSION, CHILD, SESSION_ID);
@@ -325,11 +346,12 @@ class ChildHomeServiceTests {
     @Test
     void crossingMidnightWhileWaitingForTheLinkDiscardsTheIdAndObservesTheBoundary() {
         var before = MIDNIGHT.minusNanos(1_000);
-        when(conversations.currentTime()).thenReturn(before);
+        when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(before);
+        when(conversations.currentTime()).thenReturn(MIDNIGHT);
         when(conversations.findUnendedForUpdate(CHILD))
                 .thenReturn(Optional.of(active())).thenReturn(Optional.of(closing()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenAnswer(_ -> {
-            when(conversations.currentTime()).thenReturn(MIDNIGHT);
+            when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(MIDNIGHT);
             return true;
         });
 
@@ -350,7 +372,7 @@ class ChildHomeServiceTests {
     void doesNotPublishACandidateThatNoLongerMatchesTheFinalServiceDate() {
         when(conversations.findUnendedForUpdate(CHILD)).thenReturn(Optional.of(active()));
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenAnswer(_ -> {
-            when(conversations.currentTime()).thenReturn(NOW.minusDays(1));
+            when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(NOW.minusDays(1));
             return true;
         });
 
@@ -369,7 +391,7 @@ class ChildHomeServiceTests {
                 throw new InsufficientAuthenticationException("로그인이 필요합니다.");
             }
             return null;
-        }).when(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
+        }).when(security).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
         when(conversations.hasLinkForUpdate(SESSION.securityContextId(), CONVERSATION)).thenAnswer(_ -> {
             invalid.set(true);
             return true;
@@ -380,7 +402,7 @@ class ChildHomeServiceTests {
 
     @Test
     void usesTheFinalDatabaseTimeWhenTheClockCrossesOpeningDuringTheRequest() {
-        when(conversations.currentTime()).thenReturn(OffsetDateTime.parse("2026-10-03T07:59:59+09:00"),
+        when(authentication.requireCurrentStoredSessionCheckedAt(SESSION_ID, SESSION)).thenReturn(OffsetDateTime.parse("2026-10-03T07:59:59+09:00"),
                 OffsetDateTime.parse("2026-10-03T08:00:00+09:00"));
 
         var home = service.getHome(SESSION, CHILD, SESSION_ID);
@@ -429,7 +451,7 @@ class ChildHomeServiceTests {
                 throw new InsufficientAuthenticationException("로그인이 필요합니다.");
             }
             return null;
-        }).when(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
+        }).when(security).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
         when(closure.reconcile(eq(SESSION.accountId()), eq(CHILD), eq(CONVERSATION), eq(Trigger.OBSERVE), any(Runnable.class))).thenAnswer(_ -> {
             invalid.set(true);
             return new ClosureResult(null, true, NOW);

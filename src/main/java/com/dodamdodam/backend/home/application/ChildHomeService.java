@@ -88,16 +88,16 @@ public class ChildHomeService {
         return checkedAt;
     }
 
-    /** 잠금 대기 뒤 업무 문맥과 실제 저장 세션을 모두 검증한 다음 기존 DB 시각을 읽는다. */
+    /** 잠금 대기 뒤 저장 세션까지 검증한 문맥 SQL의 시각을 업무 판정에 재사용한다. */
     private OffsetDateTime checkedTime(AuthenticatedSession session, String sessionId) {
-        requireCurrentSession(session, sessionId);
-        return conversations.currentTime();
+        return requireCurrentSession(session, sessionId);
     }
 
-    /** 업무 시각을 갱신하지 않고 현재 문맥·저장 세션을 검증하여 실패 시 전체 정리를 롤백한다. */
-    private void requireCurrentSession(AuthenticatedSession session, String sessionId) {
-        security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-        authentication.requireCurrentStoredSession(sessionId, session);
+    /** 최초와 동일한 ID의 잠금을 보유한 Tx에서 재검사하며 마지막 호출의 반환 시각은 사용하지 않는다. */
+    private OffsetDateTime requireCurrentSession(AuthenticatedSession session, String sessionId) {
+        // 문맥 무효가 저장 세션 조회 장애보다 먼저 401이 되는 기존 순서를 유지한다.
+        security.requireCurrentContextAfterLock(session.accountId(), session.securityContextId());
+        return authentication.requireCurrentStoredSessionCheckedAt(sessionId, session);
     }
 
     /** 조정기 내부의 추가 잠금 대기 뒤에도 같은 업무 Tx에서 인증을 재검사한다. */

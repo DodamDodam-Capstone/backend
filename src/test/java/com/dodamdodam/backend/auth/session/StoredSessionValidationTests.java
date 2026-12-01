@@ -3,6 +3,7 @@ package com.dodamdodam.backend.auth.session;
 import com.dodamdodam.backend.TestcontainersConfiguration;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -29,12 +30,16 @@ import org.springframework.session.Session;
 import org.springframework.session.SessionRepository;
 import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.ArgumentMatchers.anyString;
 
 /** 요청 객체와 분리된 실제 JDBC 저장 상태로 공통 재검증 계약을 확인한다. */
 @Import(TestcontainersConfiguration.class)
@@ -48,6 +53,8 @@ class StoredSessionValidationTests {
     @Autowired private JdbcIndexedSessionRepository sessions;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private PlatformTransactionManager transactions;
+    @Autowired private SessionSecurityRepository security;
+    @MockitoSpyBean private TransactionalStoredSessionLookup transactionalLookup;
 
     @BeforeEach
     void clearDatabase() {
@@ -146,6 +153,10 @@ class StoredSessionValidationTests {
             assertThatThrownBy(() -> authentication.requireCurrentStoredSession(fixture.session().getId(), fixture.context()))
                     .isInstanceOf(AuthStateUnavailableException.class)
                     .hasCauseInstanceOf(org.springframework.dao.DataAccessException.class);
+            assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(_ ->
+                    authentication.requireCurrentStoredSessionCheckedAt(fixture.session().getId(), fixture.context())))
+                    .isInstanceOf(AuthStateUnavailableException.class)
+                    .hasCauseInstanceOf(org.springframework.dao.DataAccessException.class);
         }
         finally {
             jdbc.execute("ALTER TABLE unavailable_stored_session RENAME TO " + table);
@@ -155,6 +166,121 @@ class StoredSessionValidationTests {
     private void assertInvalid(Fixture fixture) {
         assertThatThrownBy(() -> authentication.requireCurrentStoredSession(fixture.session().getId(), fixture.context()))
                 .isInstanceOf(InsufficientAuthenticationException.class);
+        assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(_ ->
+                authentication.requireCurrentStoredSessionCheckedAt(fixture.session().getId(), fixture.context())))
+                .isInstanceOf(InsufficientAuthenticationException.class);
+    }
+
+    /** MANDATORY는 외부 진입에도 적용되며 self-invocation의 실제 Tx는 기존 진입 메서드가 보장한다. */
+    @Test
+    void requiresAnExistingTransactionForBothContextChecksAndTheTimedStoredLookup() {
+        var fixture = authenticated(-1);
+        assertThatThrownBy(() -> security.requireCurrentContextForUpdate(
+                fixture.context().accountId(), fixture.context().securityContextId()))
+                .isInstanceOf(org.springframework.transaction.IllegalTransactionStateException.class);
+        assertThatThrownBy(() -> security.requireCurrentContextAfterLock(
+                fixture.context().accountId(), fixture.context().securityContextId()))
+                .isInstanceOf(org.springframework.transaction.IllegalTransactionStateException.class);
+        assertThatThrownBy(() -> authentication.requireCurrentStoredSessionCheckedAt(fixture.session().getId(), fixture.context()))
+                .isInstanceOf(org.springframework.transaction.IllegalTransactionStateException.class);
+    }
+
+    /** 반환 시각을 조작하지 않고 JDBC 세션 읽기 직후보다 늦은 clock_timestamp와 동일 연결을 확인한다. */
+    @Test
+    void returnsTheActualContextTimeAfterStoredSessionLookupInsteadOfTheTransactionStart() {
+        var fixture = authenticated(-1);
+        var afterStoredRead = new java.util.concurrent.atomic.AtomicReference<OffsetDateTime>();
+        TransactionalStoredSessionLookup target = AopTestUtils.getUltimateTargetObject(transactionalLookup);
+        doAnswer(invocation -> {
+            var stored = invocation.callRealMethod();
+            afterStoredRead.set(dbTime());
+            return stored;
+        }).when(target).findById(anyString());
+
+        new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+            var start = jdbc.queryForObject("SELECT CURRENT_TIMESTAMP", OffsetDateTime.class);
+            var pid = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+            security.requireCurrentContextForUpdate(fixture.context().accountId(), fixture.context().securityContextId());
+            security.requireCurrentContextAfterLock(fixture.context().accountId(), fixture.context().securityContextId());
+            var checkedAt = authentication.requireCurrentStoredSessionCheckedAt(fixture.session().getId(), fixture.context());
+
+            assertThat(checkedAt).isAfter(start).isAfterOrEqualTo(afterStoredRead.get()).isBeforeOrEqualTo(dbTime());
+            assertThat(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class)).isEqualTo(pid);
+        });
+    }
+
+    /** 실제 계정 잠금 대기를 확인한 뒤 해제하며 Tx 시작 이후의 실제 DB 시각을 검증한다. */
+    @Test
+    void returnsFreshDatabaseTimeAfterWaitingForTheInitialAccountLock() throws Exception {
+        var fixture = authenticated(-1);
+        var waitingPid = new CompletableFuture<Integer>();
+        var worker = new java.util.concurrent.atomic.AtomicReference<CompletableFuture<OffsetDateTime>>();
+        var releasedAt = new TransactionTemplate(transactions).execute(_ -> {
+            jdbc.queryForList("SELECT id FROM accounts WHERE id = ? FOR UPDATE", fixture.context().accountId());
+            worker.set(CompletableFuture.supplyAsync(() -> new TransactionTemplate(transactions).execute(status -> {
+                waitingPid.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                security.requireCurrentContextForUpdate(fixture.context().accountId(), fixture.context().securityContextId());
+                security.requireCurrentContextAfterLock(fixture.context().accountId(), fixture.context().securityContextId());
+                return authentication.requireCurrentStoredSessionCheckedAt(fixture.session().getId(), fixture.context());
+            })));
+            try {
+                var pid = waitingPid.get(5, TimeUnit.SECONDS);
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!Boolean.TRUE.equals(jdbc.queryForObject(
+                        "SELECT cardinality(pg_blocking_pids(?)) > 0", Boolean.class, pid))) {
+                    if (System.nanoTime() > until) {
+                        throw new AssertionError("실제 계정 잠금 대기를 확인하지 못했습니다.");
+                    }
+                    Thread.yield();
+                }
+                return dbTime();
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        });
+        assertThat(worker.get().get(5, TimeUnit.SECONDS)).isAfterOrEqualTo(releasedAt);
+    }
+
+    /** 같은 잠금을 계속 보유해도 시간 경과에 따른 실제 문맥 만료를 거부하고 업무 변경을 롤백한다. */
+    @Test
+    void rejectsTheRealDatabaseExpiryBoundaryWithoutReplacingTheReturnedTime() {
+        var fixture = authenticated(-1);
+        var before = jdbc.queryForMap("SELECT * FROM accounts WHERE id = ?", fixture.context().accountId());
+        assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+            security.requireCurrentContextForUpdate(fixture.context().accountId(), fixture.context().securityContextId());
+            jdbc.update("""
+                    UPDATE session_security SET expires_at = clock_timestamp() + INTERVAL '2 seconds' WHERE id = ?
+                    """, fixture.context().securityContextId());
+            var expiresAt = jdbc.queryForObject("SELECT expires_at FROM session_security WHERE id = ?",
+                    OffsetDateTime.class, fixture.context().securityContextId());
+            assertThat(authentication.requireCurrentStoredSessionCheckedAt(fixture.session().getId(), fixture.context()))
+                    .isBefore(expiresAt);
+            jdbc.update("UPDATE accounts SET email = 'expiry-rollback@example.invalid' WHERE id = ?", fixture.context().accountId());
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (dbTime().isBefore(expiresAt)) {
+                if (System.nanoTime() > until) {
+                    throw new AssertionError("DB 시각이 문맥 만료 경계에 도달하지 않았습니다.");
+                }
+                Thread.yield();
+            }
+            assertThatThrownBy(() -> security.requireCurrentContextAfterLock(
+                    fixture.context().accountId(), fixture.context().securityContextId()))
+                    .isInstanceOf(InsufficientAuthenticationException.class);
+            authentication.requireCurrentStoredSessionCheckedAt(fixture.session().getId(), fixture.context());
+        })).isInstanceOf(InsufficientAuthenticationException.class);
+        assertThat(jdbc.queryForMap("SELECT * FROM accounts WHERE id = ?", fixture.context().accountId())).isEqualTo(before);
+    }
+
+    /** equality는 PostgreSQL의 실제 마이크로초 값을 사용해 기존 strict-before 정책을 확인한다. */
+    @Test
+    void contextValidityRejectsEqualityAtTheDatabasePrecision() {
+        var now = dbTime();
+        assertThat(new SessionSecurityRepository.SessionValidity(0, 0, null, now, now).isValid()).isFalse();
+        assertThat(new SessionSecurityRepository.SessionValidity(0, 0, null, now.plusNanos(1_000), now).isValid()).isTrue();
+    }
+
+    private OffsetDateTime dbTime() {
+        return jdbc.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class);
     }
 
     /** 작은 풀을 전부 점유해도 업무 Tx 안의 검증이 추가 커넥션을 요구하지 않는다. */
@@ -177,6 +303,7 @@ class StoredSessionValidationTests {
                         throw new AssertionError(failure);
                     }
                     authentication.requireCurrentStoredSession(fixture.session().getId(), fixture.context());
+                    authentication.requireCurrentStoredSessionCheckedAt(fixture.session().getId(), fixture.context());
                     assertThat(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class)).isEqualTo(connection);
                 });
                 return null;
