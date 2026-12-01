@@ -98,7 +98,7 @@ final class HomeSqlRecorder implements Filter, Ordered {
     Connection wrap(Connection original) {
         return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Connection.class},
                 (proxy, method, args) -> {
-                    var result = invoke(original, method, args);
+                    var result = invoke(proxy, original, method, args);
                     // 현재 PG JDBC의 이 호출은 내부 SHOW를 직접 실행하므로 Statement proxy와 중복되지 않는다.
                     if (method.getName().equals("getTransactionIsolation")) {
                         record("SHOW TRANSACTION ISOLATION LEVEL");
@@ -125,7 +125,7 @@ final class HomeSqlRecorder implements Filter, Ordered {
                     record(query);
                 }
             }
-            return invoke(original, method, args);
+            return invoke(proxy, original, method, args);
         });
     }
 
@@ -142,7 +142,16 @@ final class HomeSqlRecorder implements Filter, Ordered {
                 || (!selected.equals("OUTSIDE") && sql.equals("SELECT CLOCK_TIMESTAMP()"));
     }
 
-    private static Object invoke(Object target, Method method, Object[] args) throws Throwable {
+    /** equals·hashCode는 프록시 자체를 식별하고 나머지는 기존 JDBC 객체에 위임한다. */
+    private static Object invoke(Object proxy, Object target, Method method, Object[] args) throws Throwable {
+        if (method.getDeclaringClass() == Object.class) {
+            if (method.getName().equals("equals")) {
+                return proxy == args[0];
+            }
+            if (method.getName().equals("hashCode")) {
+                return System.identityHashCode(proxy);
+            }
+        }
         try {
             return method.invoke(target, args);
         } catch (InvocationTargetException failure) {
