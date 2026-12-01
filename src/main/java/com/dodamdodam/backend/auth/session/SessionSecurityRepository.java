@@ -2,6 +2,7 @@ package com.dodamdodam.backend.auth.session;
 
 import com.dodamdodam.backend.auth.exception.PasswordLoginException;
 import java.time.OffsetDateTime;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.core.convert.ConversionException;
 import org.springframework.dao.DataAccessException;
@@ -81,7 +82,13 @@ public class SessionSecurityRepository {
         invalidatePinCredentials(context.accountId(), context.securityContextId(), revokedAt);
     }
 
+    /** 기존 boolean 계약은 같은 유효성 판정 SQL을 공유한다. */
     public boolean isCurrentContext(UUID accountId, UUID securityContextId) {
+        return findCurrentContextValidity(accountId, securityContextId).filter(SessionValidity::isValid).isPresent();
+    }
+
+    /** 호출 시점의 DB 시각과 문맥 상태를 함께 읽으며 잠금 획득이나 인증 결과 캐싱은 하지 않는다. */
+    Optional<SessionValidity> findCurrentContextValidity(UUID accountId, UUID securityContextId) {
         var states = jdbcTemplate.query("""
                 SELECT s.session_version, a.session_version AS account_version,
                        s.revoked_at, s.expires_at, clock_timestamp() AS checked_at
@@ -92,7 +99,7 @@ public class SessionSecurityRepository {
                 result.getObject("revoked_at", OffsetDateTime.class),
                 result.getObject("expires_at", OffsetDateTime.class),
                 result.getObject("checked_at", OffsetDateTime.class)), securityContextId, accountId);
-        return !states.isEmpty() && states.getFirst().isValid();
+        return states.stream().findFirst();
     }
 
     record SessionValidity(long sessionVersion, long accountVersion, OffsetDateTime revokedAt,
@@ -115,12 +122,30 @@ public class SessionSecurityRepository {
                     SELECT id FROM session_security WHERE id = ? AND account_id = ? FOR UPDATE
                     """, UUID.class, securityContextId, accountId);
             // 잠금 대기가 끝난 뒤 기존 규칙과 새 DB 시각으로 다시 확인한다.
-            if (contexts.isEmpty() || !isCurrentContext(accountId, securityContextId)) {
+            if (contexts.isEmpty()) {
+                throw new InsufficientAuthenticationException("로그인이 필요합니다.");
+            }
+            // self-invocation이어도 외부 진입 메서드의 MANDATORY와 같은 Tx가 이미 적용돼 있다.
+            requireCurrentContextAfterLock(accountId, securityContextId);
+        }
+        catch (DataAccessException | TransactionException | ConversionException failure) {
+            // 자녀 업무 트랜잭션 전체가 아니라 인증 검사 실패만 구분한다.
+            throw new AuthStateUnavailableException(failure);
+        }
+    }
+
+    /**
+     * 같은 계정·문맥 ID를 requireCurrentContextForUpdate로 잠근 동일 Tx에서만 재검사한다.
+     * MANDATORY는 Tx 존재만 보장하므로 행 잠금 보유와 동일 ID 사용은 호출자가 보장해야 한다.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void requireCurrentContextAfterLock(UUID accountId, UUID securityContextId) {
+        try {
+            if (!isCurrentContext(accountId, securityContextId)) {
                 throw new InsufficientAuthenticationException("로그인이 필요합니다.");
             }
         }
         catch (DataAccessException | TransactionException | ConversionException failure) {
-            // 자녀 업무 트랜잭션 전체가 아니라 인증 검사 실패만 구분한다.
             throw new AuthStateUnavailableException(failure);
         }
     }

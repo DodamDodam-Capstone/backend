@@ -15,6 +15,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.security.authentication.InsufficientAuthenticationException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -29,11 +32,14 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import com.dodamdodam.backend.conversation.infrastructure.ConversationClosureProperties;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.times;
 
 @Import(TestcontainersConfiguration.class)
 @SpringBootTest(properties = {"spring.session.jdbc.cleanup-cron=-"})
@@ -49,6 +55,7 @@ class ConversationClosureCoordinatorTests {
     @Autowired private ConversationService starts;
     @Autowired private SessionSecurityRepository security;
     @Autowired private PlatformTransactionManager transactions;
+    @Autowired private ConversationClosureProperties properties;
     @MockitoSpyBean private ConversationRepository clock;
 
     @BeforeEach
@@ -325,6 +332,97 @@ class ConversationClosureCoordinatorTests {
         }
         assertThat(conversation(fixture)).isEqualTo(beforeConversation);
         assertThat(jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", turnId)).isEqualTo(beforeTurn);
+        assertThat(recovery(fixture.session().securityContextId())).isNull();
+    }
+
+    /** PROCESSING이 남으면 만료 판정 시각을 반환하고 더 늦은 업무 시각을 읽지 않는다. */
+    @Test
+    void pendingClosureReturnsTheExactExpirationCutoff() {
+        var fixture = fixture();
+        var deadline = NOW;
+        var turnId = turn(fixture, "PROCESSING", "OMITTED", "OMITTED", deadline);
+        var before = jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", turnId);
+        doReturn(deadline.minusNanos(2_000), deadline.minusNanos(1_000), deadline.plusSeconds(1)).when(clock).currentTime();
+
+        var result = reconcile(fixture);
+
+        assertThat(result.checkedAt()).isEqualTo(deadline.minusNanos(1_000));
+        assertThat(result.state().status()).isEqualTo("CLOSING");
+        assertThat(result.endedNow()).isFalse();
+        assertThat(jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", turnId)).isEqualTo(before);
+        verify(clock, times(2)).currentTime();
+    }
+
+    /** 기존 내부 호출도 발화 만료와 실제 종료·요약·복구 기한의 서로 다른 의미를 보존한다. */
+    @Test
+    void endedCutoffKeepsExpirationAndClosureTimesDistinctAndNeverExtendsRecovery() {
+        var fixture = fixture();
+        var terminal = turn(fixture, "SUCCEEDED", "VISIBLE", "VISIBLE", NOW.minusHours(1));
+        var pending = turn(fixture, "PROCESSING", "OMITTED", "OMITTED", NOW);
+        var terminalBefore = jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", terminal);
+        var expiredAt = NOW.plusNanos(1_000);
+        var endedAt = NOW.plusSeconds(5);
+        doReturn(NOW.minusNanos(1_000), expiredAt, endedAt).when(clock).currentTime();
+
+        var result = reconcile(fixture);
+
+        assertThat(result.checkedAt()).isEqualTo(endedAt);
+        assertThat(result.endedNow()).isTrue();
+        assertThat(result.state().endedAt().toInstant()).isEqualTo(endedAt.toInstant());
+        assertThat(time("SELECT completed_at FROM conversation_turns WHERE id = ?", pending)).isEqualTo(expiredAt);
+        assertThat(time("SELECT summary_started_at FROM conversations WHERE id = ?", fixture.conversationId())).isEqualTo(endedAt);
+        assertThat(time("SELECT summary_deadline_at FROM conversations WHERE id = ?", fixture.conversationId()))
+                .isEqualTo(endedAt.plus(properties.summaryProcessingTimeout()));
+        assertThat(recovery(fixture.session().securityContextId())).isEqualTo(endedAt.plusSeconds(600));
+        assertThat(jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", terminal)).isEqualTo(terminalBefore);
+        var conversationBefore = conversation(fixture);
+        var linksBefore = jdbc.queryForList("SELECT * FROM conversation_session_links");
+        doReturn(endedAt.plusHours(1)).when(clock).currentTime();
+        var repeated = reconcile(fixture);
+        assertThat(repeated.endedNow()).isFalse();
+        assertThat(repeated.checkedAt()).isEqualTo(endedAt.plusHours(1));
+        assertThat(conversation(fixture)).isEqualTo(conversationBefore);
+        assertThat(jdbc.queryForList("SELECT * FROM conversation_session_links")).isEqualTo(linksBefore);
+    }
+
+    /** 오버로드도 외부 프록시의 REQUIRED Tx를 사용하며 각 잠금 뒤 인증 실패는 모두 롤백한다. */
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2, 3})
+    void authenticationGuardRollsBackEarlierClosureWrites(int rejectAt) {
+        var fixture = fixture();
+        var turnId = turn(fixture, "PROCESSING", "OMITTED", "OMITTED", NOW);
+        var beforeConversation = conversation(fixture);
+        var beforeTurn = jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", turnId);
+        var beforeLinks = jdbc.queryForList("SELECT * FROM conversation_session_links");
+        var checks = new AtomicInteger();
+
+        assertThrows(InsufficientAuthenticationException.class, () -> coordinator.reconcile(fixture.session().accountId(),
+                fixture.childId(), fixture.conversationId(), Trigger.OBSERVE, () -> {
+                    assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+                    if (checks.incrementAndGet() == rejectAt) {
+                        throw new InsufficientAuthenticationException("로그인이 필요합니다.");
+                    }
+                }));
+
+        assertThat(checks.get()).isEqualTo(rejectAt);
+        assertThat(conversation(fixture)).isEqualTo(beforeConversation);
+        assertThat(jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", turnId)).isEqualTo(beforeTurn);
+        assertThat(jdbc.queryForList("SELECT * FROM conversation_session_links")).isEqualTo(beforeLinks);
+    }
+
+    /** 기존 오버로드의 내부 호출이 별도 Tx를 만들지 않고 호출자 커넥션을 유지한다. */
+    @Test
+    void bothReconcileOverloadsJoinTheCallersTransaction() {
+        var fixture = fixture();
+        var before = conversation(fixture);
+        new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            var connection = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+            coordinator.reconcile(fixture.session().accountId(), fixture.childId(), fixture.conversationId(), Trigger.OBSERVE,
+                    () -> assertThat(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class)).isEqualTo(connection));
+            assertThat(reconcile(fixture).state().status()).isEqualTo("ENDED");
+            status.setRollbackOnly();
+        });
+        assertThat(conversation(fixture)).isEqualTo(before);
         assertThat(recovery(fixture.session().securityContextId())).isNull();
     }
 
