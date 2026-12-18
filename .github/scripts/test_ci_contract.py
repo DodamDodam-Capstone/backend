@@ -61,6 +61,18 @@ class CiContractTests(unittest.TestCase):
                 else:
                     self.assertEqual(result.stdout, "")
 
+    def test_close_linked_issues_after_development_merge(self):
+        # 공개 저장소의 기본 이벤트 정책에서 실행 가능한 병합 경로를 유지한다.
+        workflow = (ROOT / ".github/workflows/close-linked-issues.yml").read_text()
+        self.assertNotIn("pull_request_target:", workflow)
+        self.assertIn("  pull_request:\n    branches: [development]\n    types: [closed]", workflow)
+        self.assertIn("github.event.pull_request.merged == true", workflow)
+        self.assertIn("github.event.pull_request.head.repo.id == github.event.repository.id", workflow)
+        self.assertIn("PR_BODY: ${{ github.event.pull_request.body }}", workflow)
+        self.assertIn("  contents: read\n  issues: write", workflow)
+        self.assertIn("repository: DodamDodam-Capstone/integration", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+
     def test_build_detection(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         step = workflow.split("      - name: Detect build system\n", 1)[1]
