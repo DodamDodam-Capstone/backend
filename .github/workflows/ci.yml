@@ -18,7 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: PR evidence ${{ github.event.pull_request.number }} ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} ${{ github.sha }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -28,6 +29,8 @@ jobs:
         run: python3 .github/scripts/check_agent_policy.py
       - name: CI contract regression checks
         run: python3 .github/scripts/test_ci_contract.py
+      - name: Dependabot observe regression checks
+        run: python3 .github/scripts/test_dependabot_merge.py
       - name: Release and PR contract regression checks
         run: python3 .github/scripts/test_release.py
       - name: Compose configuration and cookie checks
@@ -59,9 +62,20 @@ jobs:
           verify-signature: true
           java-version: ${{ steps.build.outputs.java-version }}
           cache: ${{ steps.build.outputs.system }}
+      - name: Verify Wrapper distribution
+        id: wrapper
+        if: >-
+          github.event_name == 'pull_request' && github.base_ref == 'development' &&
+          github.event.pull_request.user.id == 49699333 &&
+          github.event.pull_request.head.repo.id == github.event.repository.id &&
+          startsWith(github.head_ref, 'dependabot/gradle/development/gradle-wrapper-')
+        run: python3 .github/scripts/dependabot_merge.py prepare
       - name: Gradle checks
         if: steps.build.outputs.system == 'gradle'
         run: ./gradlew clean check --no-daemon
+      - name: Gradle SHA-256 ${{ steps.wrapper.outputs.digest }}
+        if: always() && steps.wrapper.outputs.digest != ''
+        run: git restore -- gradle/wrapper/gradle-wrapper.properties
       - name: Maven checks
         if: steps.build.outputs.system == 'maven'
         run: ./mvnw -B verify

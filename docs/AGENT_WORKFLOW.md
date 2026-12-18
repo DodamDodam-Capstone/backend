@@ -65,6 +65,7 @@ Jira 사이트는 `https://dodamdodam.atlassian.net`, 프로젝트 키는 `SCRUM
 - 모든 필수 CI와 review conversation을 해결한다. 마지막 push를 하지 않은 다른 팀원의 승인을 받으며, 새 commit 이후 승인을 다시 확인한다.
 - 필수 검사는 `backend-quality`, `gitmoji-conventional-title`, `jira-issue-key`다. 정확한 검사·승인 요구사항은 실제 Ruleset과 [팀 업무 가이드](TEAM_WORKFLOW_GUIDE.md)로 확인한다.
 - Dependabot 등 기존 정책에 명시된 Bot은 Jira 키 검사만 예외다. 에이전트가 자기 작업을 Bot 작업으로 분류해 검사를 우회하지 않는다.
+- [Dependabot 관찰 모드](TEAM_WORKFLOW_GUIDE.md#dependabot-관찰-모드)는 읽기 전용이다. `python3 .github/scripts/test_dependabot_merge.py`로 검증한다. 기본 브랜치 반영 전에는 테스트와 읽기 전용 재생 결과를 실제 이벤트 수신과 구분한다.
 - 작업 브랜치 자동 삭제를 사용하지 않는다. sprint 정리 시 팀의 수동 삭제 절차를 따른다.
 
 ## 5. GitHub 업로드와 작성자 표기

@@ -1,0 +1,44 @@
+name: Dependabot observe
+
+on:
+  workflow_run:
+    workflows: [Backend CI, PR Title, Jira Key]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 관찰할 PR 번호
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+  checks: read
+
+concurrency:
+  group: dependabot-observe-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    if: >-
+      github.repository == 'DodamDodam-Capstone/backend' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.workflow_run.event == 'pull_request' &&
+       startsWith(github.event.workflow_run.head_branch, 'dependabot/gradle/development/gradle-wrapper-'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # PR 코드나 이전 빌드 산출물을 실행하지 않는다.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: 읽기 전용 판정
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/dependabot_merge.py observe

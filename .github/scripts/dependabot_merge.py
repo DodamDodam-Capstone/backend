@@ -1,8 +1,19 @@
 """SCRUM-209. 승인·병합 없이 공식 Wrapper 패치의 검증 결과만 기록한다."""
 
+import base64
+from datetime import datetime, timezone
 import hashlib
+import json
+import os
+from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
 import urllib.request
+
+from release import api
 
 REPO = "DodamDodam-Capstone/backend"
 REPO_ID = 1340757090
@@ -105,3 +116,240 @@ def verify_zip(version):
     if not size or digest.hexdigest() != expected:
         raise ValueError("integrity")
     return expected
+
+
+WORKFLOWS = {
+    339494239: (".github/workflows/ci.yml", "backend-quality"),
+    339494242: (".github/workflows/pr-title.yml", "gitmoji-conventional-title"),
+    339588446: (".github/workflows/jira-key.yml", "jira-issue-key"),
+}
+REVIEWS = """query($n:Int!, $cursor:String) {
+  repository(owner:"DodamDodam-Capstone", name:"backend") {
+    pullRequest(number:$n) {
+      headRefOid baseRefOid reviewDecision
+      latestOpinionatedReviews(first:100) { nodes { state } pageInfo { hasNextPage } }
+      reviewThreads(first:100, after:$cursor) {
+        nodes { isResolved } pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}"""
+
+
+def get(path):
+    return api(f"repos/{REPO}/{path}")
+
+
+def wrapper_change(base, head):
+    trees = [get(f"git/trees/{sha}?recursive=1") for sha in (base, head)]
+    if not only_wrapper(*trees):
+        return None
+
+    def source(tree):
+        sha = next(f["sha"] for f in tree["tree"] if f["path"] == FILE)
+        blob = get(f"git/blobs/{sha}")
+        raw = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
+        if blob["sha"] != sha or len(raw) != blob["size"] or len(raw) > 4096:
+            raise ValueError("blob")
+        return raw
+
+    return versions(*map(source, trees))
+
+
+def rules_ok():
+    rules = {(r["ruleset_id"], r["type"]): r.get("parameters") for r in get("rules/branches/development")}
+    approval = rules[21153778, "pull_request"]
+    checks = rules[21153778, "required_status_checks"]
+    teams = rules[27601021, "pull_request"]["required_reviewers"]
+    return (approval["required_approving_review_count"] == 1 and approval["require_last_push_approval"]
+            and approval["dismiss_stale_reviews_on_push"] and approval["required_review_thread_resolution"]
+            and checks["strict_required_status_checks_policy"]
+            and {c["context"] for c in checks["required_status_checks"]} == {job for _, job in WORKFLOWS.values()}
+            and any(t["reviewer"]["id"] == 19194935 and t["minimum_approvals"] == 1
+                    and "/gradle*" in t["file_patterns"] for t in teams))
+
+
+def review_status(pr):
+    cursor = None
+    while True:
+        result = api("graphql", {"query": REVIEWS, "variables": {"n": pr["number"], "cursor": cursor}})
+        if result.get("errors"):
+            raise ValueError("reviews")
+        current = result["data"]["repository"]["pullRequest"]
+        if current["headRefOid"] != pr["head"]["sha"] or current["baseRefOid"] != pr["base"]["sha"]:
+            return "STALE"
+        reviews = current["latestOpinionatedReviews"]
+        if reviews["pageInfo"]["hasNextPage"]:
+            return "INCOMPLETE"
+        if current["reviewDecision"] == "CHANGES_REQUESTED" or any(
+                r["state"] == "CHANGES_REQUESTED" for r in reviews["nodes"]):
+            return "CHANGES_REQUESTED"
+        threads = current["reviewThreads"]
+        if any(t["isResolved"] is not True for t in threads["nodes"]):
+            return "UNRESOLVED"
+        if not threads["pageInfo"]["hasNextPage"]:
+            return current["reviewDecision"]
+        cursor = threads["pageInfo"]["endCursor"]
+        if not cursor:
+            raise ValueError("cursor")
+
+
+def matches(run, pr):
+    links = run["pull_requests"]
+    return (run["event"] == "pull_request" and run["workflow_id"] in WORKFLOWS
+            and run["path"] == WORKFLOWS[run["workflow_id"]][0]
+            and run["repository"]["id"] == run["head_repository"]["id"] == REPO_ID
+            and run["head_sha"] == pr["head"]["sha"] and len(links) == 1
+            and links[0]["number"] == pr["number"]
+            and all(links[0][side]["repo"]["id"] == REPO_ID and links[0][side]["sha"] == pr[side]["sha"]
+                    for side in ("head", "base")))
+
+
+def evidence(run, pr):
+    if not matches(run, pr) or run["status"] != "completed" or run["conclusion"] != "success":
+        return None
+    name = WORKFLOWS[run["workflow_id"]][1]
+    page = get(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+    jobs = [job for job in page["jobs"] if job["name"] == name]
+    if page["total_count"] != len(page["jobs"]) or len(jobs) != 1:
+        return None
+    job = jobs[0]
+    check = get(f"check-runs/{job['id']}")
+    if (job["run_id"] != run["id"] or job["run_attempt"] != run["run_attempt"]
+            or check["app"]["id"] != 15368 or check["app"]["slug"] != "github-actions"
+            or check["name"] != name or job["head_sha"] != run["head_sha"] or check["head_sha"] != run["head_sha"]
+            or check["conclusion"] != "success" or job["conclusion"] != "success"):
+        return None
+    # check run의 head SHA와 checkout이 테스트한 임시 병합 SHA는 서로 다르다.
+    passed = {s["name"] for s in job["steps"] if s["conclusion"] == "success"}
+    marker = f"PR evidence {pr['number']} {pr['base']['sha']} {pr['head']['sha']} {pr['merge_commit_sha']}"
+    if marker not in passed:
+        return None
+    if name != "backend-quality":
+        return True
+    hashes = [s.split()[-1] for s in passed if re.fullmatch("Gradle SHA-256 [0-9a-f]{64}", s)]
+    return hashes[0] if "Gradle checks" in passed and len(hashes) == 1 else None
+
+
+def checks(pr, trigger, notes):
+    page = get(f"actions/runs?event=pull_request&head_sha={pr['head']['sha']}&per_page=100")
+    runs = page["workflow_runs"]
+    if page["total_count"] != len(runs):
+        return None
+    digest = None
+    for wid, (_, job) in WORKFLOWS.items():
+        latest = max((r for r in runs if r["workflow_id"] == wid),
+                     key=lambda r: (r["id"], r["run_attempt"]), default=None)
+        if not latest:
+            return None
+        url = f"https://github.com/{REPO}/actions/runs/{latest['id']}/attempts/{latest['run_attempt']}"
+        notes.append(f"[{job}]({url})")
+        if trigger and wid == trigger["workflow_id"] and any(
+                latest[k] != trigger[k] for k in ("id", "run_attempt", "conclusion")):
+            return None
+        proof = evidence(latest, pr)
+        if not proof:
+            return None
+        if job == "backend-quality":
+            digest = proof
+    return digest
+
+
+
+def inspect_pr(number, trigger, notes):
+    pr = get(f"pulls/{number}")
+    base, head = pr["base"]["sha"], pr["head"]["sha"]
+    notes.append(f"[#{number}](https://github.com/{REPO}/pull/{number}) head={head} base={base}")
+    if pr["number"] != number or not in_scope(pr):
+        return "MANUAL", "scope"
+    if trigger and not matches(trigger, pr):
+        return "WAIT", "stale-event"
+    commit = get(f"commits/{head}")
+    if commit["sha"] != head or not signed(commit):
+        return "MANUAL", "origin"
+    if (commit["parents"][0]["sha"] != base or get("git/ref/heads/development")["object"]["sha"] != base
+            or pr["mergeable"] is not True or not pr["merge_commit_sha"]):
+        return "WAIT", "base-or-conflict"
+    parents = get(f"git/commits/{pr['merge_commit_sha']}")["parents"]
+    if [p["sha"] for p in parents] != [base, head]:
+        return "WAIT", "merge-parents"
+    change = wrapper_change(base, head)
+    if not change or pr["head"]["ref"] != PREFIX + change[1]:
+        return "MANUAL", "diff"
+    notes.append(f"CANDIDATE {change[0]} → {change[1]}")
+    if not rules_ok():
+        return "MANUAL", "rules"
+    digest = checks(pr, trigger, notes)
+    if not digest:
+        return "WAIT", "checks"
+    review = review_status(pr)
+    if review in ("CHANGES_REQUESTED", "UNRESOLVED", "INCOMPLETE"):
+        return "MANUAL", review
+    if verify_zip(change[1]) != digest:
+        return "MANUAL", "checksum"
+    if review != "APPROVED" or pr["mergeable_state"] != "clean":
+        return "WAIT", "review-or-branch-protection"
+    current = get(f"pulls/{number}")
+    if (not in_scope(current) or current["mergeable"] is not True
+            or current["head"]["sha"] != head or current["base"]["sha"] != base
+            or current["merge_commit_sha"] != pr["merge_commit_sha"] or current["mergeable_state"] != "clean"):
+        return "WAIT", "changed"
+    return "ELIGIBLE", "observe-only"
+
+
+def prepare(pr):
+    # 품질 job의 작업 사본에만 체크섬을 넣어 캐시된 배포본 재사용을 피한다.
+    if not bot(pr["user"]) or not pr["head"]["ref"].startswith(PREFIX):
+        return
+    base, head = pr["base"]["sha"], pr["head"]["sha"]
+    paths = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", base, head])
+    path = Path(FILE)
+    if paths != (FILE + "\n").encode() or path.is_symlink() or not path.is_file():
+        return
+    old = subprocess.check_output(["git", "show", f"{base}:{FILE}"])
+    new = path.read_bytes()
+    change = versions(old, new)
+    if not change or pr["head"]["ref"] != PREFIX + change[1]:
+        return
+    digest = checksum(change[1])
+    home = tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"])
+    with open(os.environ["GITHUB_ENV"], "a") as env:
+        print(f"GRADLE_USER_HOME={home}", file=env)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(f"digest={digest}", file=output)
+    path.write_bytes(new + f"\ndistributionSha256Sum={digest}\n".encode())
+
+
+def observe(event, notes):
+    if event["repository"]["id"] != REPO_ID or event["repository"]["full_name"] != REPO:
+        return "MANUAL", "repository"
+    run = event.get("workflow_run")
+    if run is None:
+        number = int(event["inputs"]["pr"])
+    else:
+        if run["event"] != "pull_request" or len(run["pull_requests"]) != 1:
+            return "MANUAL", "unlinked"
+        number = run["pull_requests"][0]["number"]
+    if not isinstance(number, int) or number < 1:
+        return "MANUAL", "number"
+    return inspect_pr(number, run, notes)
+
+
+if __name__ == "__main__":
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if sys.argv[1:] == ["prepare"]:
+        prepare(event["pull_request"])
+    elif sys.argv[1:] == ["observe"]:
+        notes = [f"observe v1 · {datetime.now(timezone.utc).isoformat()}"]
+        try:
+            verdict, reason = observe(event, notes)
+        except (KeyError, ValueError, TypeError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+            # API 오류 본문이나 서명 정보를 요약에 노출하지 않는다.
+            verdict, reason = "MANUAL", f"verification-error ({type(error).__name__})"
+        notes.append(f"**{verdict}** · {reason}")
+        print("\n".join(notes))
+        if "GITHUB_STEP_SUMMARY" in os.environ:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                print("\n\n".join(notes), file=summary)
+    else:
+        raise SystemExit("expected prepare or observe")
