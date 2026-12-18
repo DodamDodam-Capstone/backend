@@ -161,11 +161,15 @@ def rules_ok():
     approval = rules[21153778, "pull_request"]
     checks = rules[21153778, "required_status_checks"]
     teams = rules[27601021, "pull_request"]["required_reviewers"]
-    return (approval["required_approving_review_count"] == 1 and approval["require_last_push_approval"]
+    protections = ("deletion", "non_fast_forward", "required_linear_history")
+    return (all((21153778, name) in rules for name in protections)
+            and approval["allowed_merge_methods"] == ["squash"]
+            and approval["required_approving_review_count"] == 1 and approval["require_last_push_approval"]
             and approval["dismiss_stale_reviews_on_push"] and approval["required_review_thread_resolution"]
             and checks["strict_required_status_checks_policy"]
             and {c["context"] for c in checks["required_status_checks"]} == {job for _, job in WORKFLOWS.values()}
-            and any(t["reviewer"]["id"] == 19194935 and t["minimum_approvals"] == 1
+            and all(c.get("integration_id") is None for c in checks["required_status_checks"])
+            and any(t["reviewer"] == {"type": "Team", "id": 19194935} and t["minimum_approvals"] == 1
                     and "/gradle*" in t["file_patterns"] for t in teams))
 
 
@@ -237,11 +241,13 @@ def checks(pr, trigger, notes):
     if page["total_count"] != len(runs):
         return None
     digest = None
+    attempts = []
     for wid, (_, job) in WORKFLOWS.items():
         latest = max((r for r in runs if r["workflow_id"] == wid),
-                     key=lambda r: (r["id"], r["run_attempt"]), default=None)
+                     key=lambda r: (r["run_number"], r["run_attempt"]), default=None)
         if not latest:
             return None
+        attempts.append((latest["id"], latest["run_attempt"]))
         url = f"https://github.com/{REPO}/actions/runs/{latest['id']}/attempts/{latest['run_attempt']}"
         notes.append(f"[{job}]({url})")
         if trigger and wid == trigger["workflow_id"] and any(
@@ -252,8 +258,7 @@ def checks(pr, trigger, notes):
             return None
         if job == "backend-quality":
             digest = proof
-    return digest
-
+    return digest, attempts
 
 
 def inspect_pr(number, trigger, notes):
@@ -279,16 +284,19 @@ def inspect_pr(number, trigger, notes):
     notes.append(f"CANDIDATE {change[0]} → {change[1]}")
     if not rules_ok():
         return "MANUAL", "rules"
-    digest = checks(pr, trigger, notes)
-    if not digest:
+    verified = checks(pr, trigger, notes)
+    if not verified:
         return "WAIT", "checks"
     review = review_status(pr)
     if review in ("CHANGES_REQUESTED", "UNRESOLVED", "INCOMPLETE"):
         return "MANUAL", review
-    if verify_zip(change[1]) != digest:
+    if verify_zip(change[1]) != verified[0]:
         return "MANUAL", "checksum"
     if review != "APPROVED" or pr["mergeable_state"] != "clean":
         return "WAIT", "review-or-branch-protection"
+    # ZIP을 받는 동안 같은 커밋의 CI 재시도나 리뷰 변경이 발생할 수 있다.
+    if checks(pr, trigger, []) != verified or review_status(pr) != review or not rules_ok():
+        return "WAIT", "changed-evidence"
     current = get(f"pulls/{number}")
     if (not in_scope(current) or current["mergeable"] is not True
             or current["head"]["sha"] != head or current["base"]["sha"] != base

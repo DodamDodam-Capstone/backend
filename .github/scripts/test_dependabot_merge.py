@@ -144,10 +144,16 @@ class PolicyTests(unittest.TestCase):
         with patch.object(policy, "get", side_effect=data.__getitem__), \
              patch.object(policy, "wrapper_change", return_value=("9.9.3", "9.9.4")), \
              patch.object(policy, "review_status", return_value="APPROVED") as review, \
-             patch.object(policy, "checks", return_value="d"*64), \
+             patch.object(policy, "checks", return_value=("d"*64, [(1, 1)])) as checks, \
              patch.object(policy, "rules_ok", return_value=True), \
              patch.object(policy, "verify_zip", return_value="d"*64), patch.object(policy, "api") as write:
             self.assertEqual(policy.inspect_pr(107, None, [])[0], "ELIGIBLE")
+            checks.side_effect = [("d"*64, [(1, 1)]), ("d"*64, [(1, 2)])]
+            self.assertEqual(policy.inspect_pr(107, None, [])[0], "WAIT")
+            checks.side_effect = None
+            review.side_effect = ["APPROVED", "UNRESOLVED"]
+            self.assertNotEqual(policy.inspect_pr(107, None, [])[0], "ELIGIBLE")
+            review.side_effect = None
             review.return_value = "REVIEW_REQUIRED"
             self.assertEqual(policy.inspect_pr(107, None, [])[0], "WAIT")
             review.return_value = "UNRESOLVED"
@@ -158,17 +164,41 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(policy.inspect_pr(107, None, [])[0], "MANUAL")
             write.assert_not_called()
 
+    def test_rules_and_publisher_drift(self):
+        def rule(name, **params):
+            return dict(type=name, ruleset_id=21153778, parameters=params)
+
+        checks = [dict(context=job) for _, job in policy.WORKFLOWS.values()]
+        team = dict(reviewer=dict(id=19194935, type="Team"), minimum_approvals=1, file_patterns=["/gradle*"])
+        rules = [
+            dict(type="pull_request", ruleset_id=27601021, parameters=dict(required_reviewers=[team])),
+            rule("pull_request", required_approving_review_count=1, require_last_push_approval=True,
+                 dismiss_stale_reviews_on_push=True, required_review_thread_resolution=True,
+                 allowed_merge_methods=["squash"]),
+            rule("required_status_checks", strict_required_status_checks_policy=True, required_status_checks=checks),
+            rule("required_linear_history"), rule("non_fast_forward"), rule("deletion"),
+        ]
+        with patch.object(policy, "get", return_value=rules):
+            self.assertTrue(policy.rules_ok())
+            checks[0]["integration_id"] = 123
+            self.assertFalse(policy.rules_ok())
+            del checks[0]["integration_id"]
+            rules.pop()
+            self.assertFalse(policy.rules_ok())
 
     def test_latest_run_supersedes_old_success(self):
-        runs = [dict(id=i, run_attempt=1, workflow_id=wid, conclusion="success")
+        runs = [dict(id=i+10, run_number=1, run_attempt=1, workflow_id=wid, conclusion="success")
                 for i, wid in enumerate(policy.WORKFLOWS)]
         page = dict(total_count=3, workflow_runs=runs)
         with patch.object(policy, "get", return_value=page), \
              patch.object(policy, "evidence", side_effect=lambda r, _: "d"*64 if r["conclusion"] == "success" else None):
             for trigger in runs:
-                self.assertEqual(policy.checks(pull(), trigger, []), "d"*64)
+                self.assertEqual(policy.checks(pull(), trigger, [])[0], "d"*64)
             page["total_count"] = 4
             self.assertIsNone(policy.checks(pull(), None, []))
+            runs.append({**runs[0], "id": 7, "run_number": 2, "conclusion": "cancelled"})
+            self.assertIsNone(policy.checks(pull(), None, []))
+            runs.pop()
             runs.append({**runs[0], "run_attempt": 2, "conclusion": "cancelled"})
             self.assertIsNone(policy.checks(pull(), runs[0], []))
             self.assertIsNone(policy.checks(pull(), None, []))
@@ -205,7 +235,7 @@ class PolicyTests(unittest.TestCase):
                 pr, commit(), {"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}, changed]), \
              patch.object(policy, "wrapper_change", return_value=("9.9.3", "9.9.4")), \
              patch.object(policy, "rules_ok", return_value=True), \
-             patch.object(policy, "checks", return_value="d"*64), \
+             patch.object(policy, "checks", return_value=("d"*64, [(1, 1)])), \
              patch.object(policy, "review_status", return_value="APPROVED"), \
              patch.object(policy, "verify_zip", return_value="d"*64):
             self.assertEqual(policy.inspect_pr(107, None, [])[0], "WAIT")
