@@ -18,8 +18,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ChildService {
 
-    // shortcut: 실제 캐릭터 목록 미정으로 등록을 거부함, 목록 확정 시 승인된 ID를 연결한다.
-    private static final Set<String> SUPPORTED_CHARACTER_IDS = Set.of();
+    // v0.4.0 P0에서는 여자 도담이만 등록할 수 있다.
+    private static final Set<String> SUPPORTED_CHARACTER_IDS = Set.of("dodam-girl");
 
     private final ChildRepository repository;
     private final SessionSecurityRepository securityRepository;

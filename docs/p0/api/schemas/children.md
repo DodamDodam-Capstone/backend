@@ -60,7 +60,7 @@
     },
     "characterId": {
       "type": "string",
-      "description": "영문·숫자·_·-로1~64자, 지원 목록에 없는 ID400 VALIDATION_FAILED. B-04.3 D06 입력 기준 확정. 실제 목록/기본값/폐기 ID/카탈로그 소유·AI 대응은 J-04 미결, dodam은 예시.",
+      "description": "아이 프로필에 저장된 캐릭터 ID. 영문·숫자·_·-로 1~64자. v0.4.0 P0의 신규 등록 값은 dodam-girl이다.",
       "minLength": 1,
       "maxLength": 64,
       "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
@@ -180,7 +180,7 @@
     },
     "characterId": {
       "type": "string",
-      "description": "영문·숫자·_·-로1~64자, 지원 목록에 없는 ID400 VALIDATION_FAILED. B-04.3 D06 입력 기준 확정. 실제 목록/기본값/폐기 ID/카탈로그 소유·AI 대응은 J-04 미결, dodam은 예시.",
+      "description": "영문·숫자·_·-로 1~64자(B-04.3 D06). v0.4.0 P0에서는 dodam-girl만 허용한다. 미지원 값은 characterId 필드 오류로 400 VALIDATION_FAILED를 반환한다.",
       "minLength": 1,
       "maxLength": 64,
       "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
