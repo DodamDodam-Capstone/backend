@@ -32,3 +32,10 @@ docs/.obsidian/
 
 # Local implementation plans and work logs
 /docs/superpowers/
+
+# Postman local settings
+/.postman/
+/postman/
+
+# Local architecture analysis
+/docs/analysis/2026-11-22-supabase/
