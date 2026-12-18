@@ -2,7 +2,6 @@ package com.dodamdodam.backend.child.api;
 
 import com.dodamdodam.backend.TestcontainersConfiguration;
 import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
-import com.dodamdodam.backend.child.application.ChildCatalogueTestConfiguration;
 import com.dodamdodam.backend.child.application.ChildService;
 import com.jayway.jsonpath.JsonPath;
 import jakarta.servlet.http.Cookie;
@@ -51,8 +50,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@Import({TestcontainersConfiguration.class, ChildCatalogueTestConfiguration.class,
-        ChildRegistrationContractTests.AccessProbe.class})
+@Import({TestcontainersConfiguration.class, ChildRegistrationContractTests.AccessProbe.class})
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @SpringBootTest(properties = {"spring.session.jdbc.cleanup-cron=-", "logging.level.org.springframework.security=INFO",
         "logging.level.org.springframework.session=INFO", "APP_CORS_ALLOWED_ORIGINS=http://localhost:5173"})
@@ -63,7 +61,7 @@ class ChildRegistrationContractTests {
     private static final String ACCESS_PATH = "/api/v1/child-contract/access/";
     private static final String BODY = """
             {"name": " 가나 ", "nickname": " 별 이 ", "birthDate": "2020-05-12", "gender": "FEMALE",
-             "interests": [" 공 룡 ", "그림"], "characterId": "test-character"}
+             "interests": [" 공 룡 ", "그림"], "characterId": "dodam-girl"}
             """;
 
     @Autowired private MockMvc mockMvc;
@@ -92,7 +90,7 @@ class ChildRegistrationContractTests {
                 .andExpect(jsonPath("$.data.gender").value("FEMALE"))
                 .andExpect(jsonPath("$.data.interests[0]").value("공 룡"))
                 .andExpect(jsonPath("$.data.interests[1]").value("그림"))
-                .andExpect(jsonPath("$.data.characterId").value("test-character"))
+                .andExpect(jsonPath("$.data.characterId").value("dodam-girl"))
                 .andReturn().getResponse();
 
         Map<String, Object> envelope = JsonPath.read(response.getContentAsString(), "$");
@@ -104,6 +102,8 @@ class ChildRegistrationContractTests {
         assertThat(response.getHeader("Location")).isEqualTo(PATH + "/" + childId);
         assertThat(jdbc.queryForObject("SELECT account_id FROM children WHERE id = ?", UUID.class, childId))
                 .isEqualTo(current.accountId());
+        assertThat(jdbc.queryForObject("SELECT character_id FROM children WHERE id = ?", String.class, childId))
+                .isEqualTo("dodam-girl");
         assertChildCount(1);
         assertHeaders(response);
         assertThat(response.getHeader("Access-Control-Allow-Origin")).isEqualTo("http://localhost:5173");
@@ -158,9 +158,14 @@ class ChildRegistrationContractTests {
                 Arguments.of(BODY.replace("\"nickname\": \" 별 이 \"", "\"nickname\": null"), "nickname"),
                 Arguments.of(BODY.replace("\" 별 이 \"", "\"RAW_INPUT_MARKER_WITH_MORE_THAN_TWENTY_CHARACTERS\""), "nickname"),
                 Arguments.of(BODY.replace("[\" 공 룡 \", \"그림\"]", "null"), "interests"),
-                Arguments.of(BODY.replace("2020-05-12", "2026-11-02"), "birthDate"),
+                Arguments.of(BODY.replace("2020-05-12", "9999-12-31"), "birthDate"),
                 Arguments.of(BODY.replace("FEMALE", "OTHER"), "gender"),
-                Arguments.of(BODY.replace("test-character", "unknown-character"), "characterId"));
+                Arguments.of(BODY.replace("dodam-girl", "dodam"), "characterId"),
+                Arguments.of(BODY.replace("dodam-girl", "dodam-boy"), "characterId"),
+                Arguments.of(BODY.replace("dodam-girl", "test-character"), "characterId"),
+                Arguments.of(BODY.replace("dodam-girl", "DODAM-GIRL"), "characterId"),
+                Arguments.of(BODY.replace("dodam-girl", "dodam-girl "), "characterId"),
+                Arguments.of(BODY.replace("dodam-girl", "unknown-character"), "characterId"));
     }
 
     @ParameterizedTest(name = "invalid body case {index}")

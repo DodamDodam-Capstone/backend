@@ -1139,8 +1139,8 @@ Part 2의 자녀→대화→발화/연결/음성 잠금 확장은 같은 절의 
 해당 작업의 정상 권한과 경합은 합성 DB fixture와 테스트 전용 소비자로 검증했다.
 현재 구현된 Part 2의 스키마·시작·응답 보호·종료 조정기와 후속 책임은
 [대화 공통 기반 인계서](CONVERSATION_HANDOFF.md)에서 함께 관리한다.
-PIN 발급부터 후속 Part 2 API까지의 실제 연동 인수, 캐릭터 목록 보류,
-AI wire·운영 OAuth/HTTPS 설정은 각 기존 작업 범위로 유지한다.
+아이 등록 시 지원하는 캐릭터는 [아이 프로필 명세](p0/api/03-children.md#section-4-6)를 따른다.
+PIN 발급부터 후속 Part 2 API까지의 실제 연동 인수와 AI wire·운영 OAuth/HTTPS 설정은 각 기존 작업 범위로 유지한다.
 
 ## 11. FastAPI·AI 팀 연동 기준
 

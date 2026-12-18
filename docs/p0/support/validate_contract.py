@@ -628,7 +628,7 @@ def main(api_only=False):
         assert bool(accepts(child_schema[field]['x-normalized-schema'], value)) != valid
         COUNTS['normalized_cases'] += 1
 
-    child = {'name': '도담', 'nickname': ' 도담이 ', 'birthDate': '2022-01-01', 'gender': 'MALE', 'characterId': 'dodam'}
+    child = {'name': '도담', 'nickname': ' 도담이 ', 'birthDate': '2022-01-01', 'gender': 'MALE', 'characterId': 'dodam-girl'}
     expect('CreateChildRequest', child)
     for value in [None, '', '  ']:
         expect('CreateChildRequest', dict(child, nickname=value), False)
@@ -672,7 +672,7 @@ def main(api_only=False):
     closed = dict(availability, serverTime='2026-10-02T00:00:00+09:00', canEnter=False,
                   reason='OUTSIDE_SERVICE_HOURS', nextOpensAt=availability['opensAt'])
     waiting = dict(availability, canEnter=False, reason='CONVERSATION_CLOSING')
-    home = {'child': {'childId': conversation['childId'], 'name': '도담', 'nickname': '도담이', 'characterId': 'dodam'},
+    home = {'child': {'childId': conversation['childId'], 'name': '도담', 'nickname': '도담이', 'characterId': 'dodam-girl'},
             'greeting': '안녕', 'joinedAt': '2026-10-01T09:00:00+09:00', 'daysTogether': 2,
             'activeConversationId': None, 'menus': [{'code': 'TALK', 'status': 'AVAILABLE'},
             {'code': 'PLAY', 'status': 'COMING_SOON'}], 'availability': availability}

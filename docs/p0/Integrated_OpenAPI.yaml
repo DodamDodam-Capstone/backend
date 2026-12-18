@@ -758,7 +758,7 @@ paths:
                         interests:
                         - 공룡
                         - 그림
-                        characterId: dodam
+                        characterId: dodam-girl
                         createdAt: '2026-09-30T10:00:00+09:00'
                         nickname: 도담이
                 empty:
@@ -817,7 +817,7 @@ paths:
                       interests:
                       - 공룡
                       - 그림
-                      characterId: dodam
+                      characterId: dodam-girl
                       createdAt: '2026-09-30T10:00:00+09:00'
                       nickname: 도담이
         '401':
@@ -866,7 +866,7 @@ paths:
                   interests:
                   - 공룡
                   - 그림
-                  characterId: dodam
+                  characterId: dodam-girl
                   nickname: 도담이
       x-owner: Part 1
   /api/v1/guardian/pin:
@@ -2060,7 +2060,7 @@ paths:
                       child:
                         childId: 22222222-2222-4222-8222-222222222222
                         name: 도담친구
-                        characterId: dodam
+                        characterId: dodam-girl
                         nickname: 도담이
                       greeting: 도담이, 오늘도 반가워!
                       joinedAt: '2026-10-02T09:00:00+09:00'
@@ -2086,7 +2086,7 @@ paths:
                       child:
                         childId: 22222222-2222-4222-8222-222222222222
                         name: 도담친구
-                        characterId: dodam
+                        characterId: dodam-girl
                         nickname: 도담이
                       greeting: 도담이, 오늘도 반가워!
                       joinedAt: '2026-10-02T09:00:00+09:00'
@@ -3555,8 +3555,7 @@ components:
           uniqueItems: true
         characterId:
           type: string
-          description: 영문·숫자·_·-로1~64자, 지원 목록에 없는 ID400 VALIDATION_FAILED. B-04.3 D06 입력 기준 확정. 실제 목록/기본값/폐기 ID/카탈로그
-            소유·AI 대응은 J-04 미결, dodam은 예시.
+          description: 아이 프로필에 저장된 캐릭터 ID. 영문·숫자·_·-로 1~64자. v0.4.0 P0의 신규 등록 값은 dodam-girl이다.
           minLength: 1
           maxLength: 64
           pattern: ^[A-Za-z0-9_-]+(?![\s\S])
@@ -4302,8 +4301,7 @@ components:
           x-normalization: trim-each-item-then-check-duplicates
         characterId:
           type: string
-          description: 영문·숫자·_·-로1~64자, 지원 목록에 없는 ID400 VALIDATION_FAILED. B-04.3 D06 입력 기준 확정. 실제 목록/기본값/폐기 ID/카탈로그
-            소유·AI 대응은 J-04 미결, dodam은 예시.
+          description: 영문·숫자·_·-로 1~64자(B-04.3 D06). v0.4.0 P0에서는 dodam-girl만 허용한다. 미지원 값은 characterId 필드 오류로 400 VALIDATION_FAILED를 반환한다.
           minLength: 1
           maxLength: 64
           pattern: ^[A-Za-z0-9_-]+(?![\s\S])
