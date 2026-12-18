@@ -1,0 +1,93 @@
+name: SCRUM-209 observe validation
+
+on:
+  push:
+    branches: [feature/SCRUM-209-observe-validation]
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  pull-requests: read
+
+jobs:
+  observe:
+    if: github.repository_id == '1340757090' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # #111을 병합한 development의 판정기로 고정한다. PR 소스는 실행하지 않는다.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dad2977d2ae69331a935261026acf8ab185027aa
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: 승인·검사 상태별 모의 판정 및 쓰기 차단 회귀 검사
+        run: python3 -B .github/scripts/test_dependabot_merge.py -v
+
+      - name: 보호 규칙과 실제 PR 기록을 읽기 전용으로 검증
+        working-directory: .github/scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import dependabot_merge as d
+
+          def report(line):
+              print(line, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  print(line, file=summary)
+
+          repo = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["repository"]
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          assert sha == d.get("git/ref/heads/development")["object"]["sha"], "development changed"
+          assert d.rules_ok(), "development review or CI rules changed"
+          report(f"## Observe · development `{sha}`\n")
+          report("보호 규칙 일치 · 모의 판정 테스트 통과\n")
+
+          # 닫힌 PR의 실제 판정과 과거 파일 변경만 재생한 결과를 분리한다.
+          expected = {45: ("9.8.1", "9.8.2"), 96: ("9.9.1", "9.9.2"),
+                      100: ("9.9.1", "9.9.3"), 107: ("9.9.3", "9.9.4")}
+          report("| PR | 파일 변경 재생 | 현재 판정 |")
+          report("| --- | --- | --- |")
+          for n in (27, 40, 42, 43, 44, 45, 49, 50, 93, 94, 95, 96, 100, 107):
+              pr = d.get(f"pulls/{n}")
+              assert pr["state"] == "closed" and d.bot(pr["user"]), n
+              before, after = pr["base"]["sha"], pr["head"]["sha"]
+              change = d.wrapper_change(before, after)
+              verdict, reason = d.observe({"repository": repo, "inputs": {"pr": n}}, [])
+              label = " → ".join(change) if change else "수동 검토"
+              report(f"| [#{n}](https://github.com/{d.REPO}/pull/{n}) | {label} | {verdict} · {reason} |")
+              assert change == expected.get(n) and (verdict, reason) == ("MANUAL", "scope"), n
+
+          # 과거 PR은 범위 검사에서 멈추므로 실제 조회 권한과 해시는 별도로 확인한다.
+          pr = d.get("pulls/107")
+          assert d.signed(d.get("commits/" + pr["head"]["sha"]))
+          review = d.review_status(pr)
+          assert review not in ("STALE", "INCOMPLETE")
+          report(f"\n#107 서명 확인 · 리뷰 및 대화 조회 성공 ({review})\n")
+          for run_id in (50273762784, 50273762396, 50273762684):
+              run = d.get(f"actions/runs/{run_id}")
+              path, job = d.WORKFLOWS[run["workflow_id"]]
+              assert run["path"] == path and run["conclusion"] == "success"
+              assert run["head_sha"] == "6a3cb13373618126619c9d5c51a1b01e32317584"
+              jobs = d.get(f"actions/runs/{run_id}/attempts/{run['run_attempt']}/jobs")["jobs"]
+              item, = [j for j in jobs if j["name"] == job]
+              check = d.get(f"check-runs/{item['id']}")
+              assert check["app"]["id"] == 15368 and check["conclusion"] == "success"
+              report(f"- #111 [{job}](https://github.com/{d.REPO}/actions/runs/{run_id}) 통과")
+          report(f"\nGradle 9.9.4 ZIP 검증 성공 · SHA-256 `{d.verify_zip('9.9.4')}`\n")
+
+          opened = d.api(f"repos/{d.REPO}/pulls?state=open&base=development&per_page=100", paginate=True)
+          numbers = [p["number"] for p in opened if d.bot(p["user"])]
+          report(f"열린 Dependabot PR {len(numbers)}건\n")
+          for n in numbers:
+              notes = []
+              verdict, reason = d.observe({"repository": repo, "inputs": {"pr": n}}, notes)
+              report(f"- {' · '.join(notes)} · **{verdict}** ({reason})")
+          PYTHON
