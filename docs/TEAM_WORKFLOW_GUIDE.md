@@ -167,6 +167,15 @@ database credential, 개인정보는 첨부하지 않습니다.
 - `main` 승격 PR에는 `Resolves #번호`, `Closes #번호`, `Fixes #번호`를
   적지 않습니다. GitHub는 기본 브랜치 병합 시 이 키워드로 Issue를 닫습니다.
 
+### Dependabot 관찰 모드
+
+`Dependabot observe`는 공식 Gradle Wrapper의 정식 패치에서 배포 URL만 바뀐 경우를 후보로 기록합니다.
+팀원 승인과 보호 경로 검토, 필수 CI 세 개는 그대로 적용합니다. 관찰 결과는 필수 검사가 아니며 승인·병합·예약을 수행하지 않습니다.
+
+- `main`에 워크플로를 반영하면 Wrapper PR의 CI 완료 때마다 Actions 실행 요약을 확인할 수 있습니다. 승인 후에는 Actions에서 `Dependabot observe`를 선택하고 `main`과 PR 번호로 다시 실행합니다.
+- `MANUAL`은 대상 외 변경이나 검증 실패, `WAIT`는 최신 검사·승인 대기, `ELIGIBLE`은 조회 시점에 기존 조건을 충족했다는 뜻입니다. 보류할 때는 `do-not-merge` 라벨을 붙입니다.
+- 오판이 의심되면 담당자가 해당 실행과 PR을 대조하고 관리자가 관찰 워크플로만 중지합니다. 일반 리뷰 절차는 계속 진행합니다.
+
 ## 7. 완료 확인
 
 - GitHub-first: GitHub Issue `Closed`와 Jira Task `완료`를 모두 확인합니다.

@@ -103,6 +103,26 @@ class CiContractTests(unittest.TestCase):
                 actual = output.read_text() if succeeds else result.stderr
                 self.assertIn(expected, actual)
 
+    def test_observe_only(self):
+        # 기존 필수 job을 유지하고 관찰자에게 쓰기 권한을 주지 않는다.
+        workflows = ROOT / ".github/workflows"
+        ci = (workflows / "ci.yml").read_text()
+        self.assertIn("run: python3 .github/scripts/test_dependabot_merge.py", ci)
+        self.assertLess(ci.index("dependabot_merge.py prepare"), ci.index("./gradlew clean check"))
+        self.assertIn("git restore -- gradle/wrapper/gradle-wrapper.properties", ci)
+        for path, job in (("ci", "backend-quality"), ("pr-title", "gitmoji-conventional-title"),
+                          ("jira-key", "jira-issue-key")):
+            source = (workflows / f"{path}.yml").read_text()
+            self.assertIn(job, source)
+            self.assertIn("PR evidence " + "${{ github.event.pull_request.number }}", source)
+        observe = (workflows / "dependabot-merge.yml").read_text()
+        for text in ("workflows: [Backend CI, PR Title, Jira Key]", "types: [completed]",
+                     "workflow_dispatch:", "github.ref == 'refs/heads/main'", "persist-credentials: false",
+                     "ref: ${{ github.workflow_sha }}", "python3 .github/scripts/dependabot_merge.py observe"):
+            self.assertIn(text, observe)
+        for text in (": write", "secrets.", "pull_request_target", "download-artifact", "actions/cache", "./gradlew"):
+            self.assertNotIn(text, observe)
+
     def test_compose_contracts(self):
         compose = (ROOT / "compose.yaml").read_text()
         secure_mapping = "SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}"
