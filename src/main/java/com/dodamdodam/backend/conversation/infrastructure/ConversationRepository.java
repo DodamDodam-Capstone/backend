@@ -125,6 +125,24 @@ public class ConversationRepository {
         }
     }
 
+    /** 이어하기 시 현재 로그인 문맥을 연결하고 기존 연결의 최초 시각은 보존한다. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void ensureResumeLink(UUID securityContextId, UUID conversationId,
+                                 OffsetDateTime boundAt) {
+        try {
+            jdbc.update("""
+                INSERT INTO conversation_session_links (
+                    session_security_id, conversation_id, bound_at
+                )
+                VALUES (?, ?, ?)
+                ON CONFLICT (session_security_id, conversation_id) DO NOTHING
+                """, securityContextId, conversationId, boundAt);
+        }
+        catch (DataAccessException failure) {
+            throw new ConversationException(failure);
+        }
+    }
+
     /** 상태 판정 전용 내부 행이며 그대로 API에 노출하지 않는다. */
     public record StoredConversation(UUID conversationId, String status, OffsetDateTime startedAt,
                                       LocalDate serviceDate, OffsetDateTime scheduledEndAt) {
