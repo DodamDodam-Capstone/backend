@@ -8,15 +8,19 @@ import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.child.exception.ChildException;
 import com.dodamdodam.backend.conversation.domain.ConversationStatus;
 import com.dodamdodam.backend.conversation.domain.SummaryStatus;
+import com.dodamdodam.backend.conversation.domain.TextVisibility;
 import com.dodamdodam.backend.conversation.dto.EndConversationResult.EndPendingReceipt;
 import com.dodamdodam.backend.conversation.dto.EndConversationResult.EndReceipt;
 import com.dodamdodam.backend.conversation.dto.StartConversationRequest;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
+import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnRepository;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -39,10 +43,15 @@ import org.springframework.session.Session;
 import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 
 @Import(TestcontainersConfiguration.class)
@@ -63,6 +72,9 @@ class ConversationEndServiceTests {
     @Autowired private ConversationResumeService resumeService;
     @Autowired private ConversationClosureCoordinator coordinator;
     @Autowired private ConversationEndService service;
+    @Autowired private TurnAcceptanceService acceptance;
+    @Autowired private TurnResultService results;
+    @MockitoSpyBean private ConversationTurnRepository turns;
     @MockitoSpyBean private ConversationRepository repository;
 
     private AuthenticatedSession login;
@@ -335,6 +347,103 @@ class ConversationEndServiceTests {
         assertThat(snapshot()).isEqualTo(before);
     }
 
+    @Test
+    @Timeout(25)
+    void acceptedTurnDrainsBeforeEnd() throws Exception {
+        // 발화 INSERT 후 커밋을 보류하고 종료 요청이 같은 잠금을 기다리는지 확인한다.
+        doReturn(START.plusSeconds(1)).when(repository).currentTime();
+        var inserted = new CompletableFuture<Integer>();
+        var release = new CountDownLatch(1);
+        ConversationTurnRepository target = AopTestUtils.getUltimateTargetObject(turns);
+        doAnswer(call -> {
+            var result = call.callRealMethod();
+            inserted.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return result;
+        }).when(target).insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
+
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var turn = workers.submit(() -> acceptance.accept(login, childId, conversationId,
+                    UUID.randomUUID(), new byte[] {1}));
+            int blocker = inserted.get(5, TimeUnit.SECONDS);
+            doReturn(REQUESTED).when(repository).currentTime();
+            var end = workers.submit(() -> service.end(login, childId, conversationId, sessionId));
+            try {
+                awaitBlockedEnd(blocker);
+            } finally {
+                release.countDown();
+            }
+            var accepted = turn.get(10, TimeUnit.SECONDS);
+            assertThat(end.get(10, TimeUnit.SECONDS)).isEqualTo(
+                    new EndPendingReceipt(conversationId, ConversationStatus.CLOSING));
+            var deadline = accepted.processingDeadlineAt();
+            assertThat(deadline).isAtSameInstantAs(START.plusSeconds(61));
+            assertThat(jdbc.queryForList("SELECT processing_deadline_at FROM conversation_turns WHERE conversation_id = ?",
+                    OffsetDateTime.class, conversationId)).singleElement().satisfies(at ->
+                            assertThat(at).isAtSameInstantAs(deadline));
+            doReturn(deadline.minusNanos(1_000)).when(repository).currentTime();
+            var text = new AllowedTextPolicy().select(TextVisibility.VISIBLE, true, true, "known-test-text");
+            assertThat(results.succeed(accepted.completionPermit().orElseThrow(), text, null).changed()).isTrue();
+            var receipt = (EndReceipt) service.end(login, childId, conversationId, sessionId);
+            assertThat(receipt.summaryStatus()).isEqualTo(SummaryStatus.PENDING);
+            assertThat(receipt.endedAt()).isAtSameInstantAs(deadline.minusNanos(1_000));
+            assertThat(jdbc.queryForList("SELECT status FROM conversation_turns WHERE conversation_id = ?",
+                    String.class, conversationId)).containsExactly("SUCCEEDED");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    @Timeout(25)
+    void endWinsBeforeAcceptance() throws Exception {
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var pending = transaction.execute(_ -> {
+                var ended = service.end(login, childId, conversationId, sessionId);
+                assertThat(ended).isInstanceOf(EndReceipt.class);
+                var turn = worker.submit(() -> acceptance.accept(login, childId, conversationId,
+                        UUID.randomUUID(), new byte[] {1}));
+                awaitBlockedEnd();
+                return turn;
+            });
+            var failure = assertThrows(ExecutionException.class, () -> pending.get(10, TimeUnit.SECONDS));
+            assertThat(failure.getCause()).isInstanceOfSatisfying(ConversationException.class,
+                    rejection -> assertThat(rejection.code()).isEqualTo("CONVERSATION_ENDED"));
+        }
+        assertThat(jdbc.queryForList("SELECT id FROM conversation_turns WHERE conversation_id = ?", conversationId))
+                .isEmpty();
+    }
+
+    @Test
+    @Timeout(25)
+    void twoEligibleBrowsersKeepFirstBoundary() throws Exception {
+        var second = security.createLoginContext(login.accountId(), null);
+        var secondId = storeSession(second);
+        doReturn(REQUESTED.minusNanos(1_000)).when(repository).currentTime();
+        resumeService.resume(second, childId, conversationId, secondId);
+        doReturn(REQUESTED).when(repository).currentTime();
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var pending = transaction.execute(_ -> {
+                assertThat(service.end(login, childId, conversationId, sessionId)).isInstanceOf(EndReceipt.class);
+                var retry = worker.submit(() -> service.end(second, childId, conversationId, secondId));
+                awaitBlockedEnd();
+                doReturn(REQUESTED.plusSeconds(5)).when(repository).currentTime();
+                return retry;
+            });
+            var receipt = (EndReceipt) pending.get(10, TimeUnit.SECONDS);
+            assertEnded(receipt, REQUESTED, REQUESTED);
+            assertThat(recoveryUntil(second)).isAtSameInstantAs(RECOVERY_END);
+            assertThat(jdbc.queryForList("SELECT session_security_id FROM conversation_session_links WHERE conversation_id = ?",
+                    UUID.class, conversationId)).containsExactlyInAnyOrder(login.securityContextId(), second.securityContextId());
+            var ended = snapshot();
+            doReturn(RECOVERY_END.minusNanos(1_000)).when(repository).currentTime();
+            assertThat(service.end(login, childId, conversationId, sessionId)).isEqualTo(receipt);
+            assertThat(service.end(second, childId, conversationId, secondId)).isEqualTo(receipt);
+            assertThat(snapshot()).isEqualTo(ended);
+        }
+    }
+
     private void lockEndRow(String lock) {
         var sql = switch (lock) {
             case "CONVERSATION" -> "SELECT id FROM conversations WHERE id = ? FOR UPDATE";
@@ -350,12 +459,16 @@ class ConversationEndServiceTests {
     }
 
     private void awaitBlockedEnd() {
+        awaitBlockedEnd(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+    }
+
+    private void awaitBlockedEnd(int blocker) {
         var limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < limit) {
             if (Boolean.TRUE.equals(jdbc.queryForObject("""
                     SELECT EXISTS (SELECT 1 FROM pg_locks
-                        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
-                    """, Boolean.class))) {
+                        WHERE NOT granted AND ? = ANY(pg_blocking_pids(pid)))
+                    """, Boolean.class, blocker))) {
                 return;
             }
         }

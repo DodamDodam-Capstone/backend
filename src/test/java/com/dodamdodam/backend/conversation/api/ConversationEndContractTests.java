@@ -27,15 +27,19 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -67,6 +71,7 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -77,9 +82,10 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.handler;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, ConversationCreationContractTests.ResponseGate.class})
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = "spring.session.jdbc.cleanup-cron=-")
@@ -91,6 +97,7 @@ class ConversationEndContractTests {
     private static final OffsetDateTime MIDNIGHT = OffsetDateTime.parse("2026-10-04T00:00:00+09:00");
 
     @LocalServerPort private int port;
+    @Autowired private ConversationCreationContractTests.ResponseGate responseGate;
     @Autowired private EmailVerificationKeys keys;
     @Autowired private ConversationClosureCoordinator coordinator;
     @Autowired private ConversationResumeService resumes;
@@ -109,6 +116,7 @@ class ConversationEndContractTests {
     private AuthenticatedSession login;
     private UUID childId;
     private UUID conversationId;
+    private String sessionId;
     private Cookie session;
     private Cookie csrf;
     private String token;
@@ -119,7 +127,8 @@ class ConversationEndContractTests {
         childId = createChild(accountId);
         // 미연결 오류를 피하도록 대화 시작과 종료에 같은 로그인 문맥을 사용한다.
         login = security.createLoginContext(accountId, null);
-        session = cookieFor(storeSession(login));
+        sessionId = storeSession(login);
+        session = cookieFor(sessionId);
         var response = mockMvc.perform(get("/api/v1/auth/csrf").cookie(session))
                 .andExpect(status().isOk()).andReturn().getResponse();
         csrf = Objects.requireNonNull(response.getCookie("XSRF-TOKEN"));
@@ -166,13 +175,7 @@ class ConversationEndContractTests {
         // MockMvc는 본문 길이를 계산하므로 실제 HTTP/1.1로 길이 미상의 공백 한 바이트를 보낸다.
         var body = HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(new byte[] {32}));
         assertThat(body.contentLength()).isNegative();
-        var url = "http://localhost:" + port + "/api/v1/children/" + childId
-                + "/conversations/" + conversationId + "/end";
-        var request = HttpRequest.newBuilder(URI.create(url)).version(HttpClient.Version.HTTP_1_1)
-                .timeout(Duration.ofSeconds(15)).header("X-XSRF-TOKEN", token)
-                .header("Cookie", session.getName() + "=" + session.getValue()
-                        + "; " + csrf.getName() + "=" + csrf.getValue())
-                .POST(body).build();
+        var request = httpEnd(body);
         var before = snapshot();
         try (var client = HttpClient.newHttpClient()) {
             var response = client.send(request, HttpResponse.BodyHandlers.ofString());
@@ -333,6 +336,190 @@ class ConversationEndContractTests {
         doThrow(new ConversationException(new DataAccessResourceFailureException("test")))
                 .when(target).grantRecovery(eq(childId), eq(conversationId), any(), any());
         assertError(endRequest(), 500, "INTERNAL_ERROR");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rejectsTurnAndResumeAfterEnd(boolean processing) throws Exception {
+        var key = UUID.randomUUID();
+        if (processing) {
+            acceptAt(START.plusSeconds(1), key);
+            doReturn(START.plusSeconds(2)).when(repository).currentTime();
+            assertPendingReceipt();
+        } else {
+            assertFinalReceipt("2026-10-03T09:00:02+09:00", "EMPTY");
+        }
+        var code = processing ? "CONVERSATION_CLOSING" : "CONVERSATION_ENDED";
+        var before = snapshot();
+        for (var candidate : List.of(key, UUID.randomUUID())) {
+            var rejected = assertThrows(ConversationException.class,
+                    () -> acceptance.accept(login, childId, conversationId, candidate, new byte[] {1}));
+            assertThat(rejected.code()).isEqualTo(code);
+        }
+        mockMvc.perform(post("/api/v1/children/{childId}/conversations/{conversationId}/resume", childId, conversationId)
+                .cookie(session, csrf).header("X-XSRF-TOKEN", token))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error.code").value(code))
+                .andExpect(jsonPath("$.data").doesNotHaveJsonPath());
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1, MANUAL", "0, MIDNIGHT", "1, MIDNIGHT"})
+    void manualBeforeMidnightKeepsItsReason(int offset, String reason) throws Exception {
+        var turn = acceptAt(MIDNIGHT.minusSeconds(2), UUID.randomUUID());
+        doReturn(MIDNIGHT.plusSeconds(offset)).when(repository).currentTime();
+        assertPendingReceipt();
+        assertBoundary(reason);
+        doReturn(MIDNIGHT.plusSeconds(2)).when(repository).currentTime();
+        var state = coordinator.reconcile(login.accountId(), childId, conversationId, Trigger.OBSERVE).state();
+        assertThat(state.status()).isEqualTo("CLOSING");
+        assertThat(jdbc.queryForObject("SELECT processing_deadline_at FROM conversation_turns WHERE id = ?",
+                OffsetDateTime.class, turn.turn().turnId())).isAtSameInstantAs(turn.processingDeadlineAt());
+        assertThat(results.fail(turn.completionPermit().orElseThrow(), "STT_NO_SPEECH", null, null).changed()).isTrue();
+        assertFinalReceipt("2026-10-04T00:00:02+09:00", "EMPTY");
+        assertBoundary(reason);
+    }
+
+    @Test
+    void deadlineEqualityRejectsLateCallback() throws Exception {
+        var prior = acceptAt(START.plusSeconds(1), UUID.randomUUID());
+        doReturn(START.plusSeconds(2)).when(repository).currentTime();
+        assertThat(results.fail(prior.completionPermit().orElseThrow(), "STT_NO_SPEECH", null, null).changed()).isTrue();
+        var original = jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", prior.turn().turnId());
+        var turn = acceptAt(START.plusSeconds(3), UUID.randomUUID());
+        doReturn(START.plusSeconds(4)).when(repository).currentTime();
+        assertPendingReceipt();
+        doReturn(turn.processingDeadlineAt().minusNanos(1_000)).when(repository).currentTime();
+        assertPendingReceipt();
+        doReturn(turn.processingDeadlineAt()).when(repository).currentTime();
+        assertFinalReceipt("2026-10-03T09:01:03+09:00", "EMPTY");
+        assertThat(jdbc.queryForMap("SELECT status, error_code FROM conversation_turns WHERE id = ?", turn.turn().turnId()))
+                .containsEntry("status", "FAILED").containsEntry("error_code", "AI_TIMEOUT");
+        assertThat(jdbc.queryForMap("SELECT * FROM conversation_turns WHERE id = ?", prior.turn().turnId()))
+                .isEqualTo(original);
+        var ended = snapshot();
+        doReturn(turn.processingDeadlineAt().plusNanos(1_000)).when(repository).currentTime();
+        assertThat(results.succeed(turn.completionPermit().orElseThrow(), null, null).changed()).isFalse();
+        assertThat(snapshot()).isEqualTo(ended);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void sameDayRestartWhileSummaryPending(boolean visible) throws Exception {
+        var turn = acceptAt(START.plusSeconds(1), UUID.randomUUID());
+        var permit = turn.completionPermit().orElseThrow();
+        doReturn(START.plusSeconds(2)).when(repository).currentTime();
+        if (visible) {
+            var text = new AllowedTextPolicy().select(TextVisibility.VISIBLE, true, true, "known-test-text");
+            assertThat(results.succeed(permit, text, null).changed()).isTrue();
+        } else {
+            assertThat(results.fail(permit, "STT_NO_SPEECH", null, null).changed()).isTrue();
+        }
+        var summary = visible ? "PENDING" : "EMPTY";
+        assertFinalReceipt("2026-10-03T09:00:02+09:00", summary);
+        var ended = snapshot();
+        doReturn(START.plusSeconds(3)).when(repository).currentTime();
+        var created = mockMvc.perform(post("/api/v1/children/{childId}/conversations", childId)
+                .cookie(session, csrf).header("X-XSRF-TOKEN", token).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("clientRequestId", UUID.randomUUID()))))
+                .andExpect(status().isCreated()).andReturn().getResponse();
+        var next = UUID.fromString(JsonPath.read(created.getContentAsString(), "$.data.conversationId"));
+        assertThat(next).isNotEqualTo(conversationId);
+        var active = jdbc.queryForMap("SELECT * FROM conversations WHERE id = ?", next);
+        assertThat(active).containsEntry("status", "ACTIVE");
+        assertThat(results.fail(permit, "AI_UPSTREAM_FAILED", null, null).changed()).isFalse();
+        assertFinalReceipt("2026-10-03T09:00:02+09:00", summary);
+        assertThat(snapshot()).isEqualTo(ended);
+        assertThat(jdbc.queryForMap("SELECT * FROM conversations WHERE id = ?", next)).isEqualTo(active);
+        assertThat(jdbc.queryForList("SELECT id FROM conversation_turns WHERE conversation_id = ?", next)).isEmpty();
+    }
+
+    private TurnAcceptanceService.Acceptance acceptAt(OffsetDateTime time, UUID key) {
+        doReturn(time).when(repository).currentTime();
+        return acceptance.accept(login, childId, conversationId, key, new byte[] {1});
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "COMPLETE,200,ENDED", "REVOKED,401,AUTHENTICATION_REQUIRED", "DELETED,401,AUTHENTICATION_REQUIRED",
+            "OWNER,404,RESOURCE_NOT_FOUND", "LINK,403,CHILD_SESSION_REQUIRED",
+            "EXPIRED,403,CHILD_SESSION_REQUIRED", "STORE,503,AUTH_STATE_UNAVAILABLE"
+    })
+    @Timeout(35)
+    void delayedEndUsesLatestAuthorizedReceipt(String change, int status, String code) throws Exception {
+        // 기한 만료는 즉시 종료된 200을, 나머지는 처리 중인 202를 전송 직전에 멈춘다.
+        var turn = change.equals("EXPIRED") ? null : acceptAt(START.plusSeconds(1), UUID.randomUUID());
+        doReturn(START.plusSeconds(2)).when(repository).currentTime();
+        var call = httpEnd(HttpRequest.BodyPublishers.noBody());
+        var pause = responseGate.pauseNext();
+        try (var client = HttpClient.newHttpClient()) {
+            var pending = client.sendAsync(call, HttpResponse.BodyHandlers.ofString());
+            try {
+                assertThat(pause.ready.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?", String.class,
+                        conversationId)).isEqualTo(turn == null ? "ENDED" : "CLOSING");
+                switch (change) {
+                    case "COMPLETE" -> {
+                        doReturn(START.plusSeconds(3)).when(repository).currentTime();
+                        var text = new AllowedTextPolicy().select(TextVisibility.VISIBLE, true, true, "known-test-text");
+                        var permit = Objects.requireNonNull(turn).completionPermit().orElseThrow();
+                        assertThat(results.succeed(permit, text, null).changed()).isTrue();
+                    }
+                    case "REVOKED" -> assertThat(security.revokeCurrentContext(login.accountId(),
+                            login.securityContextId())).isTrue();
+                    case "DELETED" -> sessions.deleteById(sessionId);
+                    case "OWNER" -> assertThat(jdbc.update("UPDATE children SET account_id = ? WHERE id = ?",
+                            createAccount(), childId)).isOne();
+                    case "LINK" -> assertThat(jdbc.update("""
+                            DELETE FROM conversation_session_links WHERE conversation_id = ? AND session_security_id = ?
+                            """, conversationId, login.securityContextId())).isOne();
+                    case "EXPIRED" -> doReturn(START.plusSeconds(602)).when(repository).currentTime();
+                    case "STORE" -> doThrow(new DataAccessResourceFailureException("test-store"))
+                            .when(sessions).findById(sessionId);
+                    default -> throw new AssertionError(change);
+                }
+            } finally {
+                pause.resume.countDown();
+            }
+            var response = pending.get(15, TimeUnit.SECONDS);
+            var headers = response.headers();
+            assertThat(response.statusCode()).isEqualTo(status);
+            assertThat(headers.firstValue("Retry-After")).isEmpty();
+            assertThat(headers.firstValue("Location")).isEmpty();
+            assertThat(headers.firstValue("Cache-Control").orElseThrow()).contains("no-store");
+            assertThat(headers.firstValue("Access-Control-Allow-Origin")).contains("http://localhost:5173");
+            headers.firstValueAsLong("Content-Length").ifPresent(length ->
+                    assertThat(length).isEqualTo(response.body().getBytes(StandardCharsets.UTF_8).length));
+            assertThat(response.body()).doesNotContain("known-test-text", "test-store");
+            if (status == 200) {
+                Map<String, Object> body = json.readerFor(Map.class)
+                        .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(response.body());
+                assertThat(body).isEqualTo(Map.of("data", Map.of("conversationId", conversationId.toString(),
+                        "status", "ENDED", "endedAt", "2026-10-03T09:00:03+09:00", "summaryStatus", "PENDING")));
+            } else {
+                assertErrorBody(response.body(), headers.firstValue("X-Request-ID").orElseThrow(), code);
+                assertThat(headers.allValues("Set-Cookie").stream().filter(value -> value.startsWith("JSESSIONID="))
+                        .map(MockCookie::parse)).allSatisfy(cookie -> assertThat(cookie.getMaxAge()).isZero());
+            }
+            assertThat(jdbc.queryForObject("SELECT end_requested_at FROM conversations WHERE id = ?",
+                    OffsetDateTime.class, conversationId)).isAtSameInstantAs(START.plusSeconds(2));
+            assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?", String.class,
+                    conversationId)).isEqualTo(turn == null || status == 200 ? "ENDED" : "CLOSING");
+        } finally {
+            responseGate.reset();
+        }
+    }
+
+    private HttpRequest httpEnd(HttpRequest.BodyPublisher body) {
+        var url = "http://localhost:" + port + "/api/v1/children/" + childId
+                + "/conversations/" + conversationId + "/end";
+        return HttpRequest.newBuilder(URI.create(url)).version(HttpClient.Version.HTTP_1_1)
+                .timeout(Duration.ofSeconds(15)).header("X-XSRF-TOKEN", token)
+                .header("Origin", "http://localhost:5173")
+                .header("Cookie", session.getName() + "=" + session.getValue()
+                        + "; " + csrf.getName() + "=" + csrf.getValue())
+                .POST(body).build();
     }
 
     private ClosureState beginEnd() {
