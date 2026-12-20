@@ -6,7 +6,10 @@ import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.SessionCookieRenewalFilter.InvalidSessionException;
 import com.dodamdodam.backend.child.api.ChildExceptionHandler;
 import com.dodamdodam.backend.child.exception.ChildException;
+import com.dodamdodam.backend.conversation.application.ConversationEndService;
 import com.dodamdodam.backend.conversation.application.ConversationResumeService;
+import com.dodamdodam.backend.conversation.dto.EndConversationResult;
+import com.dodamdodam.backend.conversation.dto.EndConversationResult.EndPendingReceipt;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import io.micrometer.observation.ObservationRegistry;
 import jakarta.servlet.FilterChain;
@@ -15,6 +18,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.NullMarked;
@@ -37,30 +41,39 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.ContentCachingResponseWrapper;
 import tools.jackson.databind.json.JsonMapper;
 
-/** 인증 이후 본문을 검사하고 재개 권한이 확인될 때까지 전체 발화의 전송을 보류한다. */
+/** 인증 이후 이어하기·종료 요청의 빈 본문을 확인하고 응답을 전송 전까지 보관한다. */
 @Component
 @NullMarked
-public class ConversationResumeResponseFilter extends OncePerRequestFilter implements Ordered {
+public class ConversationActionResponseFilter extends OncePerRequestFilter implements Ordered {
 
-    static final String PATH = "/api/v1/children/{childId}/conversations/{conversationId}/resume";
-    private static final RequestMatcher RESUME = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, PATH);
-    private static final String RESPONSE_ACCESS = ConversationResumeResponseFilter.class.getName() + ".access";
-    private static final Pattern RAW_PATH = Pattern.compile("/api/v1/children/([^/]+)/conversations/([^/]+)/resume");
+    private static final String BASE_PATH = "/api/v1/children/{childId}/conversations/{conversationId}";
+    static final String RESUME_PATH = BASE_PATH + "/resume";
+    static final String END_PATH = BASE_PATH + "/end";
+    private static final RequestMatcher RESUME =
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, RESUME_PATH);
+    private static final RequestMatcher END =
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, END_PATH);
+    private static final String RESPONSE_ACCESS = ConversationActionResponseFilter.class.getName() + ".access";
+    private static final Pattern RAW_PATH =
+            Pattern.compile("/api/v1/children/([^/]+)/conversations/([^/]+)/(?:resume|end)");
     private static final Pattern NEWLINE = Pattern.compile("%0[aAdD]|[\\r\\n]");
     private final int order;
     private final AuthenticatedSessionService authentication;
     private final ConversationResumeService resumes;
+    private final ConversationEndService ends;
     private final ChildExceptionHandler childErrors;
     private final ConversationExceptionHandler conversationErrors;
     private final JsonMapper json;
 
     /** Security가 인증을 마친 뒤 MVC에 진입하기 직전에 본문을 검사한다. */
-    public ConversationResumeResponseFilter(SecurityFilterProperties security, AuthenticatedSessionService authentication,
-            ConversationResumeService resumes, ChildExceptionHandler childErrors,
+    public ConversationActionResponseFilter(SecurityFilterProperties security,
+            AuthenticatedSessionService authentication,
+            ConversationResumeService resumes, ConversationEndService ends, ChildExceptionHandler childErrors,
             ConversationExceptionHandler conversationErrors, JsonMapper json) {
         this.order = Math.addExact(security.getOrder(), 1);
         this.authentication = authentication;
         this.resumes = resumes;
+        this.ends = ends;
         this.childErrors = childErrors;
         this.conversationErrors = conversationErrors;
         this.json = json;
@@ -72,20 +85,20 @@ public class ConversationResumeResponseFilter extends OncePerRequestFilter imple
         return order;
     }
 
-    /** 재개 트랜잭션이 성공한 경우에만 검증된 식별자를 요청에 남긴다. */
+    /** 이어하기·종료 트랜잭션이 성공한 경우에만 검증된 식별자를 요청에 남긴다. */
     static void protect(HttpServletRequest request, AuthenticatedSession session, UUID childId, UUID conversationId) {
         request.setAttribute(RESPONSE_ACCESS, new ResponseAccess(session, childId, conversationId));
     }
 
-    /** 이어하기 POST 이외의 요청은 본문을 읽거나 감싸지 않는다. */
+    /** 이어하기·종료 POST 이외의 요청은 본문을 읽거나 감싸지 않는다. */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !RESUME.matches(request);
+        return !RESUME.matches(request) && !END.matches(request);
     }
 
     /** 방화벽이 MVC 전에 거부한 개행만 필드 오류로 표시한다. 다른 거부와 관측은 그대로 유지한다. */
     @Bean
-    RequestRejectedHandler resumeRequestRejectedHandler(ObjectProvider<ObservationRegistry> registries) {
+    RequestRejectedHandler conversationActionRequestRejectedHandler(ObjectProvider<ObservationRegistry> registries) {
         var observations = registries.getIfUnique(() -> ObservationRegistry.NOOP);
         var fallback = new HttpStatusRequestRejectedHandler();
         return new CompositeRequestRejectedHandler(new ObservationMarkingRequestRejectedHandler(observations),
@@ -107,7 +120,7 @@ public class ConversationResumeResponseFilter extends OncePerRequestFilter imple
                 });
     }
 
-    /** MVC 오류는 그대로 전달하고 200 본문만 재검사한 뒤 전송한다. */
+    /** MVC 오류는 그대로 전달하고 이어하기·종료 성공 응답만 전송 전에 재검증한다. */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
@@ -117,12 +130,14 @@ public class ConversationResumeResponseFilter extends OncePerRequestFilter imple
             return;
         }
 
+        boolean ending = END.matches(request);
         var cached = new ContentCachingResponseWrapper(response);
         try {
             chain.doFilter(request, cached);
-            if (cached.getStatus() == HttpServletResponse.SC_OK) {
+            if (cached.getStatus() == HttpServletResponse.SC_OK
+                    || (ending && cached.getStatus() == HttpServletResponse.SC_ACCEPTED)) {
                 try {
-                    verify(request);
+                    verifySuccess(request, cached, ending);
                 }
                 catch (AuthenticationException invalid) {
                     throw new InvalidSessionException();
@@ -149,17 +164,37 @@ public class ConversationResumeResponseFilter extends OncePerRequestFilter imple
     }
 
     /** 요청 캐시와 저장 세션이 모두 유효할 때만 별도 트랜잭션으로 연결과 대화 상태를 확인한다. */
-    private void verify(HttpServletRequest request) {
+    private void verifySuccess(HttpServletRequest request, ContentCachingResponseWrapper cached, boolean ending)
+            throws IOException {
         if (!(request.getAttribute(RESPONSE_ACCESS) instanceof ResponseAccess expected)) {
-            throw new IllegalStateException("이어하기 응답의 검증 정보가 없습니다.");
+            throw new IllegalStateException("대화 응답의 검증 정보가 없습니다.");
         }
         var current = authentication.requireAuthenticatedSession(request);
         var session = request.getSession(false);
         if (!expected.session().equals(current) || session == null) {
             throw new InsufficientAuthenticationException("로그인이 필요합니다.");
         }
-        authentication.requireCurrentStoredSession(session.getId(), current);
-        resumes.verifyResumeResponse(current, expected.childId(), expected.conversationId(), session.getId());
+        var sessionId = session.getId();
+        authentication.requireCurrentStoredSession(sessionId, current);
+        if (ending) {
+            var latest = ends.currentReceipt(current, expected.childId(), expected.conversationId(), sessionId);
+            replaceReceipt(cached, latest);
+        } else {
+            resumes.verifyResumeResponse(current, expected.childId(), expected.conversationId(), sessionId);
+        }
+    }
+
+    /** 전송 직전까지 발화가 완료될 수 있어 최신 결과로 상태·재시도 헤더·본문을 함께 교체한다. */
+    private void replaceReceipt(ContentCachingResponseWrapper cached, EndConversationResult latest) throws IOException {
+        var body = json.writeValueAsBytes(Map.of("data", latest));
+        boolean pending = latest instanceof EndPendingReceipt;
+        cached.resetBuffer();
+        cached.setStatus(pending ? HttpServletResponse.SC_ACCEPTED : HttpServletResponse.SC_OK);
+        cached.setHeader("Retry-After", pending ? "1" : null);
+        cached.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        cached.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        cached.setContentLength(body.length);
+        cached.getOutputStream().write(body);
     }
 
     /** 실패 시 원본 응답과 캐시에 남은 성공 헤더·본문을 함께 지운다. */
@@ -167,6 +202,7 @@ public class ConversationResumeResponseFilter extends OncePerRequestFilter imple
         ConversationStartResponseFilter.clearSuccess(cached);
         // wrapper가 별도로 기억하는 성공 본문의 길이도 제거한다.
         cached.setHeader("Content-Length", null);
+        cached.setHeader("Retry-After", null);
     }
 
     /** MVC 밖에서 발생한 업무 오류도 기존 처리기의 상태 코드와 오류 형식을 사용한다. */
