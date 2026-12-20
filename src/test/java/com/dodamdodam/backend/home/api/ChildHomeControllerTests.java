@@ -14,6 +14,7 @@ import com.dodamdodam.backend.child.application.ChildService;
 import com.dodamdodam.backend.child.dto.ChildContext;
 import com.dodamdodam.backend.child.dto.ChildView;
 import com.dodamdodam.backend.child.exception.ChildException;
+import com.dodamdodam.backend.conversation.application.ConversationEndService;
 import com.dodamdodam.backend.conversation.application.ConversationResumeService;
 import com.dodamdodam.backend.conversation.application.ConversationService;
 import com.dodamdodam.backend.conversation.api.ConversationStartResponseFilter;
@@ -114,6 +115,7 @@ class ChildHomeControllerTests {
     @MockitoBean private EmailVerificationService verification;
     @MockitoBean private ConversationService conversations;
     @MockitoBean private ConversationResumeService resumes;
+    @MockitoBean private ConversationEndService ends;
     @MockitoBean private JdbcIndexedSessionRepository sessions;
     // 운영 쿠키 필터의 명시적 빈 이름과 테스트 대체 빈을 일치시킨다.
     @MockitoBean(name = "cookieSerializer") private CookieSerializer cookies;

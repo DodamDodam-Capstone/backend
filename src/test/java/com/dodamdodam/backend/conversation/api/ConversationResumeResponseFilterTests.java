@@ -6,6 +6,7 @@ import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.SessionCookieRenewalFilter.InvalidSessionException;
 import com.dodamdodam.backend.child.api.ChildExceptionHandler;
 import com.dodamdodam.backend.child.exception.ChildException;
+import com.dodamdodam.backend.conversation.application.ConversationEndService;
 import com.dodamdodam.backend.conversation.application.ConversationResumeService;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import jakarta.servlet.FilterChain;
@@ -39,16 +40,17 @@ class ConversationResumeResponseFilterTests {
     private static final AuthenticatedSession SESSION = new AuthenticatedSession(UUID.randomUUID(), UUID.randomUUID());
     private final AuthenticatedSessionService authentication = mock(AuthenticatedSessionService.class);
     private final ConversationResumeService resumes = mock(ConversationResumeService.class);
+    private final ConversationEndService ends = mock(ConversationEndService.class);
     private final MockHttpServletRequest request = new MockHttpServletRequest("POST", PATH);
     private final MockHttpServletResponse response = new MockHttpServletResponse();
     private final JsonMapper json = JsonMapper.builder().build();
-    private ConversationResumeResponseFilter filter;
+    private ConversationActionResponseFilter filter;
 
     @BeforeEach
     void prepare() {
         var security = new SecurityFilterProperties();
         security.setOrder(-170);
-        filter = new ConversationResumeResponseFilter(security, authentication, resumes,
+        filter = new ConversationActionResponseFilter(security, authentication, resumes, ends,
                 new ChildExceptionHandler(), new ConversationExceptionHandler(), json);
         request.setSession(new MockHttpSession(null, "current"));
         response.setHeader("X-Request-ID", "request-id");
@@ -73,7 +75,7 @@ class ConversationResumeResponseFilterTests {
         assertThat(response.getStatus()).isEqualTo(400);
         assertThat(json.readTree(response.getContentAsByteArray()).at("/error/fields/0/field").asString())
                 .isEqualTo("body");
-        verifyNoInteractions(authentication, resumes);
+        verifyNoInteractions(authentication, resumes, ends);
     }
 
     @Test
@@ -85,6 +87,7 @@ class ConversationResumeResponseFilterTests {
         order.verify(authentication).requireAuthenticatedSession(request);
         order.verify(authentication).requireCurrentStoredSession("current", SESSION);
         order.verify(resumes).verifyResumeResponse(SESSION, CHILD, CONVERSATION, "current");
+        verifyNoInteractions(ends);
         assertThat(response.getContentAsString()).isEqualTo("private");
     }
 
@@ -118,24 +121,26 @@ class ConversationResumeResponseFilterTests {
         assertThat(response.getContentAsByteArray()).isEmpty();
         assertThat(response.getHeader("Content-Length")).isNull();
         assertHeaders();
-        verifyNoInteractions(resumes);
+        verifyNoInteractions(resumes, ends);
     }
 
     @Test
     void skipsOtherPathsAndPreservesErrors() throws Exception {
+        var end = PATH.replace("/resume", "/end");
         for (var other : new MockHttpServletRequest[] {new MockHttpServletRequest("GET", PATH),
-                new MockHttpServletRequest("POST", PATH + "/extra")}) {
+                new MockHttpServletRequest("POST", PATH + "/extra"), new MockHttpServletRequest("GET", end),
+                new MockHttpServletRequest("POST", end + "/extra")}) {
             other.setContent(new byte[] {1});
             filter.doFilter(other, response, (req, res) -> assertThat(res).isSameAs(response));
         }
         filter.doFilter(request, response, (req, res) -> {
-            ConversationResumeResponseFilter.protect(request, SESSION, CHILD, CONVERSATION);
+            ConversationActionResponseFilter.protect(request, SESSION, CHILD, CONVERSATION);
             ((HttpServletResponse) res).setStatus(409);
             res.getWriter().write("existing error");
         });
         assertThat(response.getStatus()).isEqualTo(409);
         assertThat(response.getContentAsString()).isEqualTo("existing error");
-        verifyNoInteractions(authentication, resumes);
+        verifyNoInteractions(authentication, resumes, ends);
     }
 
     @Test
@@ -148,7 +153,7 @@ class ConversationResumeResponseFilterTests {
         assertThat(response.getContentAsByteArray()).isEmpty();
         assertThat(response.getHeader("Content-Length")).isNull();
         assertHeaders();
-        verifyNoInteractions(authentication, resumes);
+        verifyNoInteractions(authentication, resumes, ends);
     }
 
     @Test
@@ -156,12 +161,12 @@ class ConversationResumeResponseFilterTests {
         filter.doFilter(request, response, (req, res) -> res.getWriter().write("private"));
         assertThat(response.getStatus()).isEqualTo(500);
         assertThat(response.getContentAsString()).contains("INTERNAL_ERROR").doesNotContain("private");
-        verifyNoInteractions(authentication, resumes);
+        verifyNoInteractions(authentication, resumes, ends);
     }
 
     private FilterChain success() {
         return (req, res) -> {
-            ConversationResumeResponseFilter.protect(request, SESSION, CHILD, CONVERSATION);
+            ConversationActionResponseFilter.protect(request, SESSION, CHILD, CONVERSATION);
             var http = (HttpServletResponse) res;
             http.setHeader("Location", "/old");
             http.setContentLength(7);

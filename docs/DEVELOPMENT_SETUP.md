@@ -746,6 +746,7 @@ order 값부터 진행하며, `H`는 `Ordered.HIGHEST_PRECEDENCE`(`Integer.MIN_V
 | Spring Session `SessionRepositoryFilter` | `H + 50` | 요청의 HttpSession을 JDBC 세션으로 연결하고 응답 커밋 시 native 세션을 저장합니다. |
 | Spring Security 위임 필터 (`springSecurityFilterChain`) | `-100` | [SecurityConfig](../src/main/java/com/dodamdodam/backend/global/config/SecurityConfig.java)의 보안 필터 체인을 실행합니다. |
 | [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 보안 체인이 다음 서블릿 필터를 호출하는 동안 인증 문맥을 유지한 채 대화 시작 성공 응답을 전송 전에 재검사합니다. |
+| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문을 확인하고 전송 직전 이어하기 200과 종료 200·202의 권한을 다시 검사합니다. 종료 응답은 최신 결과로 교체합니다. |
 | [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Security 위임 필터 order + 2, 기본 `-98` | Home 성공 본문을 보류하고 별도 업무 Tx로 인증·현재 상태를 재검사해 최신 Home으로 교체합니다. |
 
 `H + 50`과 `-100`은 현재 Spring Session 4.1.1·Spring Boot 4.1.2의 기본값을 사용합니다.
@@ -786,9 +787,8 @@ DB 판정과 네트워크 전송을 하나의 원자적 작업으로 보장하�
 **아이 Home GET의 응답 재검사**
 
 `ChildHomeResponseFilter`는 `@Component`와 `Ordered`로 서블릿에 한 번 등록하며,
-`SecurityFilterProperties`의 실제 order + 2를 사용합니다. 요청 진입은 Security → 시작 응답
-필터 → Home 응답 필터 → MVC 순서입니다. 두 응답 필터의 적용 경로는 서로 다르며,
-기존 시작 필터의 order나 Security 내부 체인을 변경하지 않습니다.
+`SecurityFilterProperties`의 실제 order + 2를 사용합니다. 시작 필터와 이어하기·종료 필터는 모두 Security 직후 같은 순서에 등록되며 적용 경로가 겹치지 않습니다.
+두 필터 모두 Home GET을 건너뛰므로 Home 응답 필터만 이 경로의 본문을 보류합니다.
 
 1. 정확한 `GET /api/v1/children/{childId}/home`만 `ContentCachingResponseWrapper`로 감쌉니다.
    Controller가 writer/output stream으로 쓰거나 `flushBuffer()`를 호출해도 본문은 캐시에 보류합니다.
