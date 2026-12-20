@@ -48,8 +48,7 @@ public class ConversationEndService {
             UUID childId,
             UUID conversationId,
             String sessionId) {
-        lockConversation(session, childId, conversationId);
-        requireCurrent(session, sessionId);
+        lockConversation(session, childId, conversationId, sessionId);
 
         if (!closureRepository.hasEndLink(session.securityContextId(), conversationId)) {
             throw ConversationException.childSessionRequired();
@@ -74,8 +73,7 @@ public class ConversationEndService {
             UUID childId,
             UUID conversationId,
             String sessionId) {
-        var state = lockConversation(session, childId, conversationId);
-        requireCurrent(session, sessionId);
+        var state = lockConversation(session, childId, conversationId, sessionId);
         requireEndAccess(session, sessionId, state);
         return EndConversationResult.from(state);
     }
@@ -84,19 +82,26 @@ public class ConversationEndService {
     private ClosureState lockConversation(
             AuthenticatedSession session,
             UUID childId,
-            UUID conversationId) {
+            UUID conversationId,
+            String sessionId) {
         security.requireCurrentContextForUpdate(
                 session.accountId(),
                 session.securityContextId()
         );
 
-        children.requireChildAccessForUpdate(
-                session.accountId(),
-                childId
-        );
+        try {
+            children.requireChildAccessForUpdate(session.accountId(), childId);
+        } catch (ChildException failure) {
+            // 잠금 대기 중 세션이 무효화되었다면 미소유·미존재 응답보다 인증 오류를 우선한다.
+            if ("RESOURCE_NOT_FOUND".equals(failure.code())) {
+                requireCurrent(session, sessionId);
+            }
+            throw failure;
+        }
 
-        return closureRepository.findForUpdate(childId, conversationId)
-                .orElseThrow(ChildException::notFound);
+        var state = closureRepository.findForUpdate(childId, conversationId);
+        requireCurrent(session, sessionId);
+        return state.orElseThrow(ChildException::notFound);
     }
 
     /** 잠금 대기 중 로그인 문맥과 저장 세션이 무효화되었는지 다시 확인한다. */

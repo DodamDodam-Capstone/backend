@@ -218,6 +218,8 @@ class ConversationEndServiceTests {
 
     @ParameterizedTest(name = "{0} 잠금 대기 중 {1}")
     @CsvSource({
+            "MISSING_CHILD, DELETED", "MISSING_CHILD, STORE_FAILED",
+            "MISSING_CONVERSATION, DELETED", "MISSING_CONVERSATION, STORE_FAILED",
             "CONVERSATION, DELETED", "CONVERSATION, STORE_FAILED",
             "TURN, DELETED", "TURN, STORE_FAILED",
             "CLOSURE_LINK, DELETED", "CLOSURE_LINK, STORE_FAILED",
@@ -238,7 +240,11 @@ class ConversationEndServiceTests {
         try (var worker = Executors.newSingleThreadExecutor()) {
             var pending = transaction.execute(_ -> {
                 lockEndRow(lock);
-                var request = worker.submit(() -> service.end(login, childId, conversationId, sessionId));
+                var request = worker.submit(() -> switch (lock) {
+                    case "MISSING_CHILD" -> service.currentReceipt(login, UUID.randomUUID(), conversationId, sessionId);
+                    case "MISSING_CONVERSATION" -> service.end(login, childId, UUID.randomUUID(), sessionId);
+                    default -> service.end(login, childId, conversationId, sessionId);
+                });
                 awaitBlockedEnd();
                 // 요청과 다른 DB 연결에서 세션 변경을 커밋하면서 잠금을 해제한다.
                 if (change.equals("DELETED")) {
@@ -445,6 +451,17 @@ class ConversationEndServiceTests {
     }
 
     private void lockEndRow(String lock) {
+        // 존재하지 않는 대상도 상위 행에서 기다리는 동안 로그인 상태가 달라질 수 있다.
+        if (lock.equals("MISSING_CHILD")) {
+            assertThat(jdbc.queryForObject("SELECT id FROM accounts WHERE id = ? FOR UPDATE",
+                    UUID.class, login.accountId())).isEqualTo(login.accountId());
+            return;
+        }
+        if (lock.equals("MISSING_CONVERSATION")) {
+            assertThat(jdbc.queryForObject("SELECT id FROM children WHERE id = ? FOR UPDATE",
+                    UUID.class, childId)).isEqualTo(childId);
+            return;
+        }
         var sql = switch (lock) {
             case "CONVERSATION" -> "SELECT id FROM conversations WHERE id = ? FOR UPDATE";
             case "TURN" -> """
