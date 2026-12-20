@@ -149,7 +149,7 @@ public class ConversationStartResponseFilter extends OncePerRequestFilter implem
     }
 
     /** requestId·no-store·CORS는 유지하고 성공 길이·Location·인증 갱신 쿠키를 제거한다. */
-    private void clearSuccess(HttpServletResponse response) {
+    static void clearSuccess(HttpServletResponse response) {
         var headers = new LinkedHashMap<String, List<String>>();
         for (var name : response.getHeaderNames()) {
             if (name.equalsIgnoreCase("Content-Length") || name.equalsIgnoreCase("Content-Type")
