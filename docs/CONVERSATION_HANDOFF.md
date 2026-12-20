@@ -1,12 +1,12 @@
-# 아이 홈·대화 시작·종료 및 발화 저장 구현 계약
+# 아이 홈·대화 시작·이어하기·종료 및 발화 저장 구현 계약
 
-SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 발화 저장 기능을 후속 API·AI·기록·worker 작업이 재사용하기 위한 인계서다.
+SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 발화 저장, SCRUM-101의 이어하기 기능을 후속 API·AI·기록·worker 작업이 재사용하기 위한 인계서다.
 현재 구현·검증한 기능과 후속 작업의 책임을 함께 관리한다.
 
 ## 1. 기준과 구현 지도
 
-- 코드 기준: `feature/SCRUM-85-child-home`, HEAD `1fb0129` 및 이번 문서 변경 작업 트리.
-- 최신 확인일: 2026-11-20 KST. SCRUM-85 구현·최종 검증과 완료 조건 대응은 §12를 따른다.
+- SCRUM-101은 `feature/SCRUM-101-conversation-resume`의 운영 코드 `1541afd`를 기준으로 검증했다. 2026-12-20 KST 검증 범위는 §13에 기록했다.
+- SCRUM-85의 `feature/SCRUM-85-child-home` 기준 커밋은 `1fb0129`다. 2026-11-20 KST 당시 구현·최종 검증 기록은 §12에 보존한다.
 - 계약 원본: [홈·대화 API §7.1·§7.2·§8](p0/api/06-conversations.md), [음성·비동기 API](p0/api/07-voice.md), [대화 JSON 스키마](p0/api/schemas/conversations.md), [공개 읽기 모델 JSON 스키마](p0/api/schemas/records.md), [공통 API](p0/api/01-common.md), [ERD §5·§8·§12.2](p0/Integrated_ERD_Design.md), [확정 결정](p0/Decision_Record.md).
 - 이 문서는 구현 사용법과 검증 범위를 기록한다. 통합 API/ERD v3.1이나 미확정 정책을 변경하지 않는다.
 - SCRUM-86 당시 기준은 HEAD `10e0053a70f1f6bb3e1628dc56373c92da3ba131`·2026-11-11이며 §8에 당시 검증을 보존한다.
@@ -19,14 +19,17 @@ SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 
 | [ChildHomeService](../src/main/java/com/dodamdodam/backend/home/application/ChildHomeService.java) | `getHome`의 잠금·조건부 정리·현재 시간/상태/연결 재검사 |
 | [ChildHome](../src/main/java/com/dodamdodam/backend/home/dto/ChildHome.java) | 공개 7필드·nickname 인사·KST 등록일 포함 계산·availability·고정 메뉴 |
 | [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | 성공 본문 보류·별도 Tx의 최신 Home 교체·공통 인증 오류 연결 |
-| [ConversationController](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationController.java) | 시작 요청·공통 접근 검증·HTTP 상태/Location·응답 보호 표식 |
+| [ConversationController](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationController.java) | 시작·이어하기 요청, 공통 접근 검증과 응답 보호 표식 |
+| [ConversationResumeService](../src/main/java/com/dodamdodam/backend/conversation/application/ConversationResumeService.java) | `resume`으로 당일 ACTIVE를 복원하고 `verifyResumeResponse`로 전송 직전 연결과 권한을 재검사 |
+| [ConversationResumeResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationResumeResponseFilter.java) | 본문 0바이트 검사, 성공 응답 전송 보류, 거부 시 성공 본문과 갱신 쿠키 제거 |
+| [ResumeConversationResult](../src/main/java/com/dodamdodam/backend/conversation/dto/ResumeConversationResult.java) | 전체 공개 발화와 같은 목록에서 추출한 `processingTurnId` |
 | [ConversationService](../src/main/java/com/dodamdodam/backend/conversation/application/ConversationService.java) | `create`, `verifyStartResponse`, 생성·멱등성·최종 업무 상태 검사 |
-| [ConversationRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationRepository.java) | DB 시각·시작 키/미종료 조회·부분 UNIQUE 대응·대화/link 저장 |
+| [ConversationRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationRepository.java) | DB 시각·시작 키/미종료 조회·부분 UNIQUE 대응·대화/link 저장·`ensureResumeLink` |
 | [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | 실제 전송 전 재검사·실패한 성공 응답 제거 |
 | [ConversationClosureCoordinator](../src/main/java/com/dodamdodam/backend/conversation/application/ConversationClosureCoordinator.java) | 재사용 가능한 최초 종료 경계·drain·ENDED 확정 |
 | [ConversationClosureRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationClosureRepository.java) | 조건부 timeout/종료 갱신·요약 입력 판정·복구 links |
 | [TurnAcceptanceService](../src/main/java/com/dodamdodam/backend/conversation/application/TurnAcceptanceService.java) | `accept`의 발화 접수·멱등성·순번 저장, 커밋 후 `Acceptance.newlyAccepted`·`completionPermit` 반환 |
-| [ConversationTurnRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationTurnRepository.java) | `findRequestForUpdate`, `findForUpdate`, `hasProcessingForUpdate`, `nextSequence`, `insertProcessing`, `completeProcessing`, `lockAcceptedContext` |
+| [ConversationTurnRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationTurnRepository.java) | `findRequestForUpdate`, `findForUpdate`, `hasProcessingForUpdate`, `nextSequence`, `insertProcessing`, `completeProcessing`, `lockAcceptedContext`, `listResumeTurns` |
 | [TurnResultService](../src/main/java/com/dodamdodam/backend/conversation/application/TurnResultService.java) | `succeed`, `fail`, `expireOverdue`의 조건부 결과/ACTIVE 만료·공통 종료 정리 연결 |
 | [AllowedTextPolicy](../src/main/java/com/dodamdodam/backend/conversation/application/AllowedTextPolicy.java) | `select`로 필드별 허용 여부를 판정하고 외부에서 생성할 수 없는 AllowedText 반환 |
 | [ConversationView](../src/main/java/com/dodamdodam/backend/conversation/dto/ConversationView.java), [TurnView](../src/main/java/com/dodamdodam/backend/conversation/dto/TurnView.java) | 공개 읽기 모델 11/10필드·명시 NULL·KST 초 정밀도. 요청 키/해시/기한/세션을 TurnView에서 제외 |
@@ -86,7 +89,7 @@ DB 시각은 같은 순간을 KST `+09:00`, 초 정밀도로 변환해 공개하
 | KST 00:00 이상 08:00 미만 | 403 SERVICE_HOURS_CLOSED. start의 키·상태·link 판정보다 우선 |
 
 당일 ENDED 및 이전 요약 PENDING은 새 키의 시작을 막지 않는다. 화면 이탈·새로고침은 대화를 종료하거나 새로 생성하지 않는다.
-현재 문맥이 이미 연결된 ACTIVE의 재전송만 복구하며, 새 로그인에서의 명시적 resume은 SCRUM-101의 책임이다.
+현재 문맥이 이미 연결된 ACTIVE의 재전송만 복구하며, 새 로그인은 §13의 명시적 이어하기로 현재 문맥을 연결한다.
 
 201에만 `Location: /api/v1/children/{childId}/conversations/{conversationId}`를 추가한다.
 200과 오류에는 Location을 추가하지 않는다. Location이나 ACTIVE 충돌 ID는 세션 연결·기록 조회 권한을 부여하지 않는다.
@@ -128,8 +131,9 @@ Flyway의 기존 V1~V5 이력을 유지하고 V6를 적용한다. V6의 직접 F
 | conversation_session_links, 4컬럼 | `(session_security_id, conversation_id)` 복합 PK, session_security/conversations FK 모두 RESTRICT. conversation_id 조회 인덱스. 다중 적격 문맥 허용 | SCRUM-86: 시작 link·종료 복구기한. SCRUM-101: 명시 resume 연결. SCRUM-103: 기존 연결의 현재 복구 권한 판정 |
 
 `session_security_id`는 `AuthenticatedSession.securityContextId`다. JSESSIONID나 Spring Session의 native ID를 넣지 않는다.
-bound_at은 최초 연결 시각이며 start 재전송으로 변경하지 않는다. 현재 start는 INSERT만 수행하고 resume UPSERT는 미구현이다.
-후속 resume도 최초 bound_at을 보존하고 CLOSING/ENDED에 새 link를 만들지 않아야 한다.
+start는 최초 연결을 INSERT한다. resume은 계정·보안 문맥·자녀·대화 잠금 후 기존 연결을 확인한다.
+연결이 없을 때만 `ensureResumeLink`가 `ON CONFLICT (session_security_id, conversation_id) DO NOTHING`으로 추가한다.
+두 경로 모두 기존 `bound_at`과 `end_recovery_until`을 덮어쓰지 않는다. CLOSING과 ENDED에는 새 연결을 만들지 않는다.
 
 | CHECK·서비스 제약 | 현재 구현 |
 | --- | --- |
@@ -245,7 +249,7 @@ ENDED 200의 conversationId/status/endedAt/summaryStatus 네 필드만이다. �
 | [SCRUM-87](https://dodamdodam.atlassian.net/browse/SCRUM-87) | §9 accept·최초 커밋의 AcceptedTurn·§10 succeed/fail·AllowedTextPolicy.select | multipart·음성 형식/크기/길이 검사·HTTP 인증/CSRF 연결·최소 아이 문맥·실제 STT/LLM/TTS 호출. 신규 커밋 실행자만 잠금 밖 1회 호출 시도, 필드별 허용 신호 매핑·음성 자산/삭제 연동 |
 | [SCRUM-88](https://dodamdodam.atlassian.net/browse/SCRUM-88) | 기존 V6·공개 모델·허용 정책·접수/결과/ACTIVE 만료 및 §11 경합 시험 구현·검증 완료 | 아래 후속 API·실제 AI·검색·운영 worker 연결을 해당 Task에 인계. 공통 스키마 중복 생성·중복 작업량 산정 금지 |
 | [SCRUM-89](https://dodamdodam.atlassian.net/browse/SCRUM-89) | 기존 상태 재사용·IDEMPOTENCY_CONFLICT·TURN_IN_PROGRESS·newlyAccepted/completionPermit | 동일 키 재전송의 PROCESSING 202·terminal 200·충돌 409 매핑 및 응답 유실 처리. 기존 키에도 현재 접근/응답 직전 검사, 내부 반환값 전체 직렬화·AI 재실행 금지 |
-| [SCRUM-101](https://dodamdodam.atlassian.net/browse/SCRUM-101) | ACTIVE/당일/이용시간·현재 보안 문맥·links PK·공개 TurnView | 명시 resume·PROCESSING을 포함한 전체 허용 turns의 sequence ASC 복원·현재 문맥 연결. 최초 bound_at 보존, CLOSING/ENDED 새 연결 차단 |
+| [SCRUM-101](https://dodamdodam.atlassian.net/browse/SCRUM-101) | §13 이어하기 API·현재 문맥 연결·전체 발화 복원·응답 직전 재검사 | SCRUM-137과 재로그인·새로고침·기존 처리 중 발화 추적·이전 대화 응답 무시를 브라우저에서 확인 |
 | [SCRUM-102](https://dodamdodam.atlassian.net/browse/SCRUM-102) | reconcile/REQUEST_END·최초 경계·원래 deadline drain·원자적 ENDED·발화/종료 경합 시험 | 0바이트 /end·인증/CSRF·적격 기존 연결·202→200 receipt·응답/음성 삭제 연동. 동일 상위 잠금 순서 유지 |
 | [SCRUM-103](https://dodamdodam.atlassian.net/browse/SCRUM-103) | 기존 적격 links의 고정 end_recovery_until·endedAt | 종료 확인 권한·600초 equality·내용 없는 receipt·응답 유실 복구·현재 로그인 무효화 우선·기한 불변 테스트 |
 | [SCRUM-106](https://dodamdodam.atlassian.net/browse/SCRUM-106) | 저장된 발화 ID/요청 키·PROCESSING/SUCCEEDED/FAILED·공개 TurnView | ID/요청 키 GET·현재 소유권/연결/시간/ACTIVE/응답 직전 검사·HTTP 응답 조립. 기존 FOR UPDATE 조회는 접수/결과 업무용이며 읽기 API가 아님. GET 404만으로 미접수 확정·새 키/AI 재실행 금지 |
@@ -265,9 +269,10 @@ D13/D14의 실제 AI wire·허용 신호·음성 수치/기한 및 D17의 운영
 | SCRUM-85 Home 구현·검증 | 최소 프로필·KST 날짜/시간·availability·현재 연결 ID·고정 메뉴·조건부 정리·성공 본문 재검사. 코드와 최종 실행 결과·미검증 범위는 §12 |
 | SCRUM-86 공통 기반 구현 완료 | V6 공통 3개 스키마, 시작 입력/접근/시간/멱등성/동시성/원자성, 415, 시작 응답 직전 보호, 공통 종료 조정·PENDING/EMPTY·복구기한 |
 | SCRUM-88 내부 저장 구현·검증 완료 | §9 원본 해시/멱등 접수/순번/PROCESSING/최초 커밋 문맥, §10 조건부 SUCCEEDED/FAILED·ACTIVE timeout·허용 텍스트·terminal 불변·종료 정리 연결·§11 PostgreSQL 제약/경합 시험 |
-| 후속 API·worker 미구현 | multipart 음성 HTTP·실제 AI 연동·재전송 HTTP 매핑·발화 상태 GET·resume·/end·receipt·보호자 읽기/검색·timer/catch-up/sweep·요약 실행/timeout·음성 자산 삭제 |
+| SCRUM-101 이어하기 구현·검증 | §13 당일 ACTIVE 복원, 복수 로그인, 결과 저장·종료 경합, 실제 HTTP 응답 보호 |
+| 후속 API·worker 미구현 | multipart 음성 HTTP·실제 AI 연동·재전송 HTTP 매핑·발화 상태 GET·/end·receipt·보호자 읽기/검색·timer/catch-up/sweep·요약 실행/timeout·음성 자산 삭제 |
 | Part 2 413 | 명세에는 REQUEST_TOO_LARGE가 있으나 JSON/음성 크기 정책 미확정으로 현재 크기 검사는 없음. 승인된 수치·범위 확정 후 별도 연결, Part 1 16 KiB를 복사하지 않음 |
-| 공통 429 | 현재 `GlobalApiRateLimitFilter`가 Home·시작을 포함한 API/OAuth에 API_IP 300회/60초 예산을 별도 Tx로 예약. 초과 시 429 RATE_LIMITED·Retry-After. Home의 실제 HTTP 검증은 §12, 필터 순서는 개발환경 §10.6 |
+| 공통 429 | 현재 `GlobalApiRateLimitFilter`가 Home·시작·이어하기를 포함한 API/OAuth에 API_IP 300회/60초 예산을 별도 Tx로 예약. 초과 시 429 RATE_LIMITED·Retry-After. Home의 실제 HTTP 검증은 §12, 필터 순서는 개발환경 §10.6 |
 | 실제 아이 등록·AI·운영 | 기존 캐릭터 목록 연결, 실제 AI 자료·운영 timeout/OAuth/HTTPS 등은 별도 기존 범위. 합성 fixture 테스트가 신규 사용자부터 전체 운영 흐름의 인수를 대신하지 않음 |
 
 Part 2 크기 제한과 후속 API·worker는 여전히 미구현이며 전역 429는 현재 공통 구현을 재사용한다.
@@ -657,3 +662,49 @@ AI wire/STT/LLM/TTS/요약 호출·음성 파일 삭제·프로세스 재시작/
 D13/D14의 실제 AI·음성 수치와 D17의 운영값은 기존 미확정 상태다.
 P0 검증기의 과거 원문 해시·v2 직접 비교는 원본 부재로 미실행이며 현재 게시 산출물 검증과 구분한다.
 로컬 검증 완료만으로 후속 Task나 원격 CI·팀원 승인·PR 병합까지 완료했다고 판단하지 않는다.
+
+## 13. SCRUM-101 당일 ACTIVE 대화 이어하기
+
+### 요청과 응답
+
+`POST /api/v1/children/{childId}/conversations/{conversationId}/resume`에는 유효한 로그인과 CSRF 쿠키·헤더를 보낸다.
+본문은 0바이트다. Content-Type, PIN, 시작 키는 필요 없다. 길이 미상 요청도 실제 입력이 있으면 400 `VALIDATION_FAILED`가 된다.
+
+서버는 아이 소유권과 대화 소속, KST 08시 이상 자정 미만, 당일 ACTIVE 상태를 확인한다.
+성공하면 200 응답의 `data`에 `conversationId`, `status`, `startedAt`, `turns`, `processingTurnId`, `serviceDate`, `scheduledEndAt`을 반환한다.
+`turns`는 공개 가능한 전체 발화를 sequence 오름차순으로 담는다. 처리 중 발화가 없으면 `processingTurnId`는 null이다.
+조회 뒤 결과 저장이 끝나더라도 이미 만든 응답의 목록과 처리 중 ID는 같은 조회 시점에 일치한다.
+
+재개 커밋 후 별도 트랜잭션에서 로그인·저장 세션·소유권·시간·상태·연결을 다시 확인할 때까지 성공 본문을 보류한다.
+이때 연결이 사라지면 재생성하지 않고 403 `CHILD_SESSION_REQUIRED`를 반환한다.
+타인 또는 소속 불일치는 404, 이용 시간 밖은 403, 이용 시간 중 CLOSING과 ENDED는 409다.
+재개로 이미 종료된 대화의 복구 기한을 얻을 수 없다. 수동 종료 HTTP는 SCRUM-102, 종료 확인·복구는 SCRUM-103의 범위다.
+
+### 백엔드 검증
+
+```bash
+./gradlew test --no-daemon --rerun-tasks --tests '*ConversationResume*Tests' \
+  --tests '*ConversationCreationContractTests' --tests '*ConversationClosureCoordinatorTests'
+./gradlew clean check --no-daemon --rerun-tasks
+```
+
+PostgreSQL과 합성 데이터로 위 첫 명령의 176건을 확인했다. 이어하기 API 40건, 서비스 19건, 응답 필터 12건,
+저장소 2건, 기존 생성 70건, 종료 조정 33건이 통과했다. 시간 경계는 저장소의 시각 반환값을 고정하고 실제 DB 잠금을 사용했다.
+
+- 동일 로그인 두 요청과 서로 다른 로그인 요청을 동시에 보내 최초 연결 시각과 문맥별 한 행을 확인했다.
+- 101개 발화를 복원하면서 마지막 발화가 성공·실패로 바뀌는 경우를 확인했다. 이전 응답과 재조회 모두 순서와 처리 중 ID가 일치했다.
+- 종료 조정기가 선점한 잠금에서 대기하다 CLOSING·ENDED 또는 자정을 만난 요청은 연결을 추가하지 않았다.
+  같은 날 새 키로 다시 시작했을 때는 새 ID와 빈 목록을 받았다.
+- 실제 HTTP에서 60 KiB 합성 발화의 정상 전달을 확인했다. 응답 지연 중 문맥 폐기, 저장 세션 삭제, 아이 소유권 변경,
+  연결 삭제, 종료, 자정, 저장소 장애를 각각 적용했을 때 성공 본문과 갱신 쿠키 없이 오류 JSON 하나만 전달됐다.
+
+### [FE SCRUM-137](https://dodamdodam.atlassian.net/browse/SCRUM-137) 연동 시 확인할 항목
+
+다음 화면 동작은 실제 브라우저에서 아직 검증하지 않았다.
+
+1. 시작 응답이 유실되면 같은 키로 재전송한다. 미연결 로그인에서 403을 받으면 알고 있는 ID 또는 새 시작 키의
+   409 `ACTIVE_CONVERSATION_EXISTS`에 담긴 `error.activeConversationId`로 이어하기를 요청한다. 403에는 ID가 없다.
+2. 일반 화면 이탈 시 종료를 요청하지 않는다. 새로고침·재로그인 후 이어하기 결과로 전체 목록을 교체한다.
+   처리 중 ID가 있으면 해당 발화를 추적하고 같은 음성을 다시 올리지 않는다.
+3. 새 대화 화면에 이전 대화의 응답이 늦게 도착하면 응답의 `conversationId`와 현재 선택 ID를 비교해 다르면 무시한다.
+   로그아웃·인증 만료 시에는 기존 대화 상태를 지우고 후속 녹음·조회·재생을 중단한다.

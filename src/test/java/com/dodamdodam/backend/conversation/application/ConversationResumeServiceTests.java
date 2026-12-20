@@ -13,9 +13,12 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -33,6 +36,7 @@ import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.util.AopTestUtils;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,6 +59,7 @@ class ConversationResumeServiceTests {
     @Autowired private ConversationService creation;
     @Autowired private ConversationClosureCoordinator closure;
     @Autowired private ConversationResumeService service;
+    @Autowired private TransactionTemplate transaction;
     @MockitoSpyBean private ConversationRepository repository;
 
     private Started started;
@@ -211,6 +216,49 @@ class ConversationResumeServiceTests {
                 .when(repository).currentTime();
 
         assertRejectedWithoutBinding("SERVICE_HOURS_CLOSED");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CLOSING,CONVERSATION_CLOSING", "ENDED,CONVERSATION_ENDED", "MIDNIGHT,SERVICE_HOURS_CLOSED"})
+    @Timeout(25)
+    void endOrMidnightWinsBeforeBind(String change, String code) throws Exception {
+        if (change.equals("CLOSING")) {
+            insertProcessingTurn();
+        }
+        var clock = new AtomicReference<>(NOW.plusSeconds(1));
+        doAnswer(_ -> clock.get()).when(repository).currentTime();
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var pending = transaction.execute(_ -> {
+                // 종료 쪽에서 먼저 잠그고, 이어하기가 실제 DB 잠금 대기에 들어간 뒤에만 커밋한다.
+                var trigger = change.equals("MIDNIGHT") ? ConversationClosureCoordinator.Trigger.OBSERVE
+                        : ConversationClosureCoordinator.Trigger.REQUEST_END;
+                var result = closure.reconcile(login.accountId(), started.childId(), started.id(), trigger);
+                assertThat(result.state().status()).isEqualTo(change.equals("MIDNIGHT") ? "ACTIVE" : change);
+                var request = worker.submit(() -> assertThrows(ConversationException.class,
+                        () -> service.resume(login, started.childId(), started.id(), sessionId)));
+                awaitBlockedResume();
+                if (change.equals("MIDNIGHT")) {
+                    clock.set(MIDNIGHT);
+                }
+                return request;
+            });
+            assertThat(pending.get(10, TimeUnit.SECONDS).code()).isEqualTo(code);
+        }
+        assertThat(links(started.id())).extracting(Link::contextId)
+                .containsExactly(started.owner().securityContextId());
+    }
+
+    private void awaitBlockedResume() {
+        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+                    """, Boolean.class))) {
+                return;
+            }
+        }
+        throw new AssertionError("이어하기가 종료 트랜잭션의 잠금을 기다리지 않았습니다.");
     }
 
     private void assertRejectedWithoutBinding(String code) {
