@@ -47,6 +47,48 @@ public class ConversationClosureRepository {
         }
     }
 
+    /** 종료 확인 권한을 판단하기 위해 현재 로그인과 대화의 연결 행을 잠근다. */
+    public Optional<EndLink> findEndLinkForUpdate(
+        UUID securityContextId,
+        UUID conversationId) {
+        try {
+            return jdbc.query("""
+                SELECT bound_at, end_recovery_until
+                FROM conversation_session_links
+                WHERE session_security_id = ?
+                  AND conversation_id = ?
+                FOR UPDATE
+                """, (row, _) -> new EndLink(
+                    row.getObject("bound_at", OffsetDateTime.class),
+                    row.getObject("end_recovery_until", OffsetDateTime.class)
+                ), securityContextId, conversationId)
+                .stream()
+                .findFirst();
+        }
+        catch (DataAccessException failure) {
+            throw new ConversationException(failure);
+        }
+    }
+
+    /** 종료 조정 전에 현재 로그인과 대화의 기존 연결 여부만 확인한다. */
+    public boolean hasEndLink(
+        UUID securityContextId,
+        UUID conversationId) {
+        try {
+            return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM conversation_session_links
+                    WHERE session_security_id = ?
+                      AND conversation_id = ?
+                )
+                """, Boolean.class, securityContextId, conversationId));
+        }
+        catch (DataAccessException failure) {
+            throw new ConversationException(failure);
+        }
+    }
+
     /** ACTIVE의 최초 경계만 접수하며 이미 저장된 MANUAL/MIDNIGHT는 덮어쓰지 않는다. */
     public void beginClosing(UUID conversationId, OffsetDateTime boundary, String reason) {
         try {
@@ -170,4 +212,9 @@ public class ConversationClosureRepository {
     /** 종료 확인 API가 재사용할 저장 상태이며 아이 내용·발화는 포함하지 않는다. */
     public record ClosureState(UUID conversationId, String status, OffsetDateTime scheduledEndAt,
                                OffsetDateTime endRequestedAt, String endReason, OffsetDateTime endedAt, String summaryStatus) { }
+
+    public record EndLink(
+            OffsetDateTime boundAt,
+            OffsetDateTime endRecoveryUntil
+    ) { }
 }
