@@ -3,6 +3,7 @@ package com.dodamdodam.backend.conversation.api;
 import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.SessionLifecycleService;
 import com.dodamdodam.backend.child.application.ChildService;
+import com.dodamdodam.backend.conversation.application.ConversationResumeService;
 import com.dodamdodam.backend.conversation.application.ConversationService;
 import com.dodamdodam.backend.global.error.CommonApiExceptionHandler;
 import com.dodamdodam.backend.global.web.ApiResponseHeadersFilter;
@@ -28,13 +29,15 @@ class ConversationMediaTypeExceptionHandlerTests {
     private final AuthenticatedSessionService authentication = mock(AuthenticatedSessionService.class);
     private final ChildService children = mock(ChildService.class);
     private final ConversationService conversations = mock(ConversationService.class);
+    private final ConversationResumeService resumes = mock(ConversationResumeService.class);
     private MockMvc mockMvc;
 
     @BeforeEach
     void configureMvcWithoutRequestGuard() {
         // 필터를 통과했다고 가정해 MVC 자체 예외도 공통 500으로 새지 않는지 확인한다.
         mockMvc = MockMvcBuilders.standaloneSetup(
-                        new ConversationController(authentication, children, conversations), new UnrelatedController())
+                        new ConversationController(authentication, children, conversations, resumes),
+                        new UnrelatedController())
                 .setControllerAdvice(new ConversationMediaTypeExceptionHandler(),
                         new CommonApiExceptionHandler(mock(SessionLifecycleService.class)))
                 .addFilters(new ApiResponseHeadersFilter()).build();
@@ -48,7 +51,7 @@ class ConversationMediaTypeExceptionHandlerTests {
                 .andExpect(status().isUnsupportedMediaType())
                 .andExpect(jsonPath("$.error.code").value("UNSUPPORTED_MEDIA_TYPE"))
                 .andExpect(jsonPath("$.error.fields").isEmpty());
-        verifyNoInteractions(authentication, children, conversations);
+        verifyNoInteractions(authentication, children, conversations, resumes);
     }
 
     @Test
