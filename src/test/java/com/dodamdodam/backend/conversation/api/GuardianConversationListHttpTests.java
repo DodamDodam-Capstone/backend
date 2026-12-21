@@ -115,6 +115,7 @@ class GuardianConversationListHttpTests {
     void authenticatesBeforeInputAndChecksOwnershipBeforeGuardianGrant() throws Exception {
         var owner = fixture(false);
         var stranger = fixture(false);
+        assertError(get(PATH.formatted(owner.childId())).param("q", "노을"), 401, "AUTHENTICATION_REQUIRED");
         assertError(get(PATH.formatted("bad-id")).param("page", "x"), 401, "AUTHENTICATION_REQUIRED");
         assertError(get(PATH.formatted("bad-id")).cookie(owner.cookie()), 400, "VALIDATION_FAILED")
                 .andExpect(jsonPath("$.error.fields[0].field").value("childId"));
@@ -153,6 +154,7 @@ class GuardianConversationListHttpTests {
         var owner = fixture(true);
         jdbc.execute("ALTER TABLE " + table + " RENAME TO list_test_unavailable");
         try {
+            assertError(list(owner).param("q", "노을"), 503, "AUTH_STATE_UNAVAILABLE");
             assertError(list(owner), 503, "AUTH_STATE_UNAVAILABLE");
         }
         finally {
@@ -199,6 +201,80 @@ class GuardianConversationListHttpTests {
                 .andExpect(jsonPath("$.data.items[3].conversationId").value(replyTextOnly.toString()))
                 .andExpect(jsonPath("$.data.items[4].conversationId").value(redactedTextOnly.toString()))
                 .andExpect(jsonPath("$.data.hasNext").value(false));
+    }
+
+    @Test
+    void ordersManualAndMidnightEndsByServiceDate() throws Exception {
+        var owner = fixture(true);
+        var morning = manualRecord(owner.childId(), SERVICE_DATE, 9);
+        var midnight = conversation(owner.childId(), UUID.randomUUID(), SERVICE_DATE, 23, "ENDED", "EMPTY");
+        var tomorrow = manualRecord(owner.childId(), SERVICE_DATE.plusDays(1), 8);
+
+        // 자정에 요청되어 다음 날 끝난 대화도 시작일의 마지막 기록이다.
+        var day = SERVICE_DATE.toString();
+        var nextDay = SERVICE_DATE.plusDays(1).toString();
+        singleItem(list(owner).param("from", day).param("to", day).param("size", "1"), midnight, true)
+                .andExpect(jsonPath("$.data.items[0].endReason").value("MIDNIGHT"))
+                .andExpect(jsonPath("$.data.items[0].endedAt").value("2026-10-04T00:00:01+09:00"));
+        singleItem(list(owner).param("from", day).param("to", day).param("size", "1").param("page", "1"),
+                morning, false).andExpect(jsonPath("$.data.items[0].endReason").value("MANUAL"));
+        singleItem(list(owner).param("from", nextDay).param("to", nextDay), tomorrow, false);
+    }
+
+    private UUID manualRecord(UUID child, LocalDate day, int hour) {
+        var id = conversation(child, UUID.randomUUID(), day, hour, "ENDED", "EMPTY");
+        jdbc.update("""
+                UPDATE conversations SET end_reason='MANUAL', end_requested_at=started_at + interval '1 minute',
+                    ended_at=started_at + interval '1 minute' WHERE id=?
+                """, id);
+        return id;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ACTIVE", "CLOSING"})
+    void filtersKeywordBeforePagingWithoutDuplicates(String state) throws Exception {
+        var owner = fixture(true);
+        var child = owner.childId();
+        var topic = readyConversation(child, SERVICE_DATE, 9);
+        jdbc.update("UPDATE conversations SET topic='노을' WHERE id=?", topic);
+        var turns = conversation(child, UUID.randomUUID(), SERVICE_DATE, 10, "ENDED", "PENDING");
+        insertTurn(turns, 1, "노을 봤어", "REDACTED", null, "OMITTED");
+        insertTurn(turns, 2, null, "OMITTED", "노을 예쁘지", "VISIBLE");
+        readyConversation(child, SERVICE_DATE, 11);
+        var unfinished = conversation(child, UUID.randomUUID(), SERVICE_DATE, 12, state, "NOT_STARTED");
+        insertTurn(unfinished, 1, "노을", "VISIBLE", null, "OMITTED");
+        var foreign = readyConversation(fixture(true).childId(), SERVICE_DATE, 13);
+        jdbc.update("UPDATE conversations SET title='노을' WHERE id=?", foreign);
+
+        singleItem(list(owner).param("q", "노을").param("size", "1"), turns, true);
+        singleItem(list(owner).param("q", "노을").param("size", "1").param("page", "1"), topic, false);
+    }
+
+    @Test
+    void searchesLiteralKoreanAndEscapedTurnText() throws Exception {
+        var owner = fixture(true);
+        var input = conversation(owner.childId(), UUID.randomUUID(), SERVICE_DATE, 9, "ENDED", "PENDING");
+        var reply = conversation(owner.childId(), UUID.randomUUID(), SERVICE_DATE, 10, "ENDED", "PENDING");
+        insertTurn(input, 1, "별빛길 DoDam  walk abc!", "VISIBLE", null, "OMITTED");
+        insertTurn(reply, 1, null, "OMITTED", "달맞이 %_!", "REDACTED");
+
+        for (var query : List.of("별", "별빛", "별빛길", " dodam  WALK ")) {
+            singleItem(list(owner).queryParam("q", query), input, false);
+        }
+        for (var query : List.of("달", "달맞", "달맞이", "%_!")) {
+            singleItem(list(owner).queryParam("q", query), reply, false);
+        }
+        mvc.perform(list(owner).queryParam("q", "dodam walk"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty())
+                .andExpect(jsonPath("$.data.hasNext").value(false));
+    }
+
+    private ResultActions singleItem(MockHttpServletRequestBuilder request, UUID expected, boolean hasNext) throws Exception {
+        return mvc.perform(request).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].conversationId").value(expected.toString()))
+                .andExpect(jsonPath("$.data.hasNext").value(hasNext))
+                .andExpect(jsonPath("$.data.q").doesNotHaveJsonPath());
     }
 
     @Test

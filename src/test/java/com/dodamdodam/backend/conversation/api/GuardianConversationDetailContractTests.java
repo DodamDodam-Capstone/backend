@@ -3,6 +3,7 @@ package com.dodamdodam.backend.conversation.api;
 import com.dodamdodam.backend.TestcontainersConfiguration;
 import com.jayway.jsonpath.JsonPath;
 import jakarta.servlet.http.Cookie;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -129,6 +130,25 @@ class GuardianConversationDetailContractTests {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void discardsPreparedListOrSearchWhenPinExpires(boolean search) throws Exception {
+        var owner = parent(true);
+        var id = endedRecord(owner.childId(), "READY");
+        var request = get("/api/v1/children/{childId}/conversations", owner.childId()).cookie(owner.cookie());
+        if (search) {
+            request.queryParam("q", "산책");
+        }
+        // 만료 직전까지 실제로 공개할 결과가 있음을 같은 요청으로 먼저 확인한다.
+        mvc.perform(request).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].conversationId").value(id.toString()));
+        var call = mvc.perform(request.header("X-Test-Expire-Guardian-Context", owner.contextId().toString()));
+        error(call, 403, "GUARDIAN_UNLOCK_REQUIRED");
+        call.andExpect(jsonPath("$.data").doesNotHaveJsonPath());
+        assertThat(call.andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8))
+                .doesNotContain(id.toString(), owner.childId().toString(), "산책 기록", "새를 봤어요", "\"items\"");
+    }
+
     @Test
     void discardsPreparedPageWhenPinExpiresBeforeWritingResponse() throws Exception {
         var unlocked = parent(true);
@@ -213,6 +233,38 @@ class GuardianConversationDetailContractTests {
     }
 
     @Test
+    void readsAllSparseSequencesWithoutDuplication() throws Exception {
+        var owner = parent(true);
+        var id = endedRecord(owner.childId(), "PENDING");
+        for (int sequence : List.of(3, 7, 11)) {
+            addPermittedTurn(id, sequence);
+        }
+
+        // 순번 사이의 공백과 관계없이 다음 커서는 마지막으로 반환한 발화를 가리킨다.
+        var first = detail(owner, owner.childId(), id, 0, 2)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns.length()").value(2))
+                .andExpect(jsonPath("$.data.turns[0].sequence").value(1))
+                .andExpect(jsonPath("$.data.turns[1].sequence").value(3))
+                .andExpect(jsonPath("$.data.hasNext").value(true))
+                .andExpect(jsonPath("$.data.nextAfterSequence").value(3))
+                .andReturn().getResponse();
+        int cursor = JsonPath.read(first.getContentAsString(), "$.data.nextAfterSequence");
+        detail(owner, owner.childId(), id, cursor, 2)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns.length()").value(2))
+                .andExpect(jsonPath("$.data.turns[0].sequence").value(7))
+                .andExpect(jsonPath("$.data.turns[1].sequence").value(11))
+                .andExpect(jsonPath("$.data.hasNext").value(false))
+                .andExpect(jsonPath("$.data.nextAfterSequence").value((Object) null));
+
+        var stranger = parent(true);
+        error(detail(stranger, stranger.childId(), id, cursor, 2), 404, "RESOURCE_NOT_FOUND");
+        jdbc.update("UPDATE session_security SET guardian_unlocked_until=clock_timestamp() WHERE id=?", owner.contextId());
+        error(detail(owner, owner.childId(), id, cursor, 2), 403, "GUARDIAN_UNLOCK_REQUIRED");
+    }
+
+    @Test
     void returnsEmptyAndFailedSummariesWithoutInventingContent() throws Exception {
         var unlocked = parent(true);
         for (String summary : List.of("EMPTY", "FAILED")) {
@@ -239,7 +291,7 @@ class GuardianConversationDetailContractTests {
                 .andExpect(jsonPath("$.data.hasNext").value(false))
                 .andExpect(jsonPath("$.data.nextAfterSequence").value((Object) null))
                 .andReturn().getResponse();
-        var data = JsonPath.parse(response.getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+        var data = JsonPath.parse(response.getContentAsString(StandardCharsets.UTF_8));
         Map<String, Object> record = data.read("$.data.conversation");
         assertThat(record).containsOnlyKeys("conversationId", "childId", "status", "startedAt", "endRequestedAt",
                         "endReason", "endedAt", "title", "topic", "summary", "summaryStatus")
@@ -372,7 +424,8 @@ class GuardianConversationDetailContractTests {
 
         @Override
         public boolean supports(MethodParameter returnType, Class<? extends HttpMessageConverter<?>> converterType) {
-            return "detail".equals(returnType.getMethod().getName());
+            var method = returnType.getMethod().getName();
+            return "detail".equals(method) || "list".equals(method);
         }
 
         @Override
