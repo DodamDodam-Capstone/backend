@@ -132,6 +132,30 @@ class ConversationSchemaTests {
     }
 
     @Test
+    void guardianReadIndexesSupportExistingKeys() {
+        // 이름과 무관하게 전체 행에 적용되는 유효한 B-tree 키와 정렬 방향을 확인한다.
+        var indexes = jdbc.queryForList("""
+                SELECT t.relname || ':' ||
+                    CASE WHEN i.indisprimary THEN 'primary' WHEN i.indisunique THEN 'unique' ELSE 'index' END ||
+                    ':' || string_agg(pg_get_indexdef(i.indexrelid, k, true)
+                        || CASE WHEN pg_index_column_has_property(i.indexrelid, k, 'desc') THEN ' DESC' ELSE '' END,
+                        ',' ORDER BY k)
+                FROM pg_index i
+                JOIN pg_class t ON t.oid=i.indrelid
+                JOIN pg_class idx ON idx.oid=i.indexrelid
+                JOIN pg_am am ON am.oid=idx.relam
+                CROSS JOIN LATERAL generate_series(1, i.indnkeyatts) k
+                WHERE t.relnamespace=current_schema()::regnamespace AND am.amname='btree'
+                    AND t.relname IN ('children','conversations','conversation_turns')
+                    AND i.indisvalid AND i.indisready AND i.indpred IS NULL
+                GROUP BY t.relname,i.indexrelid,i.indisprimary,i.indisunique
+                """, String.class);
+        assertThat(indexes).contains("children:primary:id", "children:unique:account_id",
+                "conversations:index:child_id,started_at DESC,id DESC",
+                "conversation_turns:unique:conversation_id,sequence");
+    }
+
+    @Test
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     void flywayMigratesEmptySchemaAndRepeatsWithoutChanges() throws SQLException {
         var originalSchema = jdbc.queryForObject("SELECT current_schema()", String.class);

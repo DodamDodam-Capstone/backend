@@ -36,6 +36,8 @@ class GuardianConversationQueryPlanTests {
                 Flyway.configure().dataSource(source).load().migrate();
                 var jdbc = new JdbcTemplate(source);
                 seed(jdbc, 2, 2, 4);
+                // 날짜 변환이 DB 세션의 시간대에 기대지 않는지 확인한다.
+                jdbc.execute("SET TIME ZONE 'America/Los_Angeles'");
                 var repository = new GuardianConversationRepository(jdbc);
                 var first = new UUID(0, 1000);
                 var second = new UUID(0, 1001);
@@ -54,8 +56,9 @@ class GuardianConversationQueryPlanTests {
                 assertThat(repository.listEnded(ACCOUNT, new UUID(0, 202), null, null, null, 0, 3)).isEmpty();
             }
         }
-        if ("1".equals(System.getenv("SCRUM108_MEASURE"))) {
-            measure();
+        String mode = System.getenv("SCRUM108_MEASURE");
+        if ("1".equals(mode) || "compare".equals(mode)) {
+            measure("1".equals(mode));
         }
     }
 
@@ -121,25 +124,30 @@ class GuardianConversationQueryPlanTests {
     }
 
     // 실행계획은 테스트 전용 DB에서만 수집한다. 기본 CI에서는 시간이나 노드 이름을 단언하지 않는다.
-    private void measure() {
+    private void measure(boolean includeIndexTrials) {
         try (var postgres = new PostgreSQLContainer("postgres:18.6-alpine")) {
             postgres.start();
             // 값 없는 GENERIC_PLAN은 단순 프로토콜로, 실제 바인딩을 쓰는 준비문은 확장 프로토콜로 보낸다.
             String url = postgres.getJdbcUrl();
-            url += (url.contains("?") ? "&" : "?") + "preferQueryMode=extendedForPrepared";
+            url += (url.contains("?") ? "&" : "?") + "preferQueryMode=extendedForPrepared&prepareThreshold=1";
             try (var source = new SingleConnectionDataSource(url, postgres.getUsername(), postgres.getPassword(), true)) {
                 Flyway.configure().dataSource(source).load().migrate();
                 var jdbc = new JdbcTemplate(source);
                 seed(jdbc, 10, 180, 40);
-                jdbc.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm");
+                // compare 모드는 운영과 같은 기존 스키마로만 비교한다.
+                if (includeIndexTrials) {
+                    jdbc.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm");
+                }
                 jdbc.execute("SET plan_cache_mode = force_custom_plan");
                 System.out.println("MEASURE server " + jdbc.queryForMap("""
                         SELECT current_setting('server_version') AS version, datctype AS locale,
                             current_setting('shared_buffers') AS buffers, extversion
-                        FROM pg_extension CROSS JOIN pg_database WHERE extname='pg_trgm' AND datname=current_database()
+                        FROM pg_database LEFT JOIN pg_extension ON extname='pg_trgm' WHERE datname=current_database()
                         """));
                 Map<String, List<?>> expected = new HashMap<>();
-                for (String variant : List.of("base", "date", "range", "scope", "turngin", "gin")) {
+                var variants = includeIndexTrials ? List.of("base", "date", "range", "scope", "turngin", "gin")
+                        : List.of("base", "live");
+                for (String variant : variants) {
                     jdbc.execute("BEGIN");
                     try {
                         candidate(jdbc, variant);
@@ -154,12 +162,46 @@ class GuardianConversationQueryPlanTests {
                                 repo.findEnded(ACCOUNT, CHILD, id).stream().toList(), expected);
                         checkAndMeasure(jdbc, capture, variant, "cursor",
                                 repo.listEndedTurns(ACCOUNT, CHILD, id, 20, 21), expected);
+                        if (!includeIndexTrials) {
+                            measureGeneric(jdbc, repo, variant, expected);
+                        }
                     } finally {
                         jdbc.execute("ROLLBACK");
                     }
                 }
-                measureWrites(jdbc);
+                if (includeIndexTrials) {
+                    measureWrites(jdbc);
+                }
             }
+        }
+    }
+
+    private void measureGeneric(JdbcTemplate jdbc, GuardianConversationRepository repo, String variant,
+                                Map<String, List<?>> expected) {
+        // GENERIC_PLAN 자체에는 실행 시간이 없다. 서버 준비문을 실제로 재사용한 JDBC 왕복을 별도로 잰다.
+        jdbc.execute("SET LOCAL plan_cache_mode = force_generic_plan");
+        String executions = "SELECT coalesce(sum(generic_plans),0) FROM pg_prepared_statements "
+                + "WHERE statement LIKE 'SELECT %' AND statement LIKE '%AS search(pattern)%'";
+        for (var q : cases()) {
+            if (!List.of("first", "day", "rare", "none", "common", "weekQ", "deepQ").contains(q.name())) {
+                continue;
+            }
+            var times = new ArrayList<Long>();
+            // null 바인딩에서 값 바인딩으로 바뀌면 드라이버가 준비문을 교체할 수 있다.
+            for (int i = 0; i < 2; i++) {
+                repo.listEnded(ACCOUNT, CHILD, q.from(), q.to(), q.word(), q.offset(), 21);
+            }
+            long before = jdbc.queryForObject(executions, Long.class);
+            for (int i = 0; i < 5; i++) {
+                long start = System.nanoTime();
+                var rows = repo.listEnded(ACCOUNT, CHILD, q.from(), q.to(), q.word(), q.offset(), 21);
+                long elapsed = System.nanoTime() - start;
+                assertThat(rows.equals(expected.get(q.name()))).as("generic %s %s", variant, q.name()).isTrue();
+                times.add(elapsed);
+            }
+            assertThat(jdbc.queryForObject(executions, Long.class) - before).as(q.name()).isEqualTo(5);
+            times.sort(Long::compare);
+            System.out.printf("MEASURE jdbc %s %s %s%n", variant, q.name(), times.get(2) / 1_000_000.0);
         }
     }
 
@@ -190,6 +232,9 @@ class GuardianConversationQueryPlanTests {
                 new Query("literal", null, null, "%_!", 0),
                 new Query("foreign", null, null, "다른집", 0),
                 new Query("weekQ", FIRST, week, "희귀단어", 0),
+                new Query("oneDayQ", FIRST, FIRST, "산책", 0),
+                new Query("emptyDay", FIRST.minusDays(1), FIRST.minusDays(1), "산책", 0),
+                new Query("upper", null, LocalDate.of(9999, 12, 31), "산책", 0),
                 new Query("nextQ", null, null, "산책", 20),
                 new Query("deepQ", null, null, "산책", 240));
     }
@@ -233,21 +278,35 @@ class GuardianConversationQueryPlanTests {
         @Override
         public <T> List<T> query(String statement, RowMapper<T> mapper, Object... values) {
             sql = statement;
-            if ("range".equals(variant) && statement.contains("c.service_date")) {
-                sql = statement.replace("c.service_date >= ?::date",
+            args = values.clone();
+            if (!"live".equals(variant) && statement.contains("AS search(pattern)")) {
+                // 비교군만 6a72206의 service_date 조건과 EXISTS로 복원한다. live는 운영 SQL을 그대로 사용한다.
+                int from = statement.indexOf("AND c.started_at >=");
+                int search = statement.indexOf("AND (search.pattern IS NULL");
+                assertThat(from).isPositive();
+                assertThat(search).isGreaterThan(from);
+                assertThat(values).hasSize(7);
+                sql = statement.substring(0, from)
+                        + "AND (?::date IS NULL OR c.service_date >= ?::date) "
+                        + "AND (?::date IS NULL OR c.service_date <= ?::date) "
+                        + statement.substring(search).replace("OFFSET 0", "");
+                args = new Object[] {values[0], values[1], values[2], values[3], values[3],
+                        values[4], values[4], values[5], values[6]};
+            }
+            if ("range".equals(variant) && sql.contains("c.service_date")) {
+                sql = sql.replace("c.service_date >= ?::date",
                                 "c.started_at >= (?::date::timestamp AT TIME ZONE 'Asia/Seoul')")
                         .replace("c.service_date <= ?::date",
                                 "c.started_at < ((?::date + 1)::timestamp AT TIME ZONE 'Asia/Seoul')");
                 assertThat(sql).doesNotContain("c.service_date");
             }
-            if ("scope".equals(variant) && statement.contains("FROM conversation_turns t WHERE")) {
+            if ("scope".equals(variant) && sql.contains("FROM conversation_turns t WHERE")) {
                 // 상관 서브쿼리가 전체 발화 해시로 바뀌지 않도록 제한하는 비교 실험이다.
-                int end = statement.lastIndexOf("))", statement.indexOf("ORDER BY c.started_at"));
+                int end = sql.lastIndexOf("))", sql.indexOf("ORDER BY c.started_at"));
                 assertThat(end).isPositive();
-                sql = statement.substring(0, end) + " OFFSET 0 " + statement.substring(end);
+                sql = sql.substring(0, end) + " OFFSET 0 " + sql.substring(end);
             }
-            args = values.clone();
-            return super.query(sql, mapper, values);
+            return super.query(sql, mapper, args);
         }
     }
 
@@ -259,6 +318,9 @@ class GuardianConversationQueryPlanTests {
             assertThat(rows.equals(expected.get(name))).as("%s %s ordered rows", variant, name).isTrue();
         }
         if ("day".equals(name)) {
+            if ("base".equals(variant)) {
+                assertThat(capture.sql).contains("c.service_date").doesNotContain("OFFSET 0");
+            }
             if ("range".equals(variant)) {
                 assertThat(capture.sql).contains("c.started_at >=", "c.started_at <");
             }
@@ -294,10 +356,27 @@ class GuardianConversationQueryPlanTests {
         }
         runs.sort(Comparator.comparingDouble(node -> node.get("Execution Time").asDouble()));
         var plan = runs.get(2).get("Plan");
+        if ("live".equals(variant) && "none".equals(name)) {
+            // 무결과 검색에서 다른 아이의 발화까지 전수 검사하는 퇴행을 대량 실험에서만 감지한다.
+            assertThat(turnsExamined(plan)).as("examined turns for one child").isBetween(1L, 10_800L);
+        }
         // 쿼리와 필터 원문을 제외한 중앙 실행의 통계만 출력한다.
         System.out.printf("MEASURE read %s %s %d %s %s %s %s %s %s %s%n", variant, name, count,
                 runs.get(2).get("Execution Time"), runs.getFirst().get("Execution Time"), runs.getLast().get("Execution Time"),
                 plan.get("Shared Hit Blocks"), plan.get("Shared Read Blocks"), plan.get("Temp Written Blocks"), nodes(plan));
+    }
+
+    private long turnsExamined(JsonNode node) {
+        if ("conversation_turns".equals(node.path("Relation Name").asString(""))) {
+            double rows = node.path("Actual Rows").asDouble(0) + node.path("Rows Removed by Filter").asDouble(0)
+                    + node.path("Rows Removed by Index Recheck").asDouble(0);
+            return Math.round(rows * node.get("Actual Loops").asDouble());
+        }
+        long total = 0;
+        for (var child : node.path("Plans")) {
+            total += turnsExamined(child);
+        }
+        return total;
     }
 
     private String nodes(JsonNode node) {

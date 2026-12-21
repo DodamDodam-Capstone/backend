@@ -204,6 +204,36 @@ class GuardianConversationListHttpTests {
     }
 
     @Test
+    void searchesAcrossKstLeapDayWithoutLeakingAdjacentDates() throws Exception {
+        var owner = fixture(true);
+        var leap = LocalDate.of(2028, 2, 29);
+        var previous = readyConversation(owner.childId(), leap.minusDays(1), 23);
+        var morning = readyConversation(owner.childId(), leap, 8);
+        var late = conversation(owner.childId(), UUID.randomUUID(), leap, 23, "ENDED", "PENDING");
+        insertTurn(late, 1, "제목", "REDACTED", null, "OMITTED");
+        var next = readyConversation(owner.childId(), leap.plusDays(1), 8);
+        // 인접 날짜도 같은 단어에 일치한다. 날짜와 검색을 모두 적용한 뒤 페이지를 나눈다.
+        var day = leap.toString();
+        singleItem(list(owner).param("from", day).param("to", day).param("q", "제목").param("size", "1"),
+                late, true);
+        singleItem(list(owner).param("from", day).param("to", day).param("q", "제목").param("size", "1")
+                .param("page", "1"), morning, false);
+        singleItem(list(owner).param("to", "2028-02-28").param("q", "제목"), previous, false);
+        singleItem(list(owner).param("from", "2028-03-01").param("q", "제목"), next, false);
+    }
+
+    @Test
+    void includesLastMicrosecondOfFinalFourDigitYear() throws Exception {
+        var owner = fixture(true);
+        var last = LocalDate.of(9999, 12, 31);
+        var id = conversation(owner.childId(), UUID.randomUUID(), last, 23, "ENDED", "EMPTY");
+        jdbc.update("UPDATE conversations SET started_at=scheduled_end_at - interval '1 microsecond' WHERE id=?", id);
+        singleItem(list(owner).param("from", last.toString()).param("to", last.toString()), id, false);
+        mvc.perform(list(owner).param("to", "9999-12-30"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+    }
+
+    @Test
     void ordersManualAndMidnightEndsByServiceDate() throws Exception {
         var owner = fixture(true);
         var morning = manualRecord(owner.childId(), SERVICE_DATE, 9);

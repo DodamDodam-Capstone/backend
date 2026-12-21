@@ -44,13 +44,15 @@ public class GuardianConversationRepository {
             return List.of();
         }
         var pattern = keyword == null ? null : literalPattern(keyword);
+        // KST 날짜를 반열린 시각 범위로 바꿔 started_at 인덱스를 사용한다. 생략한 경계는 무한대로 둔다.
+        // EXISTS의 OFFSET 0은 PostgreSQL이 모든 아이의 발화를 한꺼번에 읽지 않고 대화별로 찾도록 한다.
         try {
             return jdbc.query("SELECT " + CONVERSATION_COLUMNS + """
                     FROM conversations c JOIN children ch ON ch.id = c.child_id
                     CROSS JOIN (VALUES (?::text)) AS search(pattern)
                     WHERE ch.account_id = ? AND c.child_id = ? AND c.status = 'ENDED'
-                      AND (?::date IS NULL OR c.service_date >= ?::date)
-                      AND (?::date IS NULL OR c.service_date <= ?::date)
+                      AND c.started_at >= COALESCE(?::date::timestamp AT TIME ZONE 'Asia/Seoul', '-infinity'::timestamptz)
+                      AND c.started_at < COALESCE((?::date + 1)::timestamp AT TIME ZONE 'Asia/Seoul', 'infinity'::timestamptz)
                       AND (search.pattern IS NULL
                         OR c.title ILIKE search.pattern ESCAPE '!'
                         OR c.topic ILIKE search.pattern ESCAPE '!'
@@ -62,10 +64,11 @@ public class GuardianConversationRepository {
                                 OR (t.reply_text_visibility IN ('VISIBLE', 'REDACTED')
                                   AND t.reply_text ILIKE search.pattern ESCAPE '!')
                             )
+                            OFFSET 0
                         ))
                     ORDER BY c.started_at DESC, c.id DESC
                     LIMIT ? OFFSET ?
-                    """, CONVERSATION_ROW, pattern, accountId, childId, from, from, to, to, limit, offset);
+                    """, CONVERSATION_ROW, pattern, accountId, childId, from, to, limit, offset);
         }
         catch (DataAccessException | ConversionException failure) {
             throw new AuthStateUnavailableException(failure);
