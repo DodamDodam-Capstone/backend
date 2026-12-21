@@ -33,6 +33,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -169,6 +170,12 @@ class GuardianConversationListHttpTests {
         UUID withTurns = conversation(owned.childId(), UUID.randomUUID(), date, 11, "ENDED", "PENDING");
         insertTurn(withTurns, 1, "Someone said Dodam  story", "REDACTED", null, "OMITTED");
         insertTurn(withTurns, 2, null, "OMITTED", "Dodam  story reply", "VISIBLE");
+        // 검색용 예시에서도 이전 발화가 완료된 뒤 다음 발화를 접수한다.
+        assertThat(jdbc.queryForObject("""
+                SELECT second_turn.created_at > first_turn.completed_at
+                FROM conversation_turns first_turn JOIN conversation_turns second_turn USING (conversation_id)
+                WHERE first_turn.conversation_id = ? AND first_turn.sequence = 1 AND second_turn.sequence = 2
+                """, Boolean.class, withTurns)).isTrue();
         UUID childTextOnly = conversation(owned.childId(), UUID.randomUUID(), date, 12, "ENDED", "PENDING");
         insertTurn(childTextOnly, 1, "Dodam  story from child", "VISIBLE", "How did you feel?", "VISIBLE");
         UUID replyTextOnly = conversation(owned.childId(), UUID.randomUUID(), date, 9, "ENDED", "PENDING");
@@ -250,10 +257,12 @@ class GuardianConversationListHttpTests {
                     sequence, status, child_text, child_text_visibility, reply_text, reply_text_visibility,
                     created_at, processing_deadline_at, completed_at)
                 SELECT ?, c.id, ?, repeat('a', 64), ?, 'SUCCEEDED', ?, ?, ?, ?,
-                    c.started_at, c.started_at + interval '1 minute', c.started_at + interval '30 seconds'
-                FROM conversations c WHERE c.id = ?
+                    accepted_at, accepted_at + interval '1 minute', accepted_at + interval '1 second'
+                FROM (
+                    SELECT id, started_at + ? * interval '2 seconds' AS accepted_at FROM conversations WHERE id = ?
+                ) c
                 """, UUID.randomUUID(), UUID.randomUUID(), sequence,
-                childText, childVisibility, replyText, replyVisibility, conversationId);
+                childText, childVisibility, replyText, replyVisibility, sequence, conversationId);
     }
 
 

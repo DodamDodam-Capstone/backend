@@ -10,6 +10,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -143,6 +144,8 @@ class GuardianConversationDetailContractTests {
     void readsPermittedFieldsInSequenceAcrossTheDefaultHundredTurnBoundary() throws Exception {
         var unlocked = parent(true);
         var conversation = conversation(unlocked.childId(), "ENDED", "PENDING");
+        // 2번 발화의 시간 초과까지 포함해 모든 발화가 10:01 수동 종료 전에 끝나게 한다.
+        jdbc.update("UPDATE conversations SET started_at = started_at - interval '4 minutes' WHERE id = ?", conversation);
         jdbc.update("""
                 INSERT INTO conversation_turns (id, conversation_id, client_request_id, request_hash, sequence,
                     status, child_text, child_text_visibility, reply_text, reply_text_visibility, error_code,
@@ -155,10 +158,23 @@ class GuardianConversationDetailContractTests {
                     CASE WHEN seq=1 THEN '허용된 답변' ELSE NULL END,
                     CASE WHEN seq=1 THEN 'VISIBLE' ELSE 'OMITTED' END,
                     CASE WHEN seq=2 THEN 'AI_TIMEOUT' ELSE NULL END,
-                    TIMESTAMPTZ '2026-10-01 10:00:01+09', TIMESTAMPTZ '2026-10-01 10:00:02+09',
-                    TIMESTAMPTZ '2026-10-01 10:00:10+09'
-                FROM generate_series(101, 1, -1) AS seq
+                    accepted_at,
+                    accepted_at + CASE WHEN seq=2 THEN interval '60 seconds' ELSE interval '1 second' END,
+                    accepted_at + interval '60 seconds'
+                FROM (
+                    SELECT seq, TIMESTAMPTZ '2026-10-01 09:56:00+09' + seq * interval '2 seconds'
+                        + CASE WHEN seq>2 THEN interval '60 seconds' ELSE interval '0 seconds' END AS accepted_at
+                    FROM generate_series(101, 1, -1) AS seq
+                ) timeline
                 """, conversation);
+
+        // 물리적인 삽입 순서와 관계없이 각 발화는 앞선 발화의 완료 뒤에 시작한다.
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM (
+                    SELECT created_at, lag(completed_at) OVER (ORDER BY sequence) AS previous_end
+                    FROM conversation_turns WHERE conversation_id = ?
+                ) turns WHERE created_at <= previous_end
+                """, Integer.class, conversation)).isZero();
 
         var firstPage = detail(unlocked, unlocked.childId(), conversation)
                 .andExpect(status().isOk())
@@ -211,6 +227,68 @@ class GuardianConversationDetailContractTests {
                     .andExpect(jsonPath("$.data.hasNext").value(false))
                     .andExpect(jsonPath("$.data.nextAfterSequence").value((Object) null));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"READY", "PENDING", "FAILED", "EMPTY"})
+    void returnsOnlyPublicFieldsForEverySummaryState(String summary) throws Exception {
+        var owner = parent(true);
+        var id = endedRecord(owner.childId(), summary);
+        var response = detail(owner, owner.childId(), id)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.hasNext").value(false))
+                .andExpect(jsonPath("$.data.nextAfterSequence").value((Object) null))
+                .andReturn().getResponse();
+        var data = JsonPath.parse(response.getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+        Map<String, Object> record = data.read("$.data.conversation");
+        assertThat(record).containsOnlyKeys("conversationId", "childId", "status", "startedAt", "endRequestedAt",
+                        "endReason", "endedAt", "title", "topic", "summary", "summaryStatus")
+                .containsEntry("conversationId", id.toString()).containsEntry("childId", owner.childId().toString())
+                .containsEntry("status", "ENDED").containsEntry("summaryStatus", summary)
+                .containsEntry("startedAt", "2026-10-01T10:00:00+09:00")
+                .containsEntry("endRequestedAt", "2026-10-01T10:01:00+09:00")
+                .containsEntry("endReason", "MANUAL").containsEntry("endedAt", "2026-10-01T10:01:00+09:00");
+        boolean ready = "READY".equals(summary);
+        assertThat(record).containsEntry("title", ready ? "산책 기록" : null)
+                .containsEntry("topic", ready ? "동물" : null).containsEntry("summary", ready ? "새를 봤어요" : null);
+
+        List<Map<String, Object>> turns = data.read("$.data.turns");
+        assertThat(turns).hasSize("EMPTY".equals(summary) ? 0 : 1);
+        for (var turn : turns) {
+            assertThat(turn).containsOnlyKeys("turnId", "sequence", "status", "childText", "childTextVisibility",
+                            "replyText", "replyTextVisibility", "createdAt", "completedAt", "errorCode")
+                    .containsEntry("sequence", 1).containsEntry("status", "SUCCEEDED")
+                    .containsEntry("childText", "새를 봤어요").containsEntry("childTextVisibility", "REDACTED")
+                    .containsEntry("replyText", null).containsEntry("replyTextVisibility", "OMITTED")
+                    .containsEntry("errorCode", null);
+        }
+    }
+
+    private UUID endedRecord(UUID child, String summary) {
+        // READY는 종료 후 요약 기한 안에 결과가 저장된 경우를 재현한다.
+        boolean ready = "READY".equals(summary);
+        var id = conversation(child, "ENDED", ready ? "PENDING" : summary);
+        if (!"EMPTY".equals(summary)) {
+            addPermittedTurn(id, 1);
+        }
+        if (ready) {
+            jdbc.update("""
+                    UPDATE conversations SET summary_status='READY', title='산책 기록', topic='동물', summary='새를 봤어요',
+                        summary_completed_at=summary_started_at + interval '1 second' WHERE id=?
+                    """, id);
+        }
+        return id;
+    }
+
+    private void addPermittedTurn(UUID conversationId, int sequence) {
+        jdbc.update("""
+                INSERT INTO conversation_turns (id, conversation_id, client_request_id, request_hash, sequence,
+                    status, child_text, child_text_visibility, reply_text_visibility, created_at, completed_at,
+                    processing_deadline_at)
+                SELECT gen_random_uuid(), id, gen_random_uuid(), repeat('a',64), ?, 'SUCCEEDED', '새를 봤어요',
+                    'REDACTED', 'OMITTED', accepted_at, accepted_at + interval '1 second', accepted_at + interval '1 minute'
+                FROM (SELECT id, started_at + ? * interval '2 seconds' AS accepted_at FROM conversations WHERE id=?) c
+                """, sequence, sequence, conversationId);
     }
 
     private ResultActions detail(Parent parent, UUID childId, Object conversationId) throws Exception {
