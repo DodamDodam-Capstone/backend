@@ -146,7 +146,7 @@ class GuardianConversationQueryPlanTests {
                         """));
                 Map<String, List<?>> expected = new HashMap<>();
                 var variants = includeIndexTrials ? List.of("base", "date", "range", "scope", "turngin", "gin")
-                        : List.of("base", "live");
+                        : List.of("base", "scope", "coalesce", "pr", "live");
                 for (String variant : variants) {
                     jdbc.execute("BEGIN");
                     try {
@@ -171,8 +171,45 @@ class GuardianConversationQueryPlanTests {
                 }
                 if (includeIndexTrials) {
                     measureWrites(jdbc);
+                } else {
+                    verifySkewedSearch(jdbc, source);
                 }
             }
+        }
+    }
+
+    // 실험용 DB에서 대화 90%를 한 아이에게 배정해 무결과 검색의 반복 접근을 검출한다.
+    private void verifySkewedSearch(JdbcTemplate jdbc, SingleConnectionDataSource source) {
+        assertThat(jdbc.update("UPDATE conversations SET child_id=? WHERE child_id > ? AND child_id < ?",
+                CHILD, CHILD, new UUID(0, 210))).isEqualTo(2880);
+        jdbc.execute("ANALYZE conversations");
+        for (String mode : List.of("force_custom_plan", "force_generic_plan")) {
+            jdbc.execute("SET plan_cache_mode = " + mode);
+            long baseline = searchBlocks(jdbc, source, "base");
+            long live = searchBlocks(jdbc, source, "live");
+            // 노드 이름이나 시간 대신 같은 데이터에서 기존 SQL 대비 버퍼 접근 폭증을 검사한다.
+            assertThat(live).as("%s shared blocks (baseline %s)", mode, baseline)
+                    .isBetween(1L, 2 * baseline);
+        }
+    }
+
+    private long searchBlocks(JdbcTemplate jdbc, SingleConnectionDataSource source, String variant) {
+        var capture = new Capture(source, variant);
+        var repo = new GuardianConversationRepository(capture);
+        assertThat(repo.listEnded(ACCOUNT, CHILD, null, null, "무결과", 0, 21)).isEmpty();
+        // EXPLAIN 자체가 아닌 저장소 SELECT의 준비문을 실행해야 일반 계획도 검증할 수 있다.
+        jdbc.execute("PREPARE skew AS " + capture.parameterized());
+        try {
+            assertThat(capture.args).containsExactly("%무결과%", ACCOUNT, CHILD, null, null, null, null, 21, 0L);
+            String statement = "EXECUTE skew('%무결과%', '" + ACCOUNT + "', '" + CHILD + "', "
+                    + "NULL, NULL, NULL, NULL, 21, 0)";
+            var plan = explain(jdbc, statement).get("Plan");
+            assertThat(plan.get("Actual Rows").asInt()).isZero();
+            long blocks = plan.get("Shared Hit Blocks").asLong() + plan.get("Shared Read Blocks").asLong();
+            System.out.printf("MEASURE skew %s %s %s%n", variant, blocks, nodes(plan));
+            return blocks;
+        } finally {
+            jdbc.execute("DEALLOCATE skew");
         }
     }
 
@@ -264,7 +301,7 @@ class GuardianConversationQueryPlanTests {
                 """));
     }
 
-    // 저장소가 실제로 바인딩한 패턴과 날짜를 보존한다. range와 scope는 SQL만 바꾸는 실험이다.
+    // 저장소가 실제로 바인딩한 패턴과 날짜를 보존한다. live와 STEP 3의 range는 같은 날짜 조건을 쓴다.
     private static final class Capture extends JdbcTemplate {
         private final String variant;
         private String sql;
@@ -279,34 +316,41 @@ class GuardianConversationQueryPlanTests {
         public <T> List<T> query(String statement, RowMapper<T> mapper, Object... values) {
             sql = statement;
             args = values.clone();
-            if (!"live".equals(variant) && statement.contains("AS search(pattern)")) {
-                // 비교군만 6a72206의 service_date 조건과 EXISTS로 복원한다. live는 운영 SQL을 그대로 사용한다.
-                int from = statement.indexOf("AND c.started_at >=");
+            if (statement.contains("AS search(pattern)") && !"live".equals(variant) && !"range".equals(variant)) {
+                int from = statement.indexOf("AND (?::date IS NULL");
                 int search = statement.indexOf("AND (search.pattern IS NULL");
                 assertThat(from).isPositive();
                 assertThat(search).isGreaterThan(from);
-                assertThat(values).hasSize(7);
-                sql = statement.substring(0, from)
-                        + "AND (?::date IS NULL OR c.service_date >= ?::date) "
-                        + "AND (?::date IS NULL OR c.service_date <= ?::date) "
-                        + statement.substring(search).replace("OFFSET 0", "");
-                args = new Object[] {values[0], values[1], values[2], values[3], values[3],
-                        values[4], values[4], values[5], values[6]};
+                assertThat(values).hasSize(9);
+                String dates = "AND (?::date IS NULL OR c.service_date >= ?::date) "
+                        + "AND (?::date IS NULL OR c.service_date <= ?::date) ";
+                if ("coalesce".equals(variant) || "pr".equals(variant)) {
+                    // 34f20d0의 무한대 경계와 내부 OFFSET 효과를 분리한다.
+                    dates = """
+                            AND c.started_at >= COALESCE(?::date::timestamp AT TIME ZONE 'Asia/Seoul', '-infinity'::timestamptz)
+                            AND c.started_at < COALESCE((?::date + 1)::timestamp AT TIME ZONE 'Asia/Seoul', 'infinity'::timestamptz)
+                            """;
+                    args = new Object[] {values[0], values[1], values[2], values[3], values[5], values[7], values[8]};
+                }
+                sql = statement.substring(0, from) + dates + statement.substring(search);
             }
-            if ("range".equals(variant) && sql.contains("c.service_date")) {
-                sql = sql.replace("c.service_date >= ?::date",
-                                "c.started_at >= (?::date::timestamp AT TIME ZONE 'Asia/Seoul')")
-                        .replace("c.service_date <= ?::date",
-                                "c.started_at < ((?::date + 1)::timestamp AT TIME ZONE 'Asia/Seoul')");
-                assertThat(sql).doesNotContain("c.service_date");
-            }
-            if ("scope".equals(variant) && sql.contains("FROM conversation_turns t WHERE")) {
+            if (("scope".equals(variant) || "pr".equals(variant)) && sql.contains("AS search(pattern)")) {
                 // 상관 서브쿼리가 전체 발화 해시로 바뀌지 않도록 제한하는 비교 실험이다.
                 int end = sql.lastIndexOf("))", sql.indexOf("ORDER BY c.started_at"));
                 assertThat(end).isPositive();
                 sql = sql.substring(0, end) + " OFFSET 0 " + sql.substring(end);
             }
             return super.query(sql, mapper, args);
+        }
+
+        String parameterized() {
+            int index = 0;
+            String statement = sql;
+            while (statement.contains("?")) {
+                statement = statement.replaceFirst("\\?", "\\$" + ++index);
+            }
+            assertThat(index).isEqualTo(args.length);
+            return statement;
         }
     }
 
@@ -321,20 +365,14 @@ class GuardianConversationQueryPlanTests {
             if ("base".equals(variant)) {
                 assertThat(capture.sql).contains("c.service_date").doesNotContain("OFFSET 0");
             }
-            if ("range".equals(variant)) {
-                assertThat(capture.sql).contains("c.started_at >=", "c.started_at <");
+            if ("range".equals(variant) || "live".equals(variant)) {
+                assertThat(capture.sql).contains("c.started_at >=", "c.started_at <").doesNotContain("c.service_date");
             }
-            if ("scope".equals(variant)) {
+            if ("scope".equals(variant) || "pr".equals(variant)) {
                 assertThat(capture.sql).contains(" OFFSET 0 ");
             }
             // GENERIC_PLAN은 인수에 의존하지 않는 계획만 보여 준다. 실행 시간은 실제 바인딩으로만 잰다.
-            int index = 0;
-            String statement = capture.sql;
-            while (statement.contains("?")) {
-                statement = statement.replaceFirst("\\?", "\\$" + ++index);
-            }
-            assertThat(index).isEqualTo(capture.args.length);
-            var generic = jdbc.queryForObject("EXPLAIN (GENERIC_PLAN, FORMAT JSON) " + statement, String.class);
+            var generic = jdbc.queryForObject("EXPLAIN (GENERIC_PLAN, FORMAT JSON) " + capture.parameterized(), String.class);
             System.out.println("MEASURE generic " + variant + " " + nodes(json.readTree(generic).get(0).get("Plan")));
         }
         sample(jdbc, variant, name, rows.size(), capture.sql, capture.args);
@@ -356,8 +394,8 @@ class GuardianConversationQueryPlanTests {
         }
         runs.sort(Comparator.comparingDouble(node -> node.get("Execution Time").asDouble()));
         var plan = runs.get(2).get("Plan");
-        if ("live".equals(variant) && "none".equals(name)) {
-            // 무결과 검색에서 다른 아이의 발화까지 전수 검사하는 퇴행을 대량 실험에서만 감지한다.
+        if (("pr".equals(variant) || "scope".equals(variant)) && "none".equals(name)) {
+            // 기존 대화별 조회 후보가 균등 표본에서 검사하던 발화 상한도 계속 검증한다.
             assertThat(turnsExamined(plan)).as("examined turns for one child").isBetween(1L, 10_800L);
         }
         // 쿼리와 필터 원문을 제외한 중앙 실행의 통계만 출력한다.

@@ -281,6 +281,24 @@ class GuardianConversationListHttpTests {
     }
 
     @Test
+    void pagesTiedMatchesOncePerConversationAfterTwentyResults() throws Exception {
+        var owner = fixture(true);
+        // 같은 시각의 21개 대화마다 입력과 답변이 모두 일치해도 2쪽에는 가장 작은 ID만 남는다.
+        for (int i = 1; i <= 21; i++) {
+            var id = conversation(owner.childId(), new UUID(0, i), SERVICE_DATE, 9, "ENDED", "PENDING");
+            insertTurn(id, 1, "산책", "VISIBLE", null, "OMITTED");
+            insertTurn(id, 2, null, "OMITTED", "산책", "REDACTED");
+        }
+        mvc.perform(list(owner).param("q", "산책"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(20))
+                .andExpect(jsonPath("$.data.items[0].conversationId").value(new UUID(0, 21).toString()))
+                .andExpect(jsonPath("$.data.items[19].conversationId").value(new UUID(0, 2).toString()))
+                .andExpect(jsonPath("$.data.hasNext").value(true));
+        singleItem(list(owner).param("q", "산책").param("page", "1"), new UUID(0, 1), false);
+    }
+
+    @Test
     void searchesLiteralKoreanAndEscapedTurnText() throws Exception {
         var owner = fixture(true);
         var input = conversation(owner.childId(), UUID.randomUUID(), SERVICE_DATE, 9, "ENDED", "PENDING");
