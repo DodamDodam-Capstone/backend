@@ -47,6 +47,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullSource;
@@ -55,6 +56,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.MethodParameter;
@@ -151,10 +154,14 @@ class ChildHomeContractTests {
         client.close();
     }
 
+    /** 문서가 있는 아이도 기존 Home 공개 계약과 로그에 원문을 추가하지 않는다. */
     @Test
-    void returnsTheExactHomeContractWithoutCreatingConversationTurnOrLinkRows() throws Exception {
+    @ExtendWith(OutputCaptureExtension.class)
+    void returnsTheExactHomeContractWithoutCreatingConversationTurnOrLinkRows(CapturedOutput output) throws Exception {
         var browser = authenticated();
         var child = child(browser.accountId(), JOINED);
+        var document = "[synthetic-home-personalization] 별 관찰 놀이를 좋아한다.";
+        jdbc.update("UPDATE children SET personalization_document = ? WHERE id = ?", document, child);
         var before = businessRows();
         assertThat(sessions.findById(browser.sessionId())).isNotNull();
 
@@ -178,6 +185,9 @@ class ChildHomeContractTests {
                 .containsEntry("reason", null).containsEntry("nextOpensAt", null);
         assertMenus(response, true);
         assertThat(response.body()).doesNotContain(browser.contextId().toString(), "2020-05-12");
+        assertThat(response.body()).doesNotContain(document, "personalizationDocument", "personalization_document");
+        assertError(home(authenticated(), child), 404, "RESOURCE_NOT_FOUND");
+        assertThat(output.getAll()).doesNotContain(document);
         assertThat(businessRows()).isEqualTo(before);
     }
 
