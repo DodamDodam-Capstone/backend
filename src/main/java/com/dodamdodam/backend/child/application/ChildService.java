@@ -8,6 +8,7 @@ import com.dodamdodam.backend.child.dto.CreateChildRequest;
 import com.dodamdodam.backend.child.exception.ChildException;
 import com.dodamdodam.backend.child.infrastructure.ChildRepository;
 import java.time.Clock;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -39,6 +40,11 @@ public class ChildService {
         this.securityRepository = securityRepository;
         this.clock = clock;
         this.supportedCharacterIds = Set.copyOf(supportedCharacterIds);
+    }
+
+    /** 프로필 선택에는 로그인한 계정의 자녀만 제공하며 PIN 확인은 요구하지 않는다. */
+    public List<ChildView> listChildren(AuthenticatedSession session) {
+        return repository.findByAccountId(session.accountId());
     }
 
     /** 입력 검증·현재 문맥 확인·등록을 같은 트랜잭션에서 수행한다. */
