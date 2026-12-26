@@ -1,5 +1,6 @@
 package com.dodamdodam.backend.child.infrastructure;
 
+import com.dodamdodam.backend.child.dto.ChildPersonalizationDocument;
 import com.dodamdodam.backend.child.dto.ChildView;
 import com.dodamdodam.backend.child.dto.CreateChildRequest;
 import com.dodamdodam.backend.child.exception.ChildException;
@@ -8,6 +9,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
@@ -86,6 +88,37 @@ public class ChildRepository {
         try {
             return jdbc.query("SELECT " + COLUMNS + " FROM children WHERE id = ?", CHILD_ROW, childId)
                     .stream().findFirst();
+        }
+        catch (DataAccessException failure) {
+            throw new ChildException(failure);
+        }
+    }
+
+    /** 선행 접근 검증을 마친 내부 호출용이며 빈 결과는 아이 미존재, 문서 null은 미생성이다. */
+    public Optional<ChildPersonalizationDocument> findPersonalizationDocument(UUID childId) {
+        try {
+            return jdbc.query("SELECT personalization_document FROM children WHERE id = ?",
+                    (result, row) -> new ChildPersonalizationDocument(result.getString("personalization_document")),
+                    childId).stream().findFirst();
+        }
+        catch (DataAccessException failure) {
+            throw new ChildException(failure);
+        }
+    }
+
+    /**
+     * 호출자가 저장 허용·형식·기한을 검증한 전체 문서를 교체하며 미존재나 기존 값 불일치는 false다.
+     * 요약과 함께 저장할 때는 호출자의 트랜잭션과 상위 잠금 순서를 따른다.
+     */
+    public boolean replacePersonalizationDocument(UUID childId, String expectedDocument, String newDocument) {
+        // null 응답은 삭제 지시가 아니므로 DB에 접근하기 전에 거부한다.
+        Objects.requireNonNull(newDocument, "새 개인화 문서는 null일 수 없습니다.");
+        try {
+            // NULL을 포함한 비교와 교체를 한 문장으로 실행해 뒤늦은 응답의 덮어쓰기를 막는다.
+            return jdbc.update("""
+                    UPDATE children SET personalization_document = ?
+                    WHERE id = ? AND personalization_document IS NOT DISTINCT FROM ?
+                    """, newDocument, childId, expectedDocument) == 1;
         }
         catch (DataAccessException failure) {
             throw new ChildException(failure);

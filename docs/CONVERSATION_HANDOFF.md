@@ -1,7 +1,7 @@
 # 아이 홈·대화 시작·이어하기·종료·발화 저장과 보호자 기록 구현 계약
 
 SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 발화 저장, SCRUM-101의 이어하기, SCRUM-102의 종료와 SCRUM-108의 보호자 기록 조회를 후속 API·AI·기록·worker 작업이 재사용하기 위한 인계서다.
-현재 구현·검증한 기능과 후속 작업의 책임을 함께 관리한다.
+현재 구현·검증한 기능과 후속 작업의 책임을 함께 관리하며, SCRUM-217 개인화 문서 저장 계약은 §15를 따른다.
 
 ## 1. 기준과 구현 지도
 
@@ -11,7 +11,7 @@ SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 
 - SCRUM-101은 `feature/SCRUM-101-conversation-resume`의 운영 코드 `1541afd`를 기준으로 검증했다. 2026-12-20 KST 검증 범위는 §13에 기록했다.
 - SCRUM-85의 `feature/SCRUM-85-child-home` 기준 커밋은 `1fb0129`다. 2026-11-20 KST 당시 구현·최종 검증 기록은 §12에 보존한다.
 - 계약 원본: [홈·대화 API §7.1·§7.2·§7.7·§8](p0/api/06-conversations.md), [음성·비동기 API](p0/api/07-voice.md), [대화 JSON 스키마](p0/api/schemas/conversations.md), [공개 읽기 모델 JSON 스키마](p0/api/schemas/records.md), [공통 API](p0/api/01-common.md), [ERD §5·§8·§12.2](p0/Integrated_ERD_Design.md), [확정 결정](p0/Decision_Record.md).
-- 이 문서는 구현 사용법과 검증 범위를 기록한다. 통합 API/ERD v3.1이나 미확정 정책을 변경하지 않는다.
+- 공개 통합 API/OpenAPI v3.1을 유지하며 내부 저장 구조는 ERD를 따른다. 미확정 정책은 각 기준 문서의 상태를 따른다.
 - SCRUM-86 당시 기준은 HEAD `10e0053a70f1f6bb3e1628dc56373c92da3ba131`·2026-11-11이며 §8에 당시 검증을 보존한다.
 - SCRUM-88 내부 발화 접수는 §9, 결과 저장·조건부 만료는 §10, PostgreSQL 검증 근거는 §11을 따른다.
 - SCRUM-88 당시 코드 기준은 HEAD `46851097a4a25b044c3431089d77c86560af0b00`·2026-11-17이며 §11의 검증 기록을 보존한다.
@@ -41,6 +41,7 @@ SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 
 | [ConversationView](../src/main/java/com/dodamdodam/backend/conversation/dto/ConversationView.java), [TurnView](../src/main/java/com/dodamdodam/backend/conversation/dto/TurnView.java) | 공개 읽기 모델 11/10필드·명시 NULL·KST 초 정밀도. 요청 키/해시/기한/세션을 TurnView에서 제외 |
 | [TurnProcessingProperties](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/TurnProcessingProperties.java) | 기본값 없는 `processingTimeout` 설정과 양수·마이크로초 정밀도 검증 |
 | [V6 migration](../src/main/resources/db/migration/V6__create_conversation_tables.sql) | 공통 3개 테이블의 전체 v3.1 스키마 |
+| [ChildRepository](../src/main/java/com/dodamdodam/backend/child/infrastructure/ChildRepository.java), [ChildPersonalizationDocument](../src/main/java/com/dodamdodam/backend/child/dto/ChildPersonalizationDocument.java), [V10 migration](../src/main/resources/db/migration/V10__add_personalization_document.sql) | §15 내부 개인화 문서 조회·NULL 구분·원자적 조건부 교체 |
 
 [SCRUM-88](https://dodamdodam.atlassian.net/browse/SCRUM-88)의 2026-11-12 책임 분리 댓글에 따라,
 V6 전체 테이블·FK/UNIQUE/CHECK/부분 UNIQUE와 공통 시작·종료 조정은 SCRUM-86의 선행 구현이다.
@@ -128,7 +129,7 @@ Flyway의 기존 V1~V5 이력을 유지하고 V6를 적용한다. V6의 직접 F
 [V2의 session_security](../src/main/resources/db/migration/V2__create_accounts_and_session_security.sql)와
 [V4의 children](../src/main/resources/db/migration/V4__create_children.sql)이다. 두 선행 테이블은 V2의 accounts를 참조한다.
 세 테이블의 DDL·인덱스를 통합 ERD §12.2와 주석/공백을 제외해 비교했으며 모두 일치했다.
-전체 컬럼/SQL은 V6와 ERD를 기준으로 하며 적용된 migration을 수정하지 않는다.
+대화 세 테이블의 전체 컬럼/SQL은 V6와 ERD를 기준으로 하며 적용된 migration을 수정하지 않는다. children의 전체 구조는 V4·V10과 [ERD §3.3](p0/Integrated_ERD_Design.md#33-children), 개인화 문서의 사용 계약은 §15를 따른다.
 
 | 테이블 | 현재 제공하는 키·제약 | 구현 책임 |
 | --- | --- | --- |
@@ -258,14 +259,14 @@ FE 고정 첫 인사는 turn/발화 수/요약 입력으로 저장하지 않는�
 | Task | 현재 재사용할 것 | 후속 구현·인수 대상 |
 | --- | --- | --- |
 | [SCRUM-85](https://dodamdodam.atlassian.net/browse/SCRUM-85) | §12 Home GET·현재 availability·접근 가능한 당일 ACTIVE ID·전송 전 재검사 | FE 홈 실제 연동. Home은 resume/end/receipt·주기 worker·AI 실행을 대신하지 않음 |
-| [SCRUM-87](https://dodamdodam.atlassian.net/browse/SCRUM-87) | §9 accept·최초 커밋의 AcceptedTurn·§10 succeed/fail·AllowedTextPolicy.select | multipart·음성 형식/크기/길이 검사·HTTP 인증/CSRF 연결·최소 아이 문맥·실제 STT/LLM/TTS 호출. 신규 커밋 실행자만 잠금 밖 1회 호출 시도, 필드별 허용 신호 매핑·음성 자산/삭제 연동 |
+| [SCRUM-87](https://dodamdodam.atlassian.net/browse/SCRUM-87) | §9 accept·최초 커밋의 AcceptedTurn·§10 succeed/fail·AllowedTextPolicy.select·§15 findPersonalizationDocument | multipart·음성 형식/크기/길이 검사·HTTP 인증/CSRF 연결·최소 아이 문맥·실제 STT/LLM/TTS 호출·§15의 최신 개인화 문서 요청 연동. 신규 커밋 실행자만 잠금 밖 1회 호출 시도, 필드별 허용 신호 매핑·음성 자산/삭제 연동 |
 | [SCRUM-88](https://dodamdodam.atlassian.net/browse/SCRUM-88) | 기존 V6·공개 모델·허용 정책·접수/결과/ACTIVE 만료 및 §11 경합 시험 구현·검증 완료 | 아래 후속 API·실제 AI·검색·운영 worker 연결을 해당 Task에 인계. 공통 스키마 중복 생성·중복 작업량 산정 금지 |
 | [SCRUM-89](https://dodamdodam.atlassian.net/browse/SCRUM-89) | 기존 상태 재사용·IDEMPOTENCY_CONFLICT·TURN_IN_PROGRESS·newlyAccepted/completionPermit | 동일 키 재전송의 PROCESSING 202·terminal 200·충돌 409 매핑 및 응답 유실 처리. 기존 키에도 현재 접근/응답 직전 검사, 내부 반환값 전체 직렬화·AI 재실행 금지 |
 | [SCRUM-101](https://dodamdodam.atlassian.net/browse/SCRUM-101) | §13 이어하기 API·현재 문맥 연결·전체 발화 복원·응답 직전 재검사 | SCRUM-137과 재로그인·새로고침·기존 처리 중 발화 추적·이전 대화 응답 무시를 브라우저에서 확인 |
 | [SCRUM-102](https://dodamdodam.atlassian.net/browse/SCRUM-102) | §5 종료 POST·202→200·최초 경계와 발화 기한 보존·전송 직전 검사 | SCRUM-141 화면 연동 및 SCRUM-105 음성 자산 삭제 연동 |
 | [SCRUM-103](https://dodamdodam.atlassian.net/browse/SCRUM-103) | 동일 종료 POST와 고정된 600초 복구 기한 | 응답 유실·비밀번호 변경·복수 기기·장시간 재시도 시나리오 인수 |
 | [SCRUM-106](https://dodamdodam.atlassian.net/browse/SCRUM-106) | 저장된 발화 ID/요청 키·PROCESSING/SUCCEEDED/FAILED·공개 TurnView | ID/요청 키 GET·현재 소유권/연결/시간/ACTIVE/응답 직전 검사·HTTP 응답 조립. 기존 FOR UPDATE 조회는 접수/결과 업무용이며 읽기 API가 아님. GET 404만으로 미접수 확정·새 키/AI 재실행 금지 |
-| [SCRUM-107](https://dodamdodam.atlassian.net/browse/SCRUM-107) | hasSummaryInput·허용 FAILED 입력·최초 ENDED의 PENDING/EMPTY·ClosureResult.endedNow | 허용 입력 조회·실제 요약 1회 시도·조건부 READY/FAILED·요약 기한 정리. Home/start/응답 재검사/결과/만료의 모든 ENDED 경유점 연결, AI 호칭은 nickname |
+| [SCRUM-107](https://dodamdodam.atlassian.net/browse/SCRUM-107) | hasSummaryInput·허용 FAILED 입력·최초 ENDED의 PENDING/EMPTY·ClosureResult.endedNow·§15 조회/조건부 교체 | 허용 입력 조회·실제 요약 1회 시도·조건부 READY/FAILED·요약 기한 정리·§15의 요약 검증과 문서 조건부 교체 연결. Home/start/응답 재검사/결과/만료의 모든 ENDED 경유점 연결, AI 호칭은 nickname |
 | [SCRUM-108](https://dodamdodam.atlassian.net/browse/SCRUM-108) | §14 보호자 기록 GET·부분 검색·페이지별 권한·공개 필드·기존 인덱스 활용 | Part 1과 추가 인덱스 보류 근거 검토, FE SCRUM-149·150·151 실제 연동 |
 | [SCRUM-110](https://dodamdodam.atlassian.net/browse/SCRUM-110) | §10 expireOverdue·공통 종료 조정기·원래 deadline·terminal 불변 | 신뢰된 DB 후보 탐색·주기 sweep·재시작 catch-up·운영 worker. crash 후 AI 재시도 금지 |
 
@@ -283,6 +284,7 @@ D13/D14의 실제 AI wire·허용 신호·음성 수치/기한 및 D17의 운영
 | SCRUM-88 내부 저장 구현·검증 완료 | §9 원본 해시/멱등 접수/순번/PROCESSING/최초 커밋 문맥, §10 조건부 SUCCEEDED/FAILED·ACTIVE timeout·허용 텍스트·terminal 불변·종료 정리 연결·§11 PostgreSQL 제약/경합 시험 |
 | SCRUM-101 이어하기 구현·검증 | §13 당일 ACTIVE 복원, 복수 로그인, 결과 저장·종료 경합, 실제 HTTP 응답 보호 |
 | SCRUM-102 종료 구현·검증 | §5 기존 연결 종료·처리 중 발화 대기·내용 없는 종료 확인·실제 HTTP 응답 보호 |
+| SCRUM-217 저장 기반 구현·검증 | §15 V10·내부 문서 조회·원자적 조건부 교체·PostgreSQL 검증. AI 요청·요약 결과 연결은 SCRUM-87·107에 남음 |
 | SCRUM-108 보호자 기록 구현·검증 | 로그인·소유권·PIN과 전송 전 재검사, ENDED 목록·상세·허용문 검색, KST 날짜·순번 커서, §14 성능 비교 |
 | 후속 API·worker 미구현 | multipart 음성 HTTP·실제 AI 연동·재전송 HTTP 매핑·발화 상태 GET·timer/catch-up/sweep·요약 실행/timeout·음성 자산 삭제 |
 | Part 2 413 | 명세에는 REQUEST_TOO_LARGE가 있으나 JSON/음성 크기 정책 미확정으로 현재 크기 검사는 없음. 승인된 수치·범위 확정 후 별도 연결, Part 1 16 KiB를 복사하지 않음 |
@@ -496,8 +498,8 @@ HEAD `4685109` 기준 2026-11-17 KST 검증 결과는 다음과 같다. 각 실�
 공개 샘플은 [성공](../src/test/resources/com/dodamdodam/backend/conversation/dto/turn-succeeded.json)과
 [실패](../src/test/resources/com/dodamdodam/backend/conversation/dto/turn-failed.json)다.
 각각 sequence 1의 14:09:00~02, sequence 2의 14:09:20~24(KST)로 처리 시간이 겹치지 않는다.
-실제 검색 API/인덱스·요약 AI 소비는 미구현이다. 현재 DB·로그·오류·공개 DTO의 금지 원문 배제 및 허용 요약 입력 판정을 검증했으며,
-실제 검색·요약 소비 경로의 인수 검증은 SCRUM-108·107에 남긴다.
+SCRUM-88 당시 실제 검색 API/인덱스·요약 AI 소비는 미구현이었다. 당시 DB·로그·오류·공개 DTO의 금지 원문 배제 및 허용 요약 입력 판정을 검증했다.
+현재 보호자 기록 조회·허용문 검색은 SCRUM-108에서 구현·검증했으며 §14를 따른다. 실제 요약 AI 소비는 SCRUM-107, FE 기록·검색 화면 연동은 SCRUM-149·150·151의 인수 범위다.
 
 합성 문맥 정리는 실제 서버 재시작 시험이 아니며 실제 AI wire·음성 파일·브라우저·운영 worker 실행을 검증했다고 확대하지 않는다.
 v2 운영 DB 이관도 수행하지 않는다. 이 저장소는 V4부터 nickname 필수이고 V6가 대화 테이블을 처음 생성하며,
@@ -1050,3 +1052,39 @@ STEP 4의 +0.083ms를 일관된 회귀로 판단할 근거는 없었다. 페이�
   403 GUARDIAN_UNLOCK_REQUIRED가 반환되며 이전 성공 내용을 표시하지 않는다. 실제 브라우저 연동은 FE 검증으로 남는다.
 - Jira·PR 검토 시 Part 1과 기존 인덱스를 유지하는 근거를 확인한다. 소유권 키는 이미 존재하며 날짜 범위는 기존 인덱스를 활용할 수 있다.
   짧은 검색어 퇴행과 저장 공간 비용을 고려해 GIN은 보류한다. 운영상 요구가 달라지면 검색 분포와 동시 쓰기부터 재측정한다.
+
+## 15. SCRUM-217 개인화 문서 저장 기반
+
+[SCRUM-217](https://dodamdodam.atlassian.net/browse/SCRUM-217) · [GitHub Issue #117](https://github.com/DodamDodam-Capstone/backend/issues/117).
+DB 구조는 [ERD §3.3](p0/Integrated_ERD_Design.md#33-children)을 따른다. 실제 AI 요청·요약 응답 검증·결과 반영은 SCRUM-87·107의 후속 구현 범위다.
+
+### 내부 조회와 조건부 교체 사용법
+
+[ChildRepository](../src/main/java/com/dodamdodam/backend/child/infrastructure/ChildRepository.java)는 아이 ID를 받는 내부 저장소다. 인증·소유권·업무 접근 검증은 호출자가 먼저 수행한다.
+문서는 별도 [ChildPersonalizationDocument](../src/main/java/com/dodamdodam/backend/child/dto/ChildPersonalizationDocument.java)로 다루며 공개 ChildView·Home·ChildContext에 포함하지 않는다. 공개 API·로그·예외 응답에 문서 원문을 노출하지 않는다.
+
+| 진입점 | 입력·결과 계약 |
+| --- | --- |
+| `findPersonalizationDocument(UUID childId)` | `Optional<ChildPersonalizationDocument>` 반환. 빈 Optional은 아이 미존재. 객체가 있고 `personalizationDocument()`가 null이면 아이는 존재하지만 문서 미생성. 문자열이면 조회 시점의 최신 전체 문서 |
+| `replacePersonalizationDocument(UUID childId, String expectedDocument, String newDocument)` | `expectedDocument`는 AI 요청에 실제로 보냈던 원래 값이며 null 가능. `newDocument`는 호출자가 검증한 전체 문서. 단일 UPDATE의 영향 행이 1이면 true, 0이면 false |
+
+비교와 교체는 `WHERE id = ? AND personalization_document IS NOT DISTINCT FROM ?` 조건의 단일 UPDATE로 수행하며 NULL끼리도 일치한다.
+true는 문장 실행 시 교체 성공을 뜻하고 호출자 트랜잭션의 최종 커밋을 보장하지 않는다. false는 아이 미존재 또는 현재 문서 불일치다. 저장 장애는 [ChildException](../src/main/java/com/dodamdodam/backend/child/exception/ChildException.java)으로 전달하며 충돌 false로 바꾸지 않는다.
+`newDocument=null`은 DB 접근 전에 고정 메시지의 NullPointerException으로 거부한다. 기존 문서를 삭제하지 않는다.
+문자열 정규화·자동 절단·허용 여부·형식·토큰 한도·요약 상태/기한 검증은 저장소가 수행하지 않으며 후속 호출자의 책임이다.
+
+### SCRUM-87·107 연결 책임과 갱신 정책
+
+- **SCRUM-87:** 매 실제 AI 발화 요청 문맥 구성 시 최신 문서를 조회한다. 미존재 아이는 정상적인 미생성으로 처리하지 않고 기존 접근 오류 계약을 따른다. 미생성 문서는 `personalizationDocument=null`로 명시하며 빈 문자열로 바꾸지 않는다. 기존 nickname·관심사·허용 이력과 함께 전달하고 발화 응답으로 문서를 갱신하지 않는다.
+- **SCRUM-107:** 요약 요청 직전에 읽은 원래 문서를 요청에 보내고 결과 비교용으로 보존한다. 결과 반영 직전에 최신 값을 다시 읽어 `expectedDocument`로 대체하지 않는다. 요청·대화 식별자, PENDING, 원래 deadline, title/topic/summary 저장·표시 허용 및 형식을 검증해 READY를 확정할 수 있을 때만 문서 갱신을 검토한다. 문서 상태 UPDATED, saveAllowed/reuseAllowed 모두 true, 전체 문자열의 형식·토큰 한도 통과 여부도 호출자가 검사한다.
+
+AI 호출 중에는 DB 트랜잭션·잠금을 유지하지 않는다. 응답 반영은 기존 상위 잠금 순서(계정·보안 문맥 → children → conversations → turn/link/audio)를 지키는 짧은 호출자 트랜잭션에서 수행하고 필요한 잠금 후 DB 현재시각으로 원래 기한을 다시 검사한다. 유효한 세션 요약 저장과 조건부 문서 교체를 같은 트랜잭션에 연결하는 작업은 SCRUM-107에 남아 있다. 저장소는 자체 트랜잭션 경계나 요약 저장을 새로 만들지 않는다.
+
+| 결과 | 세션 요약·문서 처리 책임 |
+| --- | --- |
+| 유효 요약 + 적격 UPDATED + 기존 문서 일치 | 요약 READY 저장과 전체 문서 교체를 함께 커밋 |
+| 유효 요약 + 기존 문서 불일치 | 요약 READY는 저장하고 문서 교체를 생략. 현재 최신 값 유지. 문서 충돌을 요약 FAILED로 처리하지 않음 |
+| 유효 요약 + UNCHANGED/문서 FAILED/문서 검증 실패 | 요약 READY는 저장하고 기존 문서 유지. 응답 text=null은 삭제 지시가 아님 |
+| 요약 실패·기한 만료·허용 입력 없음 | 기존 FAILED/EMPTY 계약에 따라 처리하고 문서 유지 |
+
+값 기반 비교만 제공하며 별도 버전·이력 추적은 없다. 충돌 결과의 자동 병합·재생성·AI 재호출·요약 작업 큐/순차 처리는 현재 범위에 포함하지 않는다.
