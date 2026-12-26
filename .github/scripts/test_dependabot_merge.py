@@ -1,4 +1,4 @@
-"""승인된 Dependabot 업데이트만 검증한 커밋으로 병합한다."""
+"""검증한 Dependabot 업데이트의 승인 예외와 일반 승인 경로를 구분한다."""
 
 import hashlib
 import io
@@ -96,6 +96,11 @@ class PolicyTests(unittest.TestCase):
                     {"Dockerfile": (old, new)}):
             self.assertFalse(policy.classify(ref, bad))
         self.assertFalse(policy.classify(ref + "2", {"build.gradle.kts": (old, new)}))
+        plugin = b'    id("io.spring.dependency-management") version "1.1.7"\n'
+        update = {"build.gradle.kts": (old + plugin, old + plugin.replace(b"1.1.7", b"1.1.8"))}
+        branch = "dependabot/gradle/development/io.spring.dependency-management-1.1.8"
+        self.assertEqual(policy.classify(branch, update), ("1.1.7", "1.1.8"))
+        self.assertFalse(policy.classify(ref[:-5] + "1.1.8", update))
 
     def test_pinned_action_same_dependency_in_multiple_workflows(self):
         ref = "dependabot/github_actions/development/actions/checkout-7.1.0"
@@ -219,30 +224,130 @@ class PolicyTests(unittest.TestCase):
             write.assert_not_called()
 
     def test_rules_and_publisher_drift(self):
-        def rule(name, **params):
-            return dict(type=name, ruleset_id=21153778, parameters=params)
-
         checks = [dict(context=job) for _, job in policy.WORKFLOWS.values()]
-        team = dict(reviewer=dict(id=19194935, type="Team"), minimum_approvals=1,
-                    file_patterns=["/gradle*", "/*.gradle.kts", "/.github/**"])
-        rules = [
-            dict(type="pull_request", ruleset_id=27601021, parameters=dict(required_reviewers=[team])),
-            rule("pull_request", required_approving_review_count=1, require_last_push_approval=True,
-                 dismiss_stale_reviews_on_push=True, required_review_thread_resolution=True,
-                 allowed_merge_methods=["squash"]),
-            rule("required_status_checks", strict_required_status_checks_policy=True, required_status_checks=checks),
-            rule("required_linear_history"), rule("non_fast_forward"), rule("deletion"),
-        ]
+        reviewer = dict(reviewer=dict(id=19194935, type="Team"), minimum_approvals=1)
+        other = ["AGENTS.md", "CLAUDE.md", "CODEOWNERS", "/docs/AGENT_*.md", "/docs/TEAM_WORKFLOW_GUIDE.md",
+                 "/scripts/**", "/src/main/resources/**", "/src/main/java/com/dodamdodam/backend/auth/**",
+                 "/src/main/java/com/dodamdodam/backend/guardian/**", "/src/main/java/com/dodamdodam/backend/global/**",
+                 "**/infrastructure/**", "/compose.yaml"]
+        shared = ["/gradle*", "/*.gradle.kts", "/.github/**"]
+        selective = shared + ["!/gradle/", "/gradle/**", "!/gradle/wrapper/", "/gradle/wrapper/**",
+                              "!/.github/workflows/", "/.github/workflows/**", "!/" + policy.FILE,
+                              "!/build.gradle.kts", "!/.github/workflows/*.yml", "!/.github/workflows/*.yaml"]
+
+        def approval(id_, patterns, **params):
+            owners = [{**reviewer, "file_patterns": patterns}] if patterns else []
+            return dict(type="pull_request", ruleset_id=id_, parameters=dict(
+                allowed_merge_methods=["squash"], required_reviewers=owners, **params))
+
+        rules = [approval(21153778, [], required_approving_review_count=1, require_last_push_approval=True,
+                          dismiss_stale_reviews_on_push=True, required_review_thread_resolution=True),
+                 approval(27601021, shared + other),
+                 approval(30548775, other, required_review_thread_resolution=True),
+                 approval(30548960, selective),
+                 dict(type="required_status_checks", ruleset_id=30548775, parameters=dict(
+                      strict_required_status_checks_policy=True, required_status_checks=checks))]
+        rules.extend(dict(type=name, ruleset_id=30548775)
+                     for name in ("required_linear_history", "non_fast_forward", "deletion"))
         with patch.object(policy, "get", return_value=rules):
             self.assertTrue(policy.rules_ok())
-            team["file_patterns"].pop()
-            self.assertFalse(policy.rules_ok())
-            team["file_patterns"].append("/.github/**")
-            checks[0]["integration_id"] = 123
-            self.assertFalse(policy.rules_ok())
-            del checks[0]["integration_id"]
+            for obj, change in [
+                (rules[0]["parameters"], dict(required_approving_review_count=0)),
+                (rules[0]["parameters"], dict(require_last_push_approval=False)),
+                (rules[1]["parameters"], dict(required_reviewers=[])),
+                (rules[2]["parameters"], dict(required_review_thread_resolution=False)),
+                (rules[2]["parameters"], dict(required_reviewers=[])),
+                (rules[3]["parameters"]["required_reviewers"][0], dict(file_patterns=selective + ["!/.github/**"])),
+                (rules[4]["parameters"], dict(strict_required_status_checks_policy=False)),
+                (checks[0], dict(integration_id=123)),
+                (rules[4], dict(ruleset_id=21153778)),
+            ]:
+                with patch.dict(obj, change):
+                    self.assertFalse(policy.rules_ok())
             rules.pop()
             self.assertFalse(policy.rules_ok())
+
+    def test_ci_completion_only_allows_verified_patches_without_approval(self):
+        pr = {**pull(), "mergeable_state": "blocked"}
+        link = dict(number=107, head=pr["head"], base=pr["base"])
+        run = dict(event="pull_request", head_sha=HEAD, pull_requests=[link], workflow_id=339494239,
+                   path=".github/workflows/ci.yml", head_repository=REPO, repository=REPO,
+                   status="completed", conclusion="success", head_branch=pr["head"]["ref"])
+        event = dict(repository=REPO, workflow_run=run)
+        data = {"pulls/107": pr, "commits/" + HEAD: commit(), "git/ref/heads/development": {"object": {"sha": BASE}},
+                "git/commits/" + MERGE: {"parents": [{"sha": BASE}, {"sha": HEAD}]}}
+        env = dict(GITHUB_EVENT_NAME="workflow_run", GITHUB_REF="refs/heads/main",
+                   DEPENDABOT_PATCH_CLIENT_ID="42", DEPENDABOT_PATCH_TOKEN="test-token")
+        with patch.dict(os.environ, env), patch.object(policy, "get", side_effect=data.__getitem__), \
+             patch.object(policy, "candidate", return_value=("9.9.3", "9.9.4")) as diff, \
+             patch.object(policy, "rules_ok", return_value=True) as rules, \
+             patch.object(policy, "review_status", return_value="REVIEW_REQUIRED") as review, \
+             patch.object(policy, "checks", return_value=("d"*64, [(1, 1)])) as checks, \
+             patch.object(policy, "verify_zip", return_value="d"*64) as verify, \
+             patch.object(policy, "api", return_value={"merged": True, "sha": MERGE}) as write:
+            self.assertEqual(policy.observe(event, [])[0], "READY")
+            self.assertEqual(policy.inspect_pr(107, None, [], merge=True)[0], "WAIT")
+            for obj, change in [
+                (os.environ, dict(GITHUB_EVENT_NAME="workflow_dispatch")),
+                (os.environ, dict(GITHUB_REF="refs/heads/development")),
+                (os.environ, dict(DEPENDABOT_PATCH_CLIENT_ID="")),
+                (os.environ, dict(DEPENDABOT_PATCH_TOKEN="")),
+                (pr, dict(labels=[{"name": "do-not-merge"}])),
+                (pr, dict(mergeable_state="dirty")), (pr, dict(changed_files=2)),
+                (pr, dict(head={**pr["head"], "ref": policy.GRADLE + "org.springframework.boot-" + "4.2.1"})),
+                (pr, dict(head={**pr["head"], "ref": policy.ACTIONS + "actions/checkout-7.0.2"})),
+                (run, dict(conclusion="failure")), (run, dict(head_sha=BASE)),
+                (run, dict(workflow_id=5)), (run, dict(pull_requests=[])),
+                (event, dict(repository={**REPO, "id": 1})),
+            ]:
+                with patch.dict(obj, change):
+                    self.assertNotEqual(policy.observe(event, [], immediate=True)[0], "MERGED")
+            for mock, values in ((review, ["CHANGES_REQUESTED"]), (review, ["UNRESOLVED"]),
+                                 (review, ["STALE"]), (review, ["INCOMPLETE"]), (review, [None]),
+                                 (review, ["REVIEW_REQUIRED", "CHANGES_REQUESTED"]),
+                                 (rules, [True, False]), (diff, [None]), (checks, [None]),
+                                 (checks, [("d"*64, [(1, 1)]), ("d"*64, [(1, 2)])]), (verify, ["e"*64])):
+                mock.side_effect = values
+                self.assertNotEqual(policy.observe(event, [], immediate=True)[0], "MERGED")
+                mock.side_effect = None
+            write.assert_not_called()
+            self.assertEqual(policy.observe(event, [], immediate=True)[0], "MERGED")
+            rules.assert_called_with()
+            write.assert_called_once_with(f"repos/{policy.REPO}/pulls/107/merge",
+                                          {"sha": HEAD, "merge_method": "squash"}, method="PUT", token="test-token")
+            with patch.dict(pr, state="closed"):
+                self.assertEqual(policy.observe(event, [], immediate=True)[0], "MANUAL")
+                self.assertEqual(write.call_count, 1)
+            for prefix, before, after, allowed in [
+                (policy.GRADLE + "org.springframework.boot-", "4.2.0", "4.2.1", True),
+                ("dependabot/gradle/development/io.spring.dependency-management-", "1.1.7", "1.1.8", True),
+                (policy.ACTIONS + "actions/checkout-", "7.0.1", "7.0.2", True),
+                (policy.ACTIONS + "actions/checkout-", "7.0.1", "7.1.0", False),
+            ]:
+                with self.subTest(prefix=prefix, after=after):
+                    pr["head"]["ref"] = run["head_branch"] = prefix + after
+                    diff.return_value = before, after
+                    write.reset_mock()
+                    verify.reset_mock()
+                    self.assertEqual(policy.observe(event, [], immediate=True)[0] == "MERGED", allowed)
+                    self.assertEqual(write.call_count, int(allowed))
+                    verify.assert_not_called()
+            # 마이너는 승인 후에만 기존 예약 실행으로 병합한다.
+            review.return_value = "APPROVED"
+            pr["mergeable_state"] = "clean"
+            self.assertEqual(policy.inspect_pr(107, None, [], merge=True)[0], "MERGED")
+            self.assertNotIn("token", write.call_args.kwargs)
+
+    def test_app_token_only_authenticates_the_merge_request(self):
+        with patch.dict(os.environ, GH_TOKEN="read-only"), patch.object(policy.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "{}"
+            policy.api("pulls/107/merge", {"sha": HEAD}, method="PUT", token="app-token")
+            self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "app-token")
+            self.assertNotIn("app-token", run.call_args.args[0])
+            policy.get("pulls/107")
+            self.assertIsNone(run.call_args.kwargs.get("env"))
+            self.assertEqual(os.environ["GH_TOKEN"], "read-only")
 
     def test_latest_run_supersedes_old_success(self):
         runs = [dict(id=i+10, run_number=1, run_attempt=1, workflow_id=wid, conclusion="success")

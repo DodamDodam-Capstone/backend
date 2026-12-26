@@ -53,14 +53,16 @@ def validate_notes(body):
     return body
 
 
-def api(endpoint, payload=None, *, paginate=False, method="POST"):
+def api(endpoint, payload=None, *, paginate=False, method="POST", token=None):
     """인증은 기존 GH_TOKEN에 맡기고 API 실패를 '없음'으로 바꾸지 않는다."""
     command = ["gh", "api", endpoint]
     if payload is not None:
         command += ["--method", method, "--input", "-"]
     if paginate:
         command += ["--paginate", "--slurp"]
+    # 전용 앱 인증은 검증을 마친 단일 병합 요청에만 사용한다.
     result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
+                            env={**os.environ, "GH_TOKEN": token} if token else None,
                             capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise RuntimeError(f"GitHub API failed: {result.stderr.strip()}")

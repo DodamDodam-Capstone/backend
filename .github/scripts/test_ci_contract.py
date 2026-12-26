@@ -103,7 +103,7 @@ class CiContractTests(unittest.TestCase):
                 actual = output.read_text() if succeeds else result.stderr
                 self.assertIn(expected, actual)
 
-    def test_only_scheduled_dependabot_merge_can_write(self):
+    def test_dependabot_write_permissions_are_isolated(self):
         # PR 이벤트와 수동 조회에는 쓰기 권한을 주지 않는다.
         workflows = ROOT / ".github/workflows"
         ci = (workflows / "ci.yml").read_text()
@@ -117,18 +117,29 @@ class CiContractTests(unittest.TestCase):
             self.assertIn("PR evidence " + "${{ github.event.pull_request.number }}", source)
         workflow = (workflows / "dependabot-merge.yml").read_text()
         observe, merge = workflow.split("\n  merge:\n")
+        merge, immediate = merge.split("\n  verified-patch:\n")
         for text in ("workflows: [Backend CI, PR Title, Jira Key]", "types: [completed]",
                      "workflow_dispatch:", "github.ref == 'refs/heads/main'", "persist-credentials: false",
                      "ref: ${{ github.workflow_sha }}", "python3 .github/scripts/dependabot_merge.py observe"):
             self.assertIn(text, observe)
         self.assertNotIn(": write", observe)
-        self.assertEqual(workflow.count(": write"), 1)
+        self.assertEqual(workflow.count("      contents: write"), 1)
+        self.assertEqual(immediate.split("    steps:")[0].count(": write"), 1)
+        self.assertEqual(workflow.count("id-token: write"), 1)
         self.assertIn("schedule:", observe)
         for text in ("contents: write", "github.event_name == 'schedule'", "github.ref == 'refs/heads/main'",
                      "github.repository_id == '1340757090'", "ref: ${{ github.workflow_sha }}",
                      "persist-credentials: false", "python3 .github/scripts/dependabot_merge.py merge"):
             self.assertIn(text, merge)
-        for text in ("secrets.", "pull_request_target", "download-artifact", "actions/cache", "./gradlew",
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("private-key:", workflow)
+        for text in ("needs: observe", "needs.observe.outputs.ready == 'true'", "github.event_name == 'workflow_run'",
+                     "github.ref == 'refs/heads/main'", "github.repository_id == '1340757090'",
+                     "environment: dependabot-patch", "persist-credentials: false", "ref: ${{ github.workflow_sha }}",
+                     "permission-contents: write", "id-token: write", "client-id: ${{ vars.DEPENDABOT_PATCH_CLIENT_ID }}",
+                     "python3 .github/scripts/dependabot_merge.py patch"):
+            self.assertIn(text, immediate)
+        for text in ("pull_request_target", "download-artifact", "actions/cache", "./gradlew",
                      "--admin", "gh pr review"):
             self.assertNotIn(text, workflow)
 

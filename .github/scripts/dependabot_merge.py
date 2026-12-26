@@ -1,4 +1,4 @@
-"""SCRUM-209. 보호 규칙과 팀원 승인을 통과한 Dependabot 업데이트만 병합한다."""
+"""SCRUM-209. 검증된 Dependabot 패치만 전용 앱으로 승인 없이 병합한다."""
 
 import base64
 from datetime import datetime, timezone
@@ -18,13 +18,19 @@ from release import api
 REPO = "DodamDodam-Capstone/backend"
 REPO_ID = 1340757090
 FILE = "gradle/wrapper/gradle-wrapper.properties"
-PREFIX = "dependabot/gradle/development/gradle-wrapper-"
-BOOT = "dependabot/gradle/development/org.springframework.boot-"
+GRADLE = "dependabot/gradle/development/"
+PREFIX = GRADLE + "gradle-wrapper-"
 ACTIONS = "dependabot/github_actions/development/"
+REVIEW_PATHS = ["/" + FILE, "/build.gradle.kts", "/.github/workflows/*.yml", "/.github/workflows/*.yaml"]
 VERSION = r"(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}"
 URL = re.compile(rb"^distributionUrl=https\\://services\.gradle\.org/distributions/gradle-("
                  + VERSION.encode() + rb")-bin\.zip$", re.M)
-PLUGIN = re.compile(rb'^ +id\("org\.springframework\.boot"\) version "(' + VERSION.encode() + rb')"$', re.M)
+PLUGINS = {
+    GRADLE + name + "-": re.compile(rb'^ +id\("' + re.escape(name.encode()) + rb'"\) version "('
+                                    + VERSION.encode() + rb')"$', re.M)
+    for name in ("org.springframework.boot", "io.spring.dependency-management")
+}
+SCOPES = (PREFIX, *PLUGINS, ACTIONS)
 ACTION = re.compile(rb"^ +(?:- )?uses: (actions/[a-z0-9-]+)@([0-9a-f]{40}) # v(" + VERSION.encode() + rb")$", re.M)
 
 
@@ -56,7 +62,7 @@ def bot(user):
 def in_scope(pr):
     branch = pr["head"]["ref"]
     return (pr["state"] == "open" and pr["draft"] is False and bot(pr["user"])
-            and pr["base"]["ref"] == "development" and branch.startswith((PREFIX, BOOT, ACTIONS))
+            and pr["base"]["ref"] == "development" and branch.startswith(SCOPES)
             and all(side["repo"] and side["repo"]["id"] == REPO_ID
                     and side["repo"]["full_name"] == REPO for side in (pr["base"], pr["head"]))
             and pr["commits"] == 1 and (pr["changed_files"] == 1 or branch.startswith(ACTIONS))
@@ -189,9 +195,9 @@ def action_versions(branch, files):
 def classify(branch, files):
     if branch.startswith(ACTIONS):
         return action_versions(branch, files)
-    prefix, path, pattern = ((PREFIX, FILE, URL) if branch.startswith(PREFIX)
-                             else (BOOT, "build.gradle.kts", PLUGIN))
-    if set(files) != {path}:
+    prefix = branch[:branch.rfind("-") + 1]
+    path, pattern = (FILE, URL) if prefix == PREFIX else ("build.gradle.kts", PLUGINS.get(prefix))
+    if not pattern or set(files) != {path}:
         return None
     change = versions(*files[path], pattern)
     return change if change and branch == prefix + change[1] else None
@@ -215,19 +221,33 @@ def candidate(pr):
 
 def rules_ok():
     rules = {(r["ruleset_id"], r["type"]): r.get("parameters") for r in get("rules/branches/development")}
-    approval = rules[21153778, "pull_request"]
-    checks = rules[21153778, "required_status_checks"]
-    teams = rules[27601021, "pull_request"]["required_reviewers"]
+    approval = rules.get((21153778, "pull_request"))
+    guard = rules.get((30548775, "pull_request"))
+    checks = rules.get((30548775, "required_status_checks"))
+    if not approval or not guard or not checks:
+        return False
+
+    def team_paths(rule_id):
+        settings = rules.get((rule_id, "pull_request")) or {}
+        return next((t["file_patterns"] for t in settings.get("required_reviewers", [])
+                     if t["reviewer"] == {"type": "Team", "id": 19194935} and t["minimum_approvals"] == 1), [])
+
+    # 일반 팀 규칙은 그대로 유지한다. 앱도 의존성 파일 밖의 보호 경로를 건너뛸 수 없다.
+    shared = ["/gradle*", "/*.gradle.kts", "/.github/**"]
+    original, other = team_paths(27601021), team_paths(30548775)
+    selective = shared + ["!/gradle/", "/gradle/**", "!/gradle/wrapper/", "/gradle/wrapper/**",
+                          "!/.github/workflows/", "/.github/workflows/**"] + ["!" + path for path in REVIEW_PATHS]
     protections = ("deletion", "non_fast_forward", "required_linear_history")
-    return (all((21153778, name) in rules for name in protections)
-            and approval["allowed_merge_methods"] == ["squash"]
+    return (len(original) == 15 and not any(p.startswith("!") for p in original)
+            and set(shared) <= set(original) and other == [p for p in original if p not in shared]
+            and team_paths(30548960) == selective
+            and all((30548775, name) in rules for name in protections)
+            and guard["allowed_merge_methods"] == approval["allowed_merge_methods"] == ["squash"]
             and approval["required_approving_review_count"] == 1 and approval["require_last_push_approval"]
-            and approval["dismiss_stale_reviews_on_push"] and approval["required_review_thread_resolution"]
+            and approval["dismiss_stale_reviews_on_push"] and guard["required_review_thread_resolution"]
             and checks["strict_required_status_checks_policy"]
             and {c["context"] for c in checks["required_status_checks"]} == {job for _, job in WORKFLOWS.values()}
-            and all(c.get("integration_id") is None for c in checks["required_status_checks"])
-            and any(t["reviewer"] == {"type": "Team", "id": 19194935} and t["minimum_approvals"] == 1
-                    and {"/gradle*", "/*.gradle.kts", "/.github/**"} <= set(t["file_patterns"]) for t in teams))
+            and all(c.get("integration_id") is None for c in checks["required_status_checks"]))
 
 
 def review_status(pr):
@@ -250,8 +270,10 @@ def review_status(pr):
             return "UNRESOLVED"
         if not threads["pageInfo"]["hasNextPage"]:
             # ruleset만 적용된 저장소에서는 reviewDecision이 null일 수 있다.
-            if current["reviewDecision"] not in (None, "APPROVED"):
+            if current["reviewDecision"] == "REVIEW_REQUIRED":
                 return "REVIEW_REQUIRED"
+            if current["reviewDecision"] not in (None, "APPROVED"):
+                return "INCOMPLETE"
             if any(r["state"] == "APPROVED" and r["author"] and r["author"]["__typename"] == "User"
                    and r["authorAssociation"] in ("MEMBER", "OWNER", "COLLABORATOR")
                    and r["commit"] and r["commit"]["oid"] == pr["head"]["sha"] for r in reviews["nodes"]):
@@ -329,7 +351,7 @@ def checks(pr, trigger, notes):
     return digest, attempts
 
 
-def inspect_pr(number, trigger, notes, *, merge=False):
+def inspect_pr(number, trigger, notes, *, merge=False, patch_only=False):
     pr = get(f"pulls/{number}")
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     notes.append(f"[#{number}](https://github.com/{REPO}/pull/{number}) head={head} base={base}")
@@ -337,8 +359,12 @@ def inspect_pr(number, trigger, notes, *, merge=False):
         return "MANUAL", "scope"
     if trigger and not matches(trigger, pr):
         return "WAIT", "stale-event"
+    if patch_only and (not trigger or trigger["head_branch"] != pr["head"]["ref"]):
+        return "MANUAL", "event-branch"
+    # 승인 대기로 blocked인 경우에도 다른 보호 조건은 GitHub가 병합 시 강제한다.
+    allowed = ("clean", "blocked") if patch_only else ("clean",)
     # 예약 실행은 차단된 PR의 모든 파일과 검사 기록을 매번 내려받지 않는다.
-    if merge and pr["mergeable_state"] != "clean":
+    if merge and pr["mergeable_state"] not in allowed:
         return "WAIT", "branch-protection"
     commit = get(f"commits/{head}")
     if commit["sha"] != head or not signed(commit):
@@ -353,6 +379,9 @@ def inspect_pr(number, trigger, notes, *, merge=False):
     if not change:
         return "MANUAL", "diff"
     notes.append(f"CANDIDATE {change[0]} → {change[1]}")
+    # 공식 액션의 마이너 업데이트는 여전히 사람 승인이 필요하다.
+    if patch_only and change[0].rsplit(".", 1)[0] != change[1].rsplit(".", 1)[0]:
+        return "MANUAL", "approval-required"
     if not rules_ok():
         return "MANUAL", "rules"
     verified = checks(pr, trigger, notes)
@@ -361,7 +390,8 @@ def inspect_pr(number, trigger, notes, *, merge=False):
     review = review_status(pr)
     if review in ("CHANGES_REQUESTED", "UNRESOLVED", "INCOMPLETE"):
         return "MANUAL", review
-    if review != "APPROVED" or pr["mergeable_state"] != "clean":
+    approved = review == "APPROVED" or (patch_only and review == "REVIEW_REQUIRED")
+    if not approved or pr["mergeable_state"] not in allowed:
         return "WAIT", "review-or-branch-protection"
     if pr["head"]["ref"].startswith(PREFIX) and verify_zip(change[1]) != verified[0]:
         return "MANUAL", "checksum"
@@ -371,13 +401,19 @@ def inspect_pr(number, trigger, notes, *, merge=False):
     current = get(f"pulls/{number}")
     if (not in_scope(current) or current["mergeable"] is not True or current["head"]["ref"] != pr["head"]["ref"]
             or current["head"]["sha"] != head or current["base"]["sha"] != base
-            or current["merge_commit_sha"] != pr["merge_commit_sha"] or current["mergeable_state"] != "clean"
+            or current["merge_commit_sha"] != pr["merge_commit_sha"] or current["mergeable_state"] not in allowed
             or get("git/ref/heads/development")["object"]["sha"] != base):
         return "WAIT", "changed"
     if not merge:
-        return "ELIGIBLE", "observe-only"
+        return ("READY", "verified-patch") if patch_only else ("ELIGIBLE", "observe-only")
+    auth = {}
+    if patch_only:
+        token = os.environ.get("DEPENDABOT_PATCH_TOKEN")
+        if not token:
+            return "MANUAL", "missing-app-token"
+        auth["token"] = token
     # 승인 전 예약을 남기지 않고 검사한 head에만 서버의 보호 규칙을 적용한다.
-    result = api(f"repos/{REPO}/pulls/{number}/merge", {"sha": head, "merge_method": "squash"}, method="PUT")
+    result = api(f"repos/{REPO}/pulls/{number}/merge", {"sha": head, "merge_method": "squash"}, method="PUT", **auth)
     if result["merged"] is not True:
         raise ValueError("merge")
     return "MERGED", result["sha"]
@@ -406,7 +442,7 @@ def prepare(pr):
     path.write_bytes(new + f"\ndistributionSha256Sum={digest}\n".encode())
 
 
-def observe(event, notes):
+def observe(event, notes, *, immediate=False):
     if event["repository"]["id"] != REPO_ID or event["repository"]["full_name"] != REPO:
         return "MANUAL", "repository"
     run = event.get("workflow_run")
@@ -418,7 +454,14 @@ def observe(event, notes):
         number = run["pull_requests"][0]["number"]
     if not isinstance(number, int) or number < 1:
         return "MANUAL", "number"
-    return inspect_pr(number, run, notes)
+    patch_only = bool(run and os.environ.get("GITHUB_EVENT_NAME") == "workflow_run"
+                      and os.environ.get("GITHUB_REF") == "refs/heads/main"
+                      and os.environ.get("DEPENDABOT_PATCH_CLIENT_ID")
+                      and run["status"] == "completed" and run["conclusion"] == "success"
+                      and run["head_branch"].startswith(SCOPES))
+    if immediate and not patch_only:
+        return "MANUAL", "untrusted-event"
+    return inspect_pr(number, run, notes, merge=immediate, patch_only=patch_only)
 
 
 def scheduled(event, notes):
@@ -427,7 +470,7 @@ def scheduled(event, notes):
         return "MANUAL", "untrusted-event"
     pulls = api(f"repos/{REPO}/pulls?state=open&base=development&per_page=100", paginate=True)
     for pr in pulls:
-        if not bot(pr["user"]) or not pr["head"]["ref"].startswith((PREFIX, BOOT, ACTIONS)):
+        if not bot(pr["user"]) or not pr["head"]["ref"].startswith(SCOPES):
             continue
         verdict, reason = inspect_pr(pr["number"], None, notes, merge=True)
         # 첫 병합으로 development가 바뀌면 다른 PR의 검증 기준도 달라진다.
@@ -441,12 +484,17 @@ if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     if sys.argv[1:] == ["prepare"]:
         prepare(event["pull_request"])
-    elif sys.argv[1:] in (["observe"], ["merge"]):
+    elif sys.argv[1:] in (["observe"], ["merge"], ["patch"]):
         notes = [f"{sys.argv[1]} · {datetime.now(timezone.utc).isoformat()}"]
         failed = False
         try:
-            evaluate = scheduled if sys.argv[1] == "merge" else observe
-            verdict, reason = evaluate(event, notes)
+            if sys.argv[1] == "merge":
+                verdict, reason = scheduled(event, notes)
+            else:
+                verdict, reason = observe(event, notes, immediate=sys.argv[1] == "patch")
+            if verdict == "READY" and "GITHUB_OUTPUT" in os.environ:
+                with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                    print("ready=true", file=output)
         except (KeyError, ValueError, TypeError, RuntimeError, OSError, subprocess.SubprocessError) as error:
             # API 오류 본문이나 서명 정보를 요약에 노출하지 않는다.
             failed = True
@@ -459,4 +507,4 @@ if __name__ == "__main__":
         if failed:
             raise SystemExit(1)
     else:
-        raise SystemExit("expected prepare, observe or merge")
+        raise SystemExit("expected prepare, observe, merge or patch")
