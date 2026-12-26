@@ -63,6 +63,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
 class CurrentAccountHttpTests {
 
     private static final String PATH = "/api/v1/auth/me";
+    private static final String CHILDREN = "/api/v1/children";
     private static final String ORIGIN = "http://localhost:5173";
     private final HttpClient client = HttpClient.newHttpClient();
     @LocalServerPort private int port;
@@ -205,6 +206,17 @@ class CurrentAccountHttpTests {
     }
 
     @Test
+    void frameworkResponseLoggingDoesNotExposeChildProfile(CapturedOutput output) throws Exception {
+        var fixture = authenticated(true, false);
+
+        var response = get(CHILDREN, fixture);
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains(fixture.childId().toString(), "도담이");
+        assertThat(output.getAll()).doesNotContain(fixture.childId().toString(), "도담이");
+    }
+
+    @Test
     void frameworkResponseLoggingDoesNotExposeAccountEmail(CapturedOutput output) throws Exception {
         var fixture = authenticated(false, false);
         String email = "u@example.invalid";
@@ -285,7 +297,11 @@ class CurrentAccountHttpTests {
 
     /** CSRF 없이 읽을 수 있는 GET에 현재 세션과 허용 origin만 전달한다. */
     private HttpResponse<String> get(Fixture fixture) throws Exception {
-        var builder = HttpRequest.newBuilder(URI.create("http://localhost:" + port + PATH)).header("Origin", ORIGIN);
+        return get(PATH, fixture);
+    }
+
+    private HttpResponse<String> get(String path, Fixture fixture) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path)).header("Origin", ORIGIN);
         if (fixture != null) {
             builder.header("Cookie", fixture.cookie());
         }

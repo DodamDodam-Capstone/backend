@@ -10,4 +10,10 @@ public record ChildView(UUID childId, String name, String nickname, LocalDate bi
                         List<String> interests, String characterId, OffsetDateTime createdAt) {
 
     public enum Gender { MALE, FEMALE }
+
+    /** MVC 응답 디버그 로그에 아이의 식별자와 프로필을 남기지 않는다. */
+    @Override
+    public String toString() {
+        return "ChildView[redacted]";
+    }
 }
