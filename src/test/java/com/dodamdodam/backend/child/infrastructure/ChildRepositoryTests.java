@@ -114,6 +114,19 @@ class ChildRepositoryTests {
     }
 
     @Test
+    void findByAccountIdReturnsOnlyOwnedProfiles() {
+        var owner = account();
+        var other = account();
+        var otherChild = repository.insert(other, profile(List.of())).orElseThrow();
+
+        assertThat(repository.findByAccountId(owner)).isEmpty();
+
+        var child = repository.insert(owner, profile(List.of("그림", "공룡"))).orElseThrow();
+        assertThat(repository.findByAccountId(owner)).containsExactly(child);
+        assertThat(repository.findByAccountId(other)).containsExactly(otherChild);
+    }
+
+    @Test
     void findsOnlyTheRequestedChildAndOwner() {
         var owner = account();
         var other = account();
@@ -147,13 +160,17 @@ class ChildRepositoryTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"ID", "OWNER"})
+    @ValueSource(strings = {"ID", "OWNER", "ACCOUNT"})
     void lookupFailureRetainsItsStorageCause(String lookup) {
         jdbc.execute("ALTER TABLE children RENAME TO unavailable_children");
 
         assertThatThrownBy(() -> {
-            if (lookup.equals("ID")) repository.findById(UUID.randomUUID());
-            else repository.findOwned(UUID.randomUUID(), UUID.randomUUID());
+            switch (lookup) {
+                case "ID" -> repository.findById(UUID.randomUUID());
+                case "OWNER" -> repository.findOwned(UUID.randomUUID(), UUID.randomUUID());
+                case "ACCOUNT" -> repository.findByAccountId(UUID.randomUUID());
+                default -> throw new AssertionError(lookup);
+            }
         }).isInstanceOfSatisfying(ChildException.class, failure -> {
             assertThat(failure.code()).isEqualTo("INTERNAL_ERROR");
             assertThat(failure.getCause()).isInstanceOf(org.springframework.dao.DataAccessException.class);

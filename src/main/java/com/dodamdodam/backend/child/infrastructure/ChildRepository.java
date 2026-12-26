@@ -59,6 +59,16 @@ public class ChildRepository {
         }
     }
 
+    /** 로그인 계정에 등록된 자녀만 조회하며 미등록 계정은 빈 목록을 반환한다. */
+    public List<ChildView> findByAccountId(UUID accountId) {
+        try {
+            return jdbc.query("SELECT " + COLUMNS + " FROM children WHERE account_id = ?", CHILD_ROW, accountId);
+        }
+        catch (DataAccessException failure) {
+            throw new ChildException(failure);
+        }
+    }
+
     /** 계정과 자녀를 함께 조회해 미소유·미존재를 같은 빈 결과로 처리한다. */
     public Optional<ChildView> findOwned(UUID accountId, UUID childId) {
         try {
