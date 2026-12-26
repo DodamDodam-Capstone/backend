@@ -1,0 +1,151 @@
+package com.dodamdodam.backend.conversation.infrastructure;
+
+import static com.dodamdodam.backend.conversation.exception.VoiceValidationException.Reason.*;
+
+import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
+import jakarta.annotation.PostConstruct;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.stereotype.Component;
+
+/** 신규 발화 접수 전에 WebM/Opus 원본을 검증한다. */
+@Component
+@EnableConfigurationProperties(VoiceValidationProperties.class)
+public class VoiceAudioValidator {
+
+    public static final int MAX_BYTES = 10 * 1024 * 1024;
+    private static final String MAX_ALLOCATION = "33554432";
+    private final VoiceValidationProperties properties;
+    private final VoiceProcessRunner processes = new VoiceProcessRunner();
+    private final Semaphore slots;
+
+    /** 설정한 동시성 한도로 파일과 프로세스 사용량을 함께 제한한다. */
+    VoiceAudioValidator(VoiceValidationProperties properties) {
+        this.properties = properties;
+        slots = new Semaphore(properties.maxConcurrent());
+    }
+
+    /** 미디어 도구와 임시 저장 경로가 준비됐는지 기동 시 확인한다. */
+    @PostConstruct
+    void verifyEnvironment() {
+        for (String executable : List.of(properties.ffprobe(), properties.ffmpeg())) {
+            if (!processes.run(List.of(executable, "-v", "error", "-version"),
+                    System.nanoTime() + Duration.ofSeconds(5).toNanos(), null)) {
+                throw new VoiceValidationException(PROCESS_UNAVAILABLE);
+            }
+        }
+        try (var file = createTempFile()) {
+            // 실제 임시 파일 생성·삭제로 실행 계정의 권한을 확인한다.
+        }
+    }
+
+    /** 크기가 제한된 원본을 읽고 검증 후 그대로 돌려준다. 스트림은 호출자가 닫는다. */
+    public byte[] validate(InputStream audio) {
+        if (!slots.tryAcquire()) {
+            throw new VoiceValidationException(PROCESS_BUSY);
+        }
+        try {
+            byte[] bytes = readBounded(audio);
+            if (!WebmHeader.isWebm(bytes)) {
+                throw new VoiceValidationException(INVALID_AUDIO);
+            }
+            try (var file = createTempFile()) {
+                write(file.path(), bytes);
+                long deadline = System.nanoTime() + properties.timeout().toNanos();
+                decode(file.path(), deadline, probe(file.path(), deadline));
+            }
+            return bytes;
+        }
+        finally {
+            slots.release();
+        }
+    }
+
+    /** 초과 여부를 판정하는 한 바이트까지만 읽는다. */
+    private byte[] readBounded(InputStream audio) {
+        try {
+            byte[] bytes = audio.readNBytes(MAX_BYTES + 1);
+            if (bytes.length > MAX_BYTES) {
+                throw new VoiceValidationException(TOO_LARGE);
+            }
+            return bytes;
+        }
+        catch (IOException ignored) {
+            throw new VoiceValidationException(INPUT_READ_FAILED);
+        }
+    }
+
+    /** 파일명이 없는 서버 입력으로 프로브를 실행해 모든 오디오 트랙의 Opus 여부를 확인한다. */
+    private int probe(Path file, long deadline) {
+        var tracks = new AtomicInteger();
+        boolean success = processes.run(List.of(properties.ffprobe(), "-v", "error", "-max_alloc", MAX_ALLOCATION,
+                "-protocol_whitelist", "file", "-f", "matroska", "-select_streams", "a",
+                "-show_entries", "stream=codec_name", "-of", "csv=p=0", "-i", file.toString()), deadline, line -> {
+                    if (!line.equals("opus")) {
+                        throw new VoiceValidationException(INVALID_AUDIO);
+                    }
+                    tracks.incrementAndGet();
+                });
+        if (!success || tracks.get() == 0) {
+            throw new VoiceValidationException(INVALID_AUDIO);
+        }
+        return tracks.get();
+    }
+
+    /** 실제 디코딩 결과의 프레임 정보만 읽으며 음성 출력 파일을 만들지 않는다. */
+    private void decode(Path file, long deadline, int tracks) {
+        var duration = new DecodedVoiceDuration(tracks);
+        // WebM demuxer가 Opus 패킷 경계를 제공한다. 중복 파서는 정상 끝 패딩도 오류로 기록할 수 있다.
+        boolean success = processes.run(List.of(properties.ffmpeg(), "-hide_banner", "-nostdin", "-nostats",
+                "-v", "error", "-xerror", "-max_alloc", MAX_ALLOCATION, "-filter_threads", "1",
+                "-protocol_whitelist", "file", "-threads", "1", "-copyts", "-fflags", "+noparse+nofillin", "-f", "matroska",
+                "-i", file.toString(), "-map", "0:a", "-vn", "-sn", "-dn", "-c:a", "pcm_s16le", "-ar", "48000",
+                "-threads:a", "1", "-avoid_negative_ts", "disabled", "-f", "framecrc", "pipe:1"),
+                deadline, duration::accept);
+        if (!success) {
+            throw new VoiceValidationException(INVALID_AUDIO);
+        }
+        duration.requireDecodedAudio();
+    }
+
+    /** 서버 생성 경로에만 기록하며 파일 경로를 예외에 남기지 않는다. */
+    private void write(Path file, byte[] bytes) {
+        try {
+            Files.write(file, bytes);
+        }
+        catch (IOException | SecurityException ignored) {
+            throw new VoiceValidationException(TEMP_STORAGE_FAILED);
+        }
+    }
+
+    /** 업로드 이름을 사용하지 않고 운영체제가 생성한 경로를 사용한다. */
+    private TempAudio createTempFile() {
+        try {
+            return new TempAudio(Files.createTempFile(properties.tempDirectory().toAbsolutePath(), "voice-", ".webm"));
+        }
+        catch (IOException | SecurityException ignored) {
+            throw new VoiceValidationException(TEMP_STORAGE_FAILED);
+        }
+    }
+
+    private record TempAudio(Path path) implements AutoCloseable {
+
+        /** 정상·실패·취소 시 원본 임시 파일을 삭제한다. */
+        @Override
+        public void close() {
+            try {
+                Files.deleteIfExists(path);
+            }
+            catch (IOException | SecurityException ignored) {
+                throw new VoiceValidationException(TEMP_STORAGE_FAILED);
+            }
+        }
+    }
+}

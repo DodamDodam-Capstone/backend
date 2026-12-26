@@ -1,0 +1,144 @@
+package com.dodamdodam.backend.conversation.infrastructure;
+
+import static com.dodamdodam.backend.conversation.exception.VoiceValidationException.Reason.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
+import java.io.ByteArrayInputStream;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class VoiceAudioValidatorIntegrationTests {
+
+    private static final String FFMPEG = System.getenv().getOrDefault("VOICE_FFMPEG", "ffmpeg");
+    private static final String FFPROBE = System.getenv().getOrDefault("VOICE_FFPROBE", "ffprobe");
+    @TempDir Path fixtures;
+    @TempDir Path scratch;
+    private VoiceAudioValidator validator;
+
+    @BeforeEach
+    void configureValidator() {
+        validator = new VoiceAudioValidator(new VoiceValidationProperties(
+                FFMPEG, FFPROBE, scratch, Duration.ofSeconds(5), 2));
+    }
+
+    @Test
+    void startupCheckAcceptsInstalledToolsAndRemovesTemporaryFile() {
+        validator.verifyEnvironment();
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    @Test
+    void acceptsRealOpusAtExactDurationWithoutDurationMetadata() throws Exception {
+        byte[] bytes = audio("webm", "libopus", 1_440_000, true);
+        assertThat(validator.validate(new ByteArrayInputStream(bytes))).isEqualTo(bytes);
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    @Test
+    void rejectsOneSampleOverDuration() throws Exception {
+        rejected(audio("webm", "libopus", 1_440_001, true), TOO_LONG);
+    }
+
+    @Test
+    void rejectsOverDurationEvenWithShortDeclaredDuration() throws Exception {
+        byte[] clip = audio("webm", "libopus", 1_488_000, false);
+        int offset = 0;
+        for (int i = 0; i + 11 <= Math.min(4096, clip.length); i++) {
+            if (clip[i] == 0x44 && clip[i + 1] == (byte) 0x89 && clip[i + 2] == (byte) 0x88) {
+                offset = i + 3;
+                break;
+            }
+        }
+        assertThat(offset).as("fixture Duration 필드").isPositive();
+        ByteBuffer.wrap(clip, offset, Double.BYTES).putDouble(1.0);
+        rejected(clip, TOO_LONG);
+    }
+
+    @Test
+    void acceptsAtByteLimitAndRejectsOneByteOver() throws Exception {
+        byte[] clip = audio("webm", "libopus", 4_800, true);
+        int limit = VoiceAudioValidator.MAX_BYTES;
+        byte[] padded = Arrays.copyOf(clip, limit);
+        // 크기 미지정 Segment에 정상 EBML Void를 덧붙인다.
+        ByteBuffer.wrap(padded, clip.length, 5).put((byte) 0xEC).putInt(0x10000000 | (limit - clip.length - 5));
+        assertThat(validator.validate(new ByteArrayInputStream(padded))).isEqualTo(padded);
+        rejected(Arrays.copyOf(padded, limit + 1), TOO_LARGE);
+    }
+
+    @Test
+    void rejectsMatroskaOpusAndWebmVorbis() throws Exception {
+        rejected(audio("matroska", "libopus", 4_800, false), INVALID_AUDIO);
+        rejected(audio("webm", "libvorbis", 4_800, false), INVALID_AUDIO);
+    }
+
+    @Test
+    void rejectsTruncatedLiveWebmAndEmptyInput() throws Exception {
+        byte[] clip = audio("webm", "libopus", 48_000, true);
+        rejected(Arrays.copyOf(clip, clip.length - 4), INVALID_AUDIO);
+        rejected(new byte[0], INVALID_AUDIO);
+    }
+
+    @Test
+    void removesTemporaryInputWhenBinaryCannotStart() throws Exception {
+        byte[] clip = audio("webm", "libopus", 4_800, false);
+        var unavailable = new VoiceAudioValidator(new VoiceValidationProperties(
+                fixtures.resolve("private-executable-name").toString(), FFPROBE, scratch, Duration.ofSeconds(5), 1));
+        assertThatThrownBy(() -> unavailable.validate(new ByteArrayInputStream(clip)))
+                .isInstanceOfSatisfying(VoiceValidationException.class, error -> {
+                    assertThat(error.reason()).isEqualTo(PROCESS_UNAVAILABLE);
+                    assertThat(error).hasMessageNotContaining("private-executable-name").hasNoCause();
+                });
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    @Test
+    void removesTemporaryInputWhenBudgetExpires() throws Exception {
+        byte[] clip = audio("webm", "libopus", 4_800, false);
+        var expired = new VoiceAudioValidator(new VoiceValidationProperties(
+                FFMPEG, FFPROBE, scratch, Duration.ofNanos(1), 1));
+        assertThatThrownBy(() -> expired.validate(new ByteArrayInputStream(clip)))
+                .isInstanceOfSatisfying(VoiceValidationException.class,
+                        error -> assertThat(error.reason()).isEqualTo(PROCESS_TIMEOUT));
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    private void rejected(byte[] bytes, VoiceValidationException.Reason reason) {
+        assertThatThrownBy(() -> validator.validate(new ByteArrayInputStream(bytes)))
+                .isInstanceOfSatisfying(VoiceValidationException.class, error -> assertThat(error.reason()).isEqualTo(reason));
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    private byte[] audio(String format, String codec, int samples, boolean live) throws Exception {
+        Path file = Files.createTempFile(fixtures, "synthetic-", ".webm");
+        var command = new ArrayList<>(List.of(FFMPEG, "-nostdin", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-af", "atrim=end_sample=" + samples,
+                "-c:a", codec, "-f", format));
+        if (live) {
+            command.addAll(List.of("-live", "1"));
+        }
+        command.add(file.toString());
+        var process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            assertThat(process.waitFor(15, TimeUnit.SECONDS)).as("합성 fixture 생성 제한").isTrue();
+            assertThat(process.exitValue()).as("FFmpeg fixture 생성 종료 코드").isZero();
+        }
+        finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
+        }
+        return Files.readAllBytes(file);
+    }
+}

@@ -157,6 +157,32 @@ Java toolchain이 25를 선택하지만, 혼동을 줄이려면 IntelliJ Gradle 
 `JAVA_HOME`도 25로 맞추는 것을 권장합니다. `org.gradle.java.home`에 개인별 절대
 경로를 커밋하지 않습니다. Windows와 macOS에서 경로가 서로 다르기 때문입니다.
 
+### 3.4 음성 검증 도구
+
+로컬 실행과 테스트에는 FFmpeg 6 이상과 같은 배포판의 ffprobe가 필요합니다.
+Windows에서는 [FFmpeg 다운로드 안내](https://ffmpeg.org/download.html)의 빌드를 풀고
+`bin`을 터미널·IDE의 PATH에 추가합니다. Ubuntu에서는 `sudo apt-get install ffmpeg`,
+macOS에서는 `brew install ffmpeg`를 사용할 수 있습니다.
+`ffmpeg -version`과 `ffprobe -version`으로 설치를 확인합니다.
+CI와 Docker 런타임은 배포판의 FFmpeg 패키지를 설치합니다.
+애플리케이션은 시작할 때 두 명령 실행과 임시 파일 생성·삭제를 확인합니다.
+
+| 설정 | 기본값 | 용도 |
+| --- | --- | --- |
+| `VOICE_FFMPEG`, `VOICE_FFPROBE` | `ffmpeg`, `ffprobe` | PATH에서 찾는 실행 파일명 또는 신뢰할 수 있는 절대 경로 |
+| `VOICE_TEMP_DIRECTORY` | JVM 임시 디렉터리 | 실행 계정이 읽고 쓸 수 있는 디렉터리. Compose에서는 64 MiB tmpfs |
+| `VOICE_VALIDATION_TIMEOUT` | `5s` | probe와 decode를 합한 실행 시간. 0초 초과 60초 이하 |
+| `VOICE_VALIDATION_MAX_CONCURRENT` | `2` | 동시 파일·프로세스 검증 수. 1~32, 포화 시 대기열 없이 실패 |
+
+로컬과 CI는 프로세스 동시성, 실행 시간, 스레드 수, 단일 메모리 할당 및 출력 크기를 제한합니다.
+Compose의 app 서비스는 CPU 2개, 메모리 1536 MiB, PID 384개로 제한하고 임시 음성을 tmpfs에 둡니다.
+동시성을 높일 때는 검증당 최대 10 MiB를 기준으로 임시 공간과 메모리를 함께 산정합니다.
+프로세스 강제 종료나 호스트 장애가 일어나면 일반 디스크의 임시 파일이 남을 수 있으므로, 운영에서는
+수명이 제한된 전용 임시 공간을 사용합니다. 5초 실행 한도는 발화 처리 기한 20초와 별개입니다.
+
+실제 바이너리 통합 테스트는 `./gradlew test --tests '*VoiceAudioValidatorIntegrationTests'`로 실행할 수
+있습니다. PATH를 쓰지 않는 경우 위의 두 실행 파일 환경 변수를 테스트에도 적용합니다.
+
 ## 4. 최초 설정
 
 저장소 루트에서 다음 순서로 진행합니다.
