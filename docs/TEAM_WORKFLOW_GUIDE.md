@@ -167,14 +167,19 @@ database credential, 개인정보는 첨부하지 않습니다.
 - `main` 승격 PR에는 `Resolves #번호`, `Closes #번호`, `Fixes #번호`를
   적지 않습니다. GitHub는 기본 브랜치 병합 시 이 키워드로 Issue를 닫습니다.
 
-### Dependabot 관찰 모드
+### Dependabot 자동 병합
 
-`Dependabot observe`는 공식 Gradle Wrapper의 정식 패치에서 배포 URL만 바뀐 경우를 후보로 기록합니다.
-팀원 승인과 보호 경로 검토, 필수 CI 세 개는 그대로 적용합니다. 관찰 결과는 필수 검사가 아니며 승인·병합·예약을 수행하지 않습니다.
+`Dependabot merge`가 기본 브랜치 `main`에 반영되면 같은 저장소의 최신 `development`를 대상으로 한 Dependabot 서명 커밋 한 건만 검사합니다. 필수 CI 세 개가 같은 변경에서 성공하고 대화가 모두 해결돼야 합니다. 변경 요청, `do-not-merge` 라벨, 충돌, 검사 누락이 있으면 병합하지 않습니다.
 
-- `main`에 워크플로를 반영하면 Wrapper PR의 CI 완료 때마다 Actions 실행 요약을 확인할 수 있습니다. 승인 후에는 Actions에서 `Dependabot observe`를 선택하고 `main`과 PR 번호로 다시 실행합니다.
-- `MANUAL`은 대상 외 변경이나 검증 실패, `WAIT`는 최신 검사·승인 대기, `ELIGIBLE`은 조회 시점에 기존 조건을 충족했다는 뜻입니다. 보류할 때는 `do-not-merge` 라벨을 붙입니다.
-- 오판이 의심되면 담당자가 해당 실행과 PR을 대조하고 관리자가 관찰 워크플로만 중지합니다. 일반 리뷰 절차는 계속 진행합니다.
+- **CI 직후 승인 없이 squash** — 전용 앱이 설정된 경우, 단일 의존성의 정식 `X.Y.Z` 버전에서 마지막 숫자만 증가해야 합니다. 공식 Gradle Wrapper 배포 URL(SHA-256 대조), `org.springframework.boot`와 `io.spring.dependency-management` 플러그인, 공식 `actions/*`가 대상입니다. 액션은 여러 워크플로에서 같은 핀만 바뀌고 이전과 새 SHA가 두 정식 태그와 각각 일치해야 합니다.
+- **승인 후 squash** — 매시 13분과 43분에 위 대상과 공식 액션 마이너를 검사합니다. 예약 실행은 최신 커밋의 팀원 승인과 보호 경로 리뷰가 필요합니다. 앱이 꺼져도 이 절차는 유지됩니다.
+- **수동 검토** — Docker, 메이저, 그 밖의 마이너, 혼합 변경, 검증할 수 없는 버전은 직접 검토합니다. Actions에서 번호를 입력하는 수동 실행은 조회만 합니다. `READY`는 앱 재검증 대상이고 `MERGED`가 실제 병합입니다.
+
+#### 전용 앱 운영
+
+1. 조직 소유 비공개 앱을 `backend`에만 설치합니다. Contents 읽기·쓰기만 요청하고 [OIDC 신뢰 정책](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/creating-a-workload-federation-policy-for-a-github-app)을 `main`의 `.github/workflows/dependabot-merge.yml`, `workflow_run`, `dependabot-patch` 환경으로 제한합니다. 환경에는 `main` 브랜치만 허용합니다.
+2. 앱에는 `development` 승인 규칙 21153778과 팀 리뷰 규칙 27601021의 PR 경유 예외만 부여합니다. 필수 CI·최신화·대화 해결·푸시 보호 규칙 30548775와 그 밖의 보호 파일을 검사하는 30548960에는 앱을 추가하지 않습니다. 일반 PR의 승인 요건과 `main`은 유지합니다.
+3. 격리 검증 후 저장소 Actions 변수 `DEPENDABOT_PATCH_CLIENT_ID`에 앱의 Client ID를 설정합니다. 예외를 중지하려면 실행 중인 작업을 취소하고 변수를 삭제한 뒤 앱 예외를 제거합니다. 전체 자동 병합을 중지하려면 워크플로를 비활성화합니다.
 
 ## 7. 완료 확인
 

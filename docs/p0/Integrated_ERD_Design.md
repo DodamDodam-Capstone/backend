@@ -388,7 +388,7 @@ DB는 아이당 ACTIVE/CLOSING 합계 최대1개, 대화당 PROCESSING 최대1�
 
 [V10 migration](../../src/main/resources/db/migration/V10__add_personalization_document.sql) 적용 후 기존 아이와 신규 아이 모두 문서 미생성 상태는 SQL NULL이다. 빈 문자열로 대체하거나 backfill하지 않는다. 별도 테이블·FK·인덱스·버전/수정 시각 컬럼 없이 기존 children.id PK로 조회·교체하며 기존 프로필·PK/FK/UNIQUE/CHECK를 유지한다.
 
-요청 당시 문서와 DB 현재 값이 NULL을 포함해 같을 때만 전체 문서를 원자적으로 교체하고 충돌 시 현재 최신 값을 유지한다. 문서는 내부 전용이며 공개 ChildView·Home·기존 ChildContext에 포함하지 않는다. [ChildRepository](../../src/main/java/com/dodamdodam/backend/child/infrastructure/ChildRepository.java)의 사용 계약·트랜잭션 경계와 후속 AI 연동 책임은 [인계서 §14](../CONVERSATION_HANDOFF.md#14-scrum-217-개인화-문서-저장-기반)를 따른다.
+요청 당시 문서와 DB 현재 값이 NULL을 포함해 같을 때만 전체 문서를 원자적으로 교체하고 충돌 시 현재 최신 값을 유지한다. 문서는 내부 전용이며 공개 ChildView·Home·기존 ChildContext에 포함하지 않는다. [ChildRepository](../../src/main/java/com/dodamdodam/backend/child/infrastructure/ChildRepository.java)의 사용 계약·트랜잭션 경계와 후속 AI 연동 책임은 [인계서 §15](../CONVERSATION_HANDOFF.md#15-scrum-217-개인화-문서-저장-기반)를 따른다.
 
 **근거:** P1-ERD §6·§8.3; P1-F §7; P0 §파트 간 데이터·의존성 계약; SCRUM-217(2026-12-23 BE–AI API 계약서 및 개인화 문서 저장 ERD 변경 설계서 기준).
 
@@ -1484,7 +1484,7 @@ awk '/^<!-- integrated-ddl:start -->$/{ddl=1;next} /^<!-- integrated-ddl:end -->
 
 DB에서 account_id는 소유권 판단에 쓰지만 ChildView에는 넣지 않는다. name은 보호자용 이름, nickname은 별도 필수 애칭이다. nickname을 ChildView·CreateChildRequest·Home.child·ChildContext에 그대로 매핑하고 인사/AI 호칭에 사용한다. AI의 실명 name 자동 전송은 금지하며 wire 필드명은 D13에서 확인한다. `id → childId`, `birth_date → birthDate`, `character_id → characterId`, `created_at → createdAt`이며 나머지 공개 필드는 같은 의미로 옮긴다. DB 예시의 created_at `05:00Z`와 DTO의 `14:00+09:00`은 같은 순간이다.
 
-`personalization_document`는 내부 전용이며 아래 공개 프로필용 SELECT 투영과 ChildView·Home 응답에 포함하지 않는다. 내부 반환 타입과 NULL·교체 계약은 [인계서 §14](../CONVERSATION_HANDOFF.md#14-scrum-217-개인화-문서-저장-기반)를 따른다.
+`personalization_document`는 내부 전용이며 아래 공개 프로필용 SELECT 투영과 ChildView·Home 응답에 포함하지 않는다. 내부 반환 타입과 NULL·교체 계약은 [인계서 §15](../CONVERSATION_HANDOFF.md#15-scrum-217-개인화-문서-저장-기반)를 따른다.
 
 DB 선택 결과:
 

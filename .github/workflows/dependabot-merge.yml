@@ -1,6 +1,9 @@
-name: Dependabot observe
+name: Dependabot merge
 
 on:
+  # CI 이후 들어오는 승인과 대화 해결도 최신 상태로 평가한다.
+  schedule:
+    - cron: '13,43 * * * *'
   workflow_run:
     workflows: [Backend CI, PR Title, Jira Key]
     types: [completed]
@@ -17,18 +20,23 @@ permissions:
   actions: read
   checks: read
 
+env:
+  DEPENDABOT_PATCH_CLIENT_ID: ${{ vars.DEPENDABOT_PATCH_CLIENT_ID }}
+
 concurrency:
-  group: dependabot-observe-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr || github.run_id }}
+  group: dependabot-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr || github.event_name }}
   cancel-in-progress: false
 
 jobs:
   observe:
+    outputs:
+      ready: ${{ steps.decision.outputs.ready }}
     if: >-
       github.repository == 'DodamDodam-Capstone/backend' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        github.event.workflow_run.event == 'pull_request' &&
-       startsWith(github.event.workflow_run.head_branch, 'dependabot/gradle/development/gradle-wrapper-'))
+       startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -39,6 +47,66 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
       - name: 읽기 전용 판정
+        id: decision
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/dependabot_merge.py observe
+
+  merge:
+    if: >-
+      github.event_name == 'schedule' && github.ref == 'refs/heads/main' &&
+      github.repository_id == '1340757090' && github.repository == 'DodamDodam-Capstone/backend'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+      checks: read
+    steps:
+      # 쓰기 권한은 main의 판정기에만 부여하고 PR 트리와 산출물을 실행하지 않는다.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: 팀원 승인과 필수 검사 재확인 후 squash 병합
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/dependabot_merge.py merge
+
+  verified-patch:
+    needs: observe
+    if: >-
+      needs.observe.outputs.ready == 'true' && github.event_name == 'workflow_run' &&
+      github.ref == 'refs/heads/main' && github.repository_id == '1340757090' &&
+      github.event.workflow_run.head_repository.id == 1340757090 &&
+      github.event.workflow_run.conclusion == 'success'
+    environment: dependabot-patch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 전용 앱은 main의 이 워크플로에서 완료 이벤트로 실행된 작업만 신뢰한다.
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      checks: read
+      id-token: write
+    steps:
+      # 별도 실행기에서도 신뢰하는 main의 판정기만 실행한다.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: 이 저장소 전용 단기 병합 토큰 발급
+        id: patch-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.DEPENDABOT_PATCH_CLIENT_ID }}
+          permission-contents: write
+      - name: 같은 커밋의 필수 검사와 보류 상태를 다시 검증하고 병합
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPENDABOT_PATCH_TOKEN: ${{ steps.patch-token.outputs.token }}
+        run: python3 .github/scripts/dependabot_merge.py patch
