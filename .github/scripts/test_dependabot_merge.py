@@ -1,4 +1,4 @@
-"""Wrapper 패치 이외에는 기존 수동 검토를 유지한다."""
+"""승인된 Dependabot 업데이트만 검증한 커밋으로 병합한다."""
 
 import hashlib
 import io
@@ -31,7 +31,7 @@ def pull():
     return dict(number=107, user=BOT, state="open", draft=False, commits=1, changed_files=1,
                 base=dict(repo=REPO, ref="development", sha=BASE), labels=[], auto_merge=None,
                 head=dict(repo=REPO, ref="dependabot/gradle/development/gradle-wrapper-9.9.4", sha=HEAD),
-                mergeable=True, merge_commit_sha=MERGE)
+                mergeable=True, merge_commit_sha=MERGE, mergeable_state="clean")
 
 
 def commit():
@@ -65,20 +65,57 @@ class PolicyTests(unittest.TestCase):
         for change in [dict(author=None), dict(committer=BOT), dict(parents=[]),
                        dict(commit=dict(verification=dict(verified=False, reason="invalid")))]:
             self.assertFalse(policy.signed({**commit(), **change}))
+        for branch in ("dependabot/docker/development/eclipse-temurin-25",
+                       "dependabot/gradle/development/other-4.2.1", "feature/manual"):
+            self.assertFalse(policy.in_scope({**pull(), "head": {**pull()["head"], "ref": branch}}))
 
-    def test_only_regular_wrapper_file(self):
+    def test_only_modified_regular_files(self):
         def tree(sha, **extra):
             entry = dict(path=policy.FILE, type="blob", mode="100644", sha=sha)
             return dict(tree=[{**entry, **extra}], truncated=False)
 
-        self.assertTrue(policy.only_wrapper(tree(BASE), tree(HEAD)))
+        self.assertEqual(policy.modified_files(tree(BASE), tree(HEAD)), {policy.FILE: (BASE, HEAD)})
         for bad in (tree(HEAD, mode="120000"), dict(tree=[], truncated=False),
                     {**tree(HEAD), "truncated": True}, tree(HEAD, path="build.gradle.kts")):
-            self.assertFalse(policy.only_wrapper(tree(BASE), bad))
+            self.assertFalse(policy.modified_files(tree(BASE), bad))
         for path in ("gradle/wrapper/gradle-wrapper.jar", ".github/workflows/ci.yml"):
             mixed = tree(HEAD)
             mixed["tree"].append(dict(path=path, sha=HEAD, type="blob", mode="100644"))
-            self.assertFalse(policy.only_wrapper(tree(BASE), mixed))
+            self.assertFalse(policy.modified_files(tree(BASE), mixed))
+
+    def test_boot_patch_requires_exact_plugin_only(self):
+        old = b'    id("org.springframework.boot") version "4.2.0"\n'
+        new = old.replace(b"4.2.0", b"4.2.1")
+        ref = "dependabot/gradle/development/org.springframework.boot-4.2.1"
+        self.assertEqual(policy.classify(ref, {"build.gradle.kts": (old, new)}), ("4.2.0", "4.2.1"))
+        for version in ("4.2.0", "4.3.0", "5.0.0", "4.2.1-RC1"):
+            self.assertFalse(policy.classify(ref[:-5] + version, {
+                "build.gradle.kts": (old, old.replace(b"4.2.0", version.encode()))}))
+        for bad in ({"build.gradle.kts": (old, new + b"// extra")},
+                    {"build.gradle.kts": (old, new), policy.FILE: (OLD, NEW)},
+                    {"Dockerfile": (old, new)}):
+            self.assertFalse(policy.classify(ref, bad))
+        self.assertFalse(policy.classify(ref + "2", {"build.gradle.kts": (old, new)}))
+
+    def test_pinned_action_same_dependency_in_multiple_workflows(self):
+        ref = "dependabot/github_actions/development/actions/checkout-7.1.0"
+        old = f"      - uses: actions/checkout@{BASE} # v7.0.1\n".encode()
+        new = f"      - uses: actions/checkout@{HEAD} # v7.1.0\n".encode()
+        paths = [".github/workflows/ci.yml", ".github/workflows/pr-title.yml"]
+        def resolve(path):
+            return {"sha": {"repos/actions/checkout/commits/v7.0.1": BASE,
+                            "repos/actions/checkout/commits/v7.1.0": HEAD}[path]}
+
+        with patch.object(policy, "api", side_effect=resolve):
+            self.assertEqual(policy.classify(ref, {path: (old*2, new*2) for path in paths}),
+                             ("7.0.1", "7.1.0"))
+            for bad in (new + b"  run: echo other\n", new.replace(b"actions/", b"other/"),
+                        new.replace(HEAD.encode(), MERGE.encode()), new.replace(b" # v7.1.0", b"")):
+                self.assertFalse(policy.classify(ref, {paths[0]: (old, bad)}))
+            self.assertFalse(policy.classify(ref, {"Dockerfile": (old, new)}))
+            self.assertFalse(policy.classify(ref.replace("7.1.0", "8.0.0"), {
+                paths[0]: (old, new.replace(b"7.1.0", b"8.0.0"))}))
+            self.assertFalse(policy.classify(ref, {paths[0]: (old, new), paths[1]: (OLD, NEW)}))
 
     def test_distribution_integrity(self):
         digest = hashlib.sha256(b"zip").hexdigest()
@@ -103,6 +140,16 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(read.call_args.args[1]["variables"]["cursor"], "next")
         with patch.object(policy, "api", return_value=result(reviewDecision="CHANGES_REQUESTED")):
             self.assertEqual(policy.review_status(pull()), "CHANGES_REQUESTED")
+        approval = dict(state="APPROVED", author={"__typename": "User"}, commit={"oid": HEAD},
+                        authorAssociation="MEMBER")
+        reviews["reviewThreads"] = dict(nodes=[], pageInfo=dict(hasNextPage=False))
+        for change in (dict(author={"__typename": "Bot"}), dict(commit={"oid": BASE}),
+                       dict(authorAssociation="NONE"), dict(state="DISMISSED"), dict(author=None), {}):
+            reviews["latestOpinionatedReviews"]["nodes"] = [{**approval, **change}]
+            with patch.object(policy, "api", return_value=result(reviewDecision=None)):
+                self.assertEqual(policy.review_status(pull()), "REVIEW_REQUIRED" if change else "APPROVED")
+        with patch.object(policy, "api", return_value=result(reviewDecision="REVIEW_REQUIRED")):
+            self.assertEqual(policy.review_status(pull()), "REVIEW_REQUIRED")
 
     def test_event_must_match_single_current_pr(self):
         link = dict(number=107, head=dict(sha=HEAD, repo=REPO), base=dict(sha=BASE, repo=REPO))
@@ -128,6 +175,14 @@ class PolicyTests(unittest.TestCase):
         with patch.object(policy, "get", side_effect=lambda path: check if "check-runs" in path else
                           dict(total_count=1, jobs=[job])):
             self.assertEqual(policy.evidence(run, pull()), "d"*64)
+            boot = {**pull(), "head": {**pull()["head"],
+                    "ref": "dependabot/gradle/development/org.springframework.boot-4.2.1"}}
+            steps[1]["conclusion"] = "skipped"
+            self.assertTrue(policy.evidence(run, boot))
+            self.assertFalse(policy.evidence(run, pull()))
+            steps[2]["conclusion"] = "failure"
+            self.assertFalse(policy.evidence(run, boot))
+            steps[1]["conclusion"] = steps[2]["conclusion"] = "success"
             for change in (dict(run_attempt=3), dict(conclusion="cancelled"), dict(status="in_progress")):
                 self.assertFalse(policy.evidence({**run, **change}, pull()))
             check["app"]["id"] = 1
@@ -138,11 +193,10 @@ class PolicyTests(unittest.TestCase):
 
     def test_observe_no_write_and_stale_base(self):
         pr = pull()
-        pr["mergeable_state"] = "clean"
         data = {"pulls/107": pr, "commits/" + HEAD: commit(), "git/ref/heads/development": {"object": {"sha": BASE}},
                 "git/commits/" + MERGE: {"parents": [{"sha": BASE}, {"sha": HEAD}]}}
         with patch.object(policy, "get", side_effect=data.__getitem__), \
-             patch.object(policy, "wrapper_change", return_value=("9.9.3", "9.9.4")), \
+             patch.object(policy, "candidate", return_value=("9.9.3", "9.9.4")), \
              patch.object(policy, "review_status", return_value="APPROVED") as review, \
              patch.object(policy, "checks", return_value=("d"*64, [(1, 1)])) as checks, \
              patch.object(policy, "rules_ok", return_value=True), \
@@ -169,7 +223,8 @@ class PolicyTests(unittest.TestCase):
             return dict(type=name, ruleset_id=21153778, parameters=params)
 
         checks = [dict(context=job) for _, job in policy.WORKFLOWS.values()]
-        team = dict(reviewer=dict(id=19194935, type="Team"), minimum_approvals=1, file_patterns=["/gradle*"])
+        team = dict(reviewer=dict(id=19194935, type="Team"), minimum_approvals=1,
+                    file_patterns=["/gradle*", "/*.gradle.kts", "/.github/**"])
         rules = [
             dict(type="pull_request", ruleset_id=27601021, parameters=dict(required_reviewers=[team])),
             rule("pull_request", required_approving_review_count=1, require_last_push_approval=True,
@@ -180,6 +235,9 @@ class PolicyTests(unittest.TestCase):
         ]
         with patch.object(policy, "get", return_value=rules):
             self.assertTrue(policy.rules_ok())
+            team["file_patterns"].pop()
+            self.assertFalse(policy.rules_ok())
+            team["file_patterns"].append("/.github/**")
             checks[0]["integration_id"] = 123
             self.assertFalse(policy.rules_ok())
             del checks[0]["integration_id"]
@@ -229,16 +287,73 @@ class PolicyTests(unittest.TestCase):
             self.assertIn("digest=" + "d"*64, (root/"out").read_text())
 
     def test_final_head_change_blocks_eligibility(self):
-        pr = {**pull(), "mergeable_state": "clean"}
+        pr = pull()
         changed = {**pr, "head": {**pr["head"], "sha": MERGE}, "mergeable": None}
         with patch.object(policy, "get", side_effect=[
                 pr, commit(), {"object": {"sha": BASE}}, {"parents": [{"sha": BASE}, {"sha": HEAD}]}, changed]), \
-             patch.object(policy, "wrapper_change", return_value=("9.9.3", "9.9.4")), \
+             patch.object(policy, "candidate", return_value=("9.9.3", "9.9.4")), \
              patch.object(policy, "rules_ok", return_value=True), \
              patch.object(policy, "checks", return_value=("d"*64, [(1, 1)])), \
              patch.object(policy, "review_status", return_value="APPROVED"), \
              patch.object(policy, "verify_zip", return_value="d"*64):
-            self.assertEqual(policy.inspect_pr(107, None, [])[0], "WAIT")
+            with patch.object(policy, "api") as write:
+                self.assertEqual(policy.inspect_pr(107, None, [], merge=True)[0], "WAIT")
+                write.assert_not_called()
+
+    def test_squash_only_for_verified_head_after_approval(self):
+        pr = pull()
+        data = {"pulls/107": pr, "commits/" + HEAD: commit(), "git/ref/heads/development": {"object": {"sha": BASE}},
+                "git/commits/" + MERGE: {"parents": [{"sha": BASE}, {"sha": HEAD}]}}
+        with patch.object(policy, "get", side_effect=data.__getitem__), \
+             patch.object(policy, "candidate", return_value=("9.9.3", "9.9.4")), \
+             patch.object(policy, "review_status", return_value="APPROVED") as review, \
+             patch.object(policy, "checks", return_value=("d"*64, [(1, 1)])) as checks, \
+             patch.object(policy, "rules_ok", return_value=True) as rules, \
+             patch.object(policy, "verify_zip", return_value="d"*64) as verify, \
+             patch.object(policy, "api", return_value={"merged": True, "sha": MERGE}) as write:
+            for state in ("REVIEW_REQUIRED", "CHANGES_REQUESTED", "UNRESOLVED", "STALE", None):
+                review.return_value = state
+                self.assertNotEqual(policy.inspect_pr(107, None, [], merge=True)[0], "MERGED")
+            review.return_value = "APPROVED"
+            for field, value in (("mergeable_state", "blocked"), ("labels", [{"name": "do-not-merge"}])):
+                with patch.dict(pr, {field: value}):
+                    self.assertNotEqual(policy.inspect_pr(107, None, [], merge=True)[0], "MERGED")
+            for mock, values in ((rules, [True, False]), (checks, [("d"*64, []), None]),
+                                 (review, ["APPROVED", "REVIEW_REQUIRED"]), (verify, ["e"*64])):
+                mock.side_effect = values
+                self.assertNotEqual(policy.inspect_pr(107, None, [], merge=True)[0], "MERGED")
+                mock.side_effect = None
+            write.assert_not_called()
+            self.assertEqual(policy.inspect_pr(107, None, [], merge=True)[0], "MERGED")
+            write.assert_called_once_with(f"repos/{policy.REPO}/pulls/107/merge",
+                                          {"sha": HEAD, "merge_method": "squash"}, method="PUT")
+            write.reset_mock()
+            # 새 승인이 있어도 그 사이 기준 브랜치가 전진하면 이전 CI를 재사용할 수 없다.
+            data["git/ref/heads/development"]["object"]["sha"] = MERGE
+            self.assertEqual(policy.inspect_pr(107, None, [], merge=True)[0], "WAIT")
+            write.assert_not_called()
+
+    def test_scheduled_run_skips_blocked_pr_before_loading_files(self):
+        pr = {**pull(), "mergeable_state": "blocked"}
+        with patch.object(policy, "get", return_value=pr) as read, patch.object(policy, "api") as write:
+            self.assertEqual(policy.inspect_pr(107, None, [], merge=True)[0], "WAIT")
+            read.assert_called_once_with("pulls/107")
+            write.assert_not_called()
+
+    def test_schedule_trusts_only_main_and_stops_after_one_merge(self):
+        human = {**pull(), "user": {"login": "human"}}
+        with patch.object(policy, "api", return_value=[human, pull(), {**pull(), "number": 108}]) as api, \
+             patch.object(policy, "inspect_pr", return_value=("MERGED", MERGE)) as inspect, \
+             patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main"):
+            event = {"repository": REPO}
+            self.assertEqual(policy.scheduled(event, [])[0], "MANUAL")
+            os.environ["GITHUB_EVENT_NAME"] = "schedule"
+            self.assertEqual(policy.scheduled({"repository": {**REPO, "id": 42}}, [])[0], "MANUAL")
+            with patch.dict(os.environ, GITHUB_REF="refs/heads/development"):
+                self.assertEqual(policy.scheduled(event, [])[0], "MANUAL")
+            api.assert_not_called()
+            self.assertEqual(policy.scheduled(event, [])[0], "MERGED")
+            inspect.assert_called_once_with(107, None, unittest.mock.ANY, merge=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,9 @@
-name: Dependabot observe
+name: Dependabot merge
 
 on:
+  # CI 이후 들어오는 승인과 대화 해결도 최신 상태로 평가한다.
+  schedule:
+    - cron: '13,43 * * * *'
   workflow_run:
     workflows: [Backend CI, PR Title, Jira Key]
     types: [completed]
@@ -18,7 +21,7 @@ permissions:
   checks: read
 
 concurrency:
-  group: dependabot-observe-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr || github.run_id }}
+  group: dependabot-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr || github.event_name }}
   cancel-in-progress: false
 
 jobs:
@@ -28,7 +31,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        github.event.workflow_run.event == 'pull_request' &&
-       startsWith(github.event.workflow_run.head_branch, 'dependabot/gradle/development/gradle-wrapper-'))
+       startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -42,3 +45,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/dependabot_merge.py observe
+
+  merge:
+    if: >-
+      github.event_name == 'schedule' && github.ref == 'refs/heads/main' &&
+      github.repository_id == '1340757090' && github.repository == 'DodamDodam-Capstone/backend'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+      checks: read
+    steps:
+      # 쓰기 권한은 main의 판정기에만 부여하고 PR 트리와 산출물을 실행하지 않는다.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: 팀원 승인과 필수 검사 재확인 후 squash 병합
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/dependabot_merge.py merge

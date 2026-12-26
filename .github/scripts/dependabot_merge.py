@@ -1,4 +1,4 @@
-"""SCRUM-209. 승인·병합 없이 공식 Wrapper 패치의 검증 결과만 기록한다."""
+"""SCRUM-209. 보호 규칙과 팀원 승인을 통과한 Dependabot 업데이트만 병합한다."""
 
 import base64
 from datetime import datetime, timezone
@@ -19,20 +19,25 @@ REPO = "DodamDodam-Capstone/backend"
 REPO_ID = 1340757090
 FILE = "gradle/wrapper/gradle-wrapper.properties"
 PREFIX = "dependabot/gradle/development/gradle-wrapper-"
+BOOT = "dependabot/gradle/development/org.springframework.boot-"
+ACTIONS = "dependabot/github_actions/development/"
 VERSION = r"(?:0|[1-9][0-9]{0,3})(?:\.(?:0|[1-9][0-9]{0,3})){2}"
 URL = re.compile(rb"^distributionUrl=https\\://services\.gradle\.org/distributions/gradle-("
                  + VERSION.encode() + rb")-bin\.zip$", re.M)
+PLUGIN = re.compile(rb'^ +id\("org\.springframework\.boot"\) version "(' + VERSION.encode() + rb')"$', re.M)
+ACTION = re.compile(rb"^ +(?:- )?uses: (actions/[a-z0-9-]+)@([0-9a-f]{40}) # v(" + VERSION.encode() + rb")$", re.M)
 
 
-def versions(old, new):
-    # Java Properties의 이스케이프·중복 키·줄 연장은 허용하지 않는다.
-    match = URL.search(old)
-    target = URL.search(new)
-    if not match or not target or old.count(b"distributionUrl") != 1:
+def versions(old, new, pattern=URL):
+    match = pattern.search(old)
+    target = pattern.search(new)
+    if not match or not target or len(pattern.findall(old)) != 1:
         return None
-    rest = old[:match.start()] + old[match.end():]
-    if b"\\" in rest or b"\r" in rest or b"distributionSha256Sum" in rest:
-        return None
+    if pattern is URL:
+        # Java Properties의 이스케이프·중복 키·줄 연장은 허용하지 않는다.
+        rest = old[:match.start()] + old[match.end():]
+        if b"\\" in rest or b"\r" in rest or b"distributionSha256Sum" in rest or b"distributionUrl" in rest:
+            return None
     if old[:match.start(1)] + target[1] + old[match.end(1):] != new:
         return None
     before, after = match[1].decode(), target[1].decode()
@@ -49,11 +54,13 @@ def bot(user):
 
 
 def in_scope(pr):
+    branch = pr["head"]["ref"]
     return (pr["state"] == "open" and pr["draft"] is False and bot(pr["user"])
-            and pr["base"]["ref"] == "development" and pr["head"]["ref"].startswith(PREFIX)
+            and pr["base"]["ref"] == "development" and branch.startswith((PREFIX, BOOT, ACTIONS))
             and all(side["repo"] and side["repo"]["id"] == REPO_ID
                     and side["repo"]["full_name"] == REPO for side in (pr["base"], pr["head"]))
-            and pr["commits"] == pr["changed_files"] == 1 and pr["auto_merge"] is None
+            and pr["commits"] == 1 and (pr["changed_files"] == 1 or branch.startswith(ACTIONS))
+            and pr["auto_merge"] is None
             and all(label["name"].lower() != "do-not-merge" for label in pr["labels"]))
 
 
@@ -65,16 +72,24 @@ def signed(commit):
             and signature["verified"] is True and signature["reason"] == "valid")
 
 
-def only_wrapper(base, head):
+def modified_files(base, head):
     def files(tree):
         return {f["path"]: (f["type"], f["mode"], f["sha"])
                 for f in tree["tree"] if f["type"] != "tree"}
 
     if base["truncated"] is not False or head["truncated"] is not False:
-        return False
+        return {}
     a, b = files(base), files(head)
-    old, new = a.pop(FILE, ()), b.pop(FILE, ())
-    return a == b and old != new and old[:2] == new[:2] == ("blob", "100644")
+    if a.keys() != b.keys():
+        return {}
+    changes = {}
+    for path, old in a.items():
+        new = b[path]
+        if old != new:
+            if old[:2] != ("blob", "100644") or old[:2] != new[:2]:
+                return {}
+            changes[path] = old[2], new[2]
+    return changes
 
 
 class GradleRedirect(urllib.request.HTTPRedirectHandler):
@@ -127,7 +142,10 @@ REVIEWS = """query($n:Int!, $cursor:String) {
   repository(owner:"DodamDodam-Capstone", name:"backend") {
     pullRequest(number:$n) {
       headRefOid baseRefOid reviewDecision
-      latestOpinionatedReviews(first:100) { nodes { state } pageInfo { hasNextPage } }
+      latestOpinionatedReviews(first:100) {
+        nodes { state author { __typename } authorAssociation commit { oid } }
+        pageInfo { hasNextPage }
+      }
       reviewThreads(first:100, after:$cursor) {
         nodes { isResolved } pageInfo { hasNextPage endCursor }
       }
@@ -140,20 +158,59 @@ def get(path):
     return api(f"repos/{REPO}/{path}")
 
 
-def wrapper_change(base, head):
-    trees = [get(f"git/trees/{sha}?recursive=1") for sha in (base, head)]
-    if not only_wrapper(*trees):
+def action_versions(branch, files):
+    # checkout처럼 여러 워크플로에 쓰인 액션도 동일한 한 쌍의 핀만 바뀌어야 한다.
+    changes = set()
+    for path, (old, new) in files.items():
+        if not re.fullmatch(r"\.github/workflows/[\w-]+\.ya?ml", path):
+            return None
+        left, right = old.split(b"\n"), new.split(b"\n")
+        if len(left) != len(right):
+            return None
+        for a, b in zip(left, right):
+            if a == b:
+                continue
+            x, y = ACTION.fullmatch(a), ACTION.fullmatch(b)
+            if not x or not y or a[:x.start(2)] != b[:y.start(2)]:
+                return None
+            changes.add((x[1], x[2], y[2], x[3], y[3]))
+    if len(changes) != 1:
+        return None
+    action, old_sha, new_sha, before, after = (s.decode() for s in changes.pop())
+    x, y = [tuple(map(int, v.split("."))) for v in (before, after)]
+    if x[0] != y[0] or x >= y or old_sha == new_sha or branch != ACTIONS + action + "-" + after:
+        return None
+    for tag, sha in ((before, old_sha), (after, new_sha)):
+        if api(f"repos/{action}/commits/v{tag}")["sha"] != sha:
+            return None
+    return before, after
+
+
+def classify(branch, files):
+    if branch.startswith(ACTIONS):
+        return action_versions(branch, files)
+    prefix, path, pattern = ((PREFIX, FILE, URL) if branch.startswith(PREFIX)
+                             else (BOOT, "build.gradle.kts", PLUGIN))
+    if set(files) != {path}:
+        return None
+    change = versions(*files[path], pattern)
+    return change if change and branch == prefix + change[1] else None
+
+
+def candidate(pr):
+    trees = [get(f"git/trees/{pr[side]['sha']}?recursive=1") for side in ("base", "head")]
+    changes = modified_files(*trees)
+    if not changes or len(changes) != pr["changed_files"]:
         return None
 
-    def source(tree):
-        sha = next(f["sha"] for f in tree["tree"] if f["path"] == FILE)
+    def source(sha):
         blob = get(f"git/blobs/{sha}")
         raw = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
-        if blob["sha"] != sha or len(raw) != blob["size"] or len(raw) > 4096:
+        if blob["sha"] != sha or len(raw) != blob["size"] or len(raw) > 65536:
             raise ValueError("blob")
         return raw
 
-    return versions(*map(source, trees))
+    return classify(pr["head"]["ref"], {p: (source(a), source(b)) for p, (a, b) in changes.items()})
 
 
 def rules_ok():
@@ -170,7 +227,7 @@ def rules_ok():
             and {c["context"] for c in checks["required_status_checks"]} == {job for _, job in WORKFLOWS.values()}
             and all(c.get("integration_id") is None for c in checks["required_status_checks"])
             and any(t["reviewer"] == {"type": "Team", "id": 19194935} and t["minimum_approvals"] == 1
-                    and "/gradle*" in t["file_patterns"] for t in teams))
+                    and {"/gradle*", "/*.gradle.kts", "/.github/**"} <= set(t["file_patterns"]) for t in teams))
 
 
 def review_status(pr):
@@ -192,7 +249,14 @@ def review_status(pr):
         if any(t["isResolved"] is not True for t in threads["nodes"]):
             return "UNRESOLVED"
         if not threads["pageInfo"]["hasNextPage"]:
-            return current["reviewDecision"]
+            # ruleset만 적용된 저장소에서는 reviewDecision이 null일 수 있다.
+            if current["reviewDecision"] not in (None, "APPROVED"):
+                return "REVIEW_REQUIRED"
+            if any(r["state"] == "APPROVED" and r["author"] and r["author"]["__typename"] == "User"
+                   and r["authorAssociation"] in ("MEMBER", "OWNER", "COLLABORATOR")
+                   and r["commit"] and r["commit"]["oid"] == pr["head"]["sha"] for r in reviews["nodes"]):
+                return "APPROVED"
+            return "REVIEW_REQUIRED"
         cursor = threads["pageInfo"]["endCursor"]
         if not cursor:
             raise ValueError("cursor")
@@ -231,8 +295,12 @@ def evidence(run, pr):
         return None
     if name != "backend-quality":
         return True
+    if "Gradle checks" not in passed:
+        return None
+    if not pr["head"]["ref"].startswith(PREFIX):
+        return True
     hashes = [s.split()[-1] for s in passed if re.fullmatch("Gradle SHA-256 [0-9a-f]{64}", s)]
-    return hashes[0] if "Gradle checks" in passed and len(hashes) == 1 else None
+    return hashes[0] if len(hashes) == 1 else None
 
 
 def checks(pr, trigger, notes):
@@ -261,7 +329,7 @@ def checks(pr, trigger, notes):
     return digest, attempts
 
 
-def inspect_pr(number, trigger, notes):
+def inspect_pr(number, trigger, notes, *, merge=False):
     pr = get(f"pulls/{number}")
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     notes.append(f"[#{number}](https://github.com/{REPO}/pull/{number}) head={head} base={base}")
@@ -269,6 +337,9 @@ def inspect_pr(number, trigger, notes):
         return "MANUAL", "scope"
     if trigger and not matches(trigger, pr):
         return "WAIT", "stale-event"
+    # 예약 실행은 차단된 PR의 모든 파일과 검사 기록을 매번 내려받지 않는다.
+    if merge and pr["mergeable_state"] != "clean":
+        return "WAIT", "branch-protection"
     commit = get(f"commits/{head}")
     if commit["sha"] != head or not signed(commit):
         return "MANUAL", "origin"
@@ -278,8 +349,8 @@ def inspect_pr(number, trigger, notes):
     parents = get(f"git/commits/{pr['merge_commit_sha']}")["parents"]
     if [p["sha"] for p in parents] != [base, head]:
         return "WAIT", "merge-parents"
-    change = wrapper_change(base, head)
-    if not change or pr["head"]["ref"] != PREFIX + change[1]:
+    change = candidate(pr)
+    if not change:
         return "MANUAL", "diff"
     notes.append(f"CANDIDATE {change[0]} → {change[1]}")
     if not rules_ok():
@@ -290,19 +361,26 @@ def inspect_pr(number, trigger, notes):
     review = review_status(pr)
     if review in ("CHANGES_REQUESTED", "UNRESOLVED", "INCOMPLETE"):
         return "MANUAL", review
-    if verify_zip(change[1]) != verified[0]:
-        return "MANUAL", "checksum"
     if review != "APPROVED" or pr["mergeable_state"] != "clean":
         return "WAIT", "review-or-branch-protection"
+    if pr["head"]["ref"].startswith(PREFIX) and verify_zip(change[1]) != verified[0]:
+        return "MANUAL", "checksum"
     # ZIP을 받는 동안 같은 커밋의 CI 재시도나 리뷰 변경이 발생할 수 있다.
     if checks(pr, trigger, []) != verified or review_status(pr) != review or not rules_ok():
         return "WAIT", "changed-evidence"
     current = get(f"pulls/{number}")
-    if (not in_scope(current) or current["mergeable"] is not True
+    if (not in_scope(current) or current["mergeable"] is not True or current["head"]["ref"] != pr["head"]["ref"]
             or current["head"]["sha"] != head or current["base"]["sha"] != base
-            or current["merge_commit_sha"] != pr["merge_commit_sha"] or current["mergeable_state"] != "clean"):
+            or current["merge_commit_sha"] != pr["merge_commit_sha"] or current["mergeable_state"] != "clean"
+            or get("git/ref/heads/development")["object"]["sha"] != base):
         return "WAIT", "changed"
-    return "ELIGIBLE", "observe-only"
+    if not merge:
+        return "ELIGIBLE", "observe-only"
+    # 승인 전 예약을 남기지 않고 검사한 head에만 서버의 보호 규칙을 적용한다.
+    result = api(f"repos/{REPO}/pulls/{number}/merge", {"sha": head, "merge_method": "squash"}, method="PUT")
+    if result["merged"] is not True:
+        raise ValueError("merge")
+    return "MERGED", result["sha"]
 
 
 def prepare(pr):
@@ -343,21 +421,42 @@ def observe(event, notes):
     return inspect_pr(number, run, notes)
 
 
+def scheduled(event, notes):
+    if (os.environ["GITHUB_EVENT_NAME"] != "schedule" or os.environ["GITHUB_REF"] != "refs/heads/main"
+            or event["repository"]["id"] != REPO_ID or event["repository"]["full_name"] != REPO):
+        return "MANUAL", "untrusted-event"
+    pulls = api(f"repos/{REPO}/pulls?state=open&base=development&per_page=100", paginate=True)
+    for pr in pulls:
+        if not bot(pr["user"]) or not pr["head"]["ref"].startswith((PREFIX, BOOT, ACTIONS)):
+            continue
+        verdict, reason = inspect_pr(pr["number"], None, notes, merge=True)
+        # 첫 병합으로 development가 바뀌면 다른 PR의 검증 기준도 달라진다.
+        if verdict == "MERGED":
+            return verdict, reason
+        notes.append(f"**{verdict}** · {reason}")
+    return "WAIT", "no-eligible-pr"
+
+
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     if sys.argv[1:] == ["prepare"]:
         prepare(event["pull_request"])
-    elif sys.argv[1:] == ["observe"]:
-        notes = [f"observe v1 · {datetime.now(timezone.utc).isoformat()}"]
+    elif sys.argv[1:] in (["observe"], ["merge"]):
+        notes = [f"{sys.argv[1]} · {datetime.now(timezone.utc).isoformat()}"]
+        failed = False
         try:
-            verdict, reason = observe(event, notes)
+            evaluate = scheduled if sys.argv[1] == "merge" else observe
+            verdict, reason = evaluate(event, notes)
         except (KeyError, ValueError, TypeError, RuntimeError, OSError, subprocess.SubprocessError) as error:
             # API 오류 본문이나 서명 정보를 요약에 노출하지 않는다.
-            verdict, reason = "MANUAL", f"verification-error ({type(error).__name__})"
+            failed = True
+            verdict, reason = "MANUAL", f"error ({type(error).__name__})"
         notes.append(f"**{verdict}** · {reason}")
         print("\n".join(notes))
         if "GITHUB_STEP_SUMMARY" in os.environ:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
                 print("\n\n".join(notes), file=summary)
+        if failed:
+            raise SystemExit(1)
     else:
-        raise SystemExit("expected prepare or observe")
+        raise SystemExit("expected prepare, observe or merge")

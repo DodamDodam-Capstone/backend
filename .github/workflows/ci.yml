@@ -29,7 +29,7 @@ jobs:
         run: python3 .github/scripts/check_agent_policy.py
       - name: CI contract regression checks
         run: python3 .github/scripts/test_ci_contract.py
-      - name: Dependabot observe regression checks
+      - name: Dependabot merge policy regression checks
         run: python3 .github/scripts/test_dependabot_merge.py
       - name: Release and PR contract regression checks
         run: python3 .github/scripts/test_release.py
