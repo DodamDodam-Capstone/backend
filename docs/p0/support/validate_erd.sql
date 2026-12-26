@@ -57,7 +57,9 @@ INSERT INTO auth_identities(id,account_id,provider,issuer,subject)
 INSERT INTO children(id,account_id,name,nickname,birth_date,gender,character_id)
   VALUES (pg_temp.uid(11),pg_temp.uid(1),'도담','도담이','2020-01-01','MALE','dodam'),
          (pg_temp.uid(12),pg_temp.uid(2),'다솜','다솜이','2021-01-01','FEMALE','dodam');
-SELECT pg_temp.expect_true((SELECT count(*)=2 AND bool_and(personalization_document IS NULL) FROM children), 'new children document starts NULL');
+-- 기존 데이터는 유지하고 이번 검증에서 생성한 아이만 집계한다.
+SELECT pg_temp.expect_true((SELECT count(*)=2 AND bool_and(personalization_document IS NULL)
+  FROM children WHERE id IN (pg_temp.uid(11),pg_temp.uid(12))), 'new children document starts NULL');
 -- 가상 문서의 전체 문자열 저장과 명시적 SQL NULL 허용을 실제 DB에서 확인한다.
 UPDATE children SET personalization_document=repeat('[synthetic] 별 관찰 ',200) WHERE id=pg_temp.uid(11);
 SELECT pg_temp.expect_true((SELECT personalization_document=repeat('[synthetic] 별 관찰 ',200) FROM children WHERE id=pg_temp.uid(11)), 'personalization document text round trip');
@@ -383,7 +385,9 @@ SELECT pg_temp.expect_reject($s$INSERT INTO SPRING_SESSION SELECT pg_temp.uid(83
 SELECT pg_temp.expect_reject($s$UPDATE SPRING_SESSION SET EXPIRY_TIME=NULL$s$,'23502','native expiry remains not null');
 DELETE FROM SPRING_SESSION WHERE PRIMARY_ID=pg_temp.uid(81)::text;
 SELECT pg_temp.expect_true((SELECT count(*)=0 FROM SPRING_SESSION_ATTRIBUTES), 'framework attribute cascade only');
-SELECT pg_temp.expect_true((SELECT count(*)=2 FROM accounts), 'framework delete leaves business accounts');
+-- framework 삭제가 이번 검증 계정을 보존하는지 기존 계정 수와 독립적으로 확인한다.
+SELECT pg_temp.expect_true((SELECT count(*)=2 FROM accounts
+  WHERE id IN (pg_temp.uid(1),pg_temp.uid(2))), 'framework delete leaves business accounts');
 
 -- 같은 DB 기한을 가진 구·신규 발급분에서 §9.2의 공개 만료 시각이 각각 복원되는지 확인한다.
 INSERT INTO email_verifications(id,email,purpose,eligible,code_hash,created_at,expires_at,verified_at,token_hash,token_expires_at)

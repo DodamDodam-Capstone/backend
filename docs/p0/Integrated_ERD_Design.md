@@ -1066,7 +1066,7 @@ UUID는 앱 생성하므로 확장이나 DB UUID DEFAULT를 추가하지 않는�
 
 ### 12.2 전체 DDL
 
-빈 검증 스키마에는 아래 블록을 한 번 실행한다. §3.5 사전과 §14.5 JSON처럼 토큰 정밀도 열을 포함한다. 기존 115컬럼 문서 스키마에서 §9.2를 검증할 때는 [Flyway V9](../../src/main/resources/db/migration/V9__track_published_token_expiry_precision.sql)를 한 번 적용한 뒤 §12.3의 검증 SQL을 실행한다. Spring Session 부분은 §6의 4.1.1 공식 스키마와 대조했지만 프로젝트 채택 버전 확인이 선행되어야 한다. `CREATE TABLE IF NOT EXISTS`로 기존 스키마 차이를 숨기지 않는다.
+빈 검증 스키마에는 아래 블록을 한 번 실행한다. §3.5 사전과 §14.5 JSON처럼 토큰 정밀도 열을 포함한다. 기존 115컬럼 문서 스키마에서 현행 §12.3 검증 SQL을 실행하려면 [Flyway V9](../../src/main/resources/db/migration/V9__track_published_token_expiry_precision.sql)와 [Flyway V10](../../src/main/resources/db/migration/V10__add_personalization_document.sql)을 순서대로 한 번씩 적용하여 117컬럼으로 만든다. V9까지만 적용한 116컬럼 스키마에서 §9.2를 검증할 때는 [V9 당시 검증 SQL](https://github.com/DodamDodam-Capstone/backend/blob/4ff8ac0/docs/p0/support/validate_erd.sql)을 사용한다. Spring Session 부분은 §6의 4.1.1 공식 스키마와 대조했지만 프로젝트 채택 버전 확인이 선행되어야 한다. `CREATE TABLE IF NOT EXISTS`로 기존 스키마 차이를 숨기지 않는다.
 
 <!-- integrated-ddl:start -->
 ```sql

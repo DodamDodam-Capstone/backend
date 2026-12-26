@@ -199,7 +199,8 @@ class ChildRepositoryTests {
                         SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint
                         WHERE conrelid = 'children'::regclass ORDER BY conname
                         """);
-                var flyway = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).load();
+                // 후속 migration 추가와 무관하게 V9 → V10 구간만 검증한다.
+                var flyway = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema).target("10").load();
                 assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
                 flyway.validate();
                 assertThat(flyway.info().current().getVersion().toString()).isEqualTo("10");
