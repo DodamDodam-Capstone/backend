@@ -18,6 +18,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -67,7 +68,8 @@ class ChildRegistrationContractTests {
     @Autowired private MockMvc mockMvc;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JdbcIndexedSessionRepository sessions;
-    @Autowired private CookieSerializer cookieSerializer;
+    // 자동 설정의 세션 쿠키 직렬화기를 이름으로 명시한다.
+    @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookieSerializer;
 
     @BeforeEach
     void clearDatabase() {
@@ -143,6 +145,10 @@ class ChildRegistrationContractTests {
         assertThat(child).containsOnlyKeys("childId", "name", "nickname", "birthDate", "gender", "interests",
                 "characterId", "createdAt");
         var childId = UUID.fromString((String) child.get("childId"));
+        // 공개 프로필 응답은 개인화 문서 필드를 추가하지 않고 신규 아이 문서는 미생성으로 둔다.
+        assertThat(response.getContentAsString()).doesNotContain("personalizationDocument", "personalization_document");
+        assertThat(jdbc.queryForObject("SELECT personalization_document FROM children WHERE id = ?", String.class, childId))
+                .isNull();
         assertThat(response.getHeader("Location")).isEqualTo(PATH + "/" + childId);
         assertThat(jdbc.queryForObject("SELECT account_id FROM children WHERE id = ?", UUID.class, childId))
                 .isEqualTo(current.accountId());

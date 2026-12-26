@@ -70,6 +70,7 @@ def allow_email_expiry_fraction(name, historical):
 
 
 def db_tables_from_markdown(content):
+    """현행 사전의 전체 구조와 내부 개인화 문서의 저장 계약을 검사한다."""
     tables = {}
     for heading in re.finditer(r'^### ([3-6])\.\d+ ([A-Za-z_]+)\s*$', content, re.M):
         table = heading[2]
@@ -85,10 +86,17 @@ def db_tables_from_markdown(content):
                              'defaultOrCreationRule': default, 'keyAndMeaning': note}
         owner = 'Part 1' if heading[1] in ('3', '4') else ('Part 2' if heading[1] == '5' else 'Spring Session / Part 1 운영')
         tables[table] = {'table': table, 'owner': owner, 'columns': columns}
-    assert len(tables) == 13 and sum(len(t['columns']) for t in tables.values()) == 116
+    assert len(tables) == 13 and sum(len(t['columns']) for t in tables.values()) == 117, 'Expected 13 tables / 117 columns'
     assert {'service_date', 'scheduled_end_at', 'end_requested_at', 'end_reason'} <= tables['conversations']['columns'].keys()
     assert 'nickname' in tables['children']['columns']
     assert 'topic_suggestions' not in tables['conversation_turns']['columns']
+    # 전체 개수만 맞춘 잘못된 컬럼 대체도 타입·NULL·기본값 검사로 거부한다.
+    children = tables['children']['columns']
+    assert len(children) == 10 and 'personalization_document' in children, 'Expected children.personalization_document'
+    document = children['personalization_document']
+    assert document['postgresType'].lower() == 'text', 'personalization_document must be TEXT'
+    assert document['nullable'], 'personalization_document must allow NULL'
+    assert document['defaultOrCreationRule'] == '없음', 'personalization_document must have no DEFAULT'
     return tables
 
 
