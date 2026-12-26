@@ -1,6 +1,8 @@
 # DodamDodam 통합 ERD 설계서
 
-2026-10-03 · v3.1 P0 통합 설계 · 2026-11-21 SCRUM-82 토큰 만료 정밀도 반영
+2026-10-03 · v3.1 P0 통합 설계 · 2026-11-21 SCRUM-82 토큰 만료 정밀도 반영 · 2026-12-25 SCRUM-217 개인화 문서 저장 반영
+
+현재 스키마는 13테이블·117컬럼이며 children은 10컬럼이다. 관계도는 주요 컬럼과 관계를 요약하며, 전체 정의는 §3–6 사전·§12.2 DDL·§14 JSON을 따른다.
 
 이 문서는 두 파트의 제공 설계에 사용자 확정 결정을 반영한 최종 데이터 사전이다. **운영에 적용된 migration은 아니다.** 수동·자정 종료·당일 새 대화·기존 연결의 종료 복구·이메일 PIN 재설정·주제추천 제외를 API와 같은 기준으로 명시한다. 원문 기록, 사용자 확정 정책, 정책을 구현하기 위한 기술 설계, AI 응답 대기와 운영 연기를 구분한다. API 계약은 [통합 API 명세](Integrated_API_Spec.md), 담당별 작업과 남은 외부 확인은 FE·BE 인계서(별도 전달)를 따른다. 확정 근거는 [결정 기록](Decision_Record.md)이며 현재 DDL의 검증 범위와 결과는 §12.3에 기록한다.
 
@@ -378,12 +380,17 @@ DB는 아이당 ACTIVE/CLOSING 합계 최대1개, 대화당 PROCESSING 최대1�
 | interests | text[] | NN | '{}' | 순서를 보존하는 자유 입력 목록 |
 | character_id | varchar(64) | NN | 없음 | 허용 카탈로그의 ASCII ID |
 | created_at | timestamptz | NN | CURRENT_TIMESTAMP | Part 2 홈 joinedAt 기준 |
+| personalization_document | text | N | 없음 | 아이별 최신 개인화 문서 전체 문자열, 내부 AI 문맥용 |
 
 **제약·인덱스:** PK(id), UNIQUE(account_id). CHECK `char_length(name) BETWEEN 1 AND 5 AND name=btrim(name)`, `char_length(nickname) BETWEEN 1 AND 20 AND nickname=btrim(nickname)`, `gender IN ('MALE','FEMALE')`, `cardinality(interests) BETWEEN 0 AND 10`, 1차원·NULL 원소 없음(§12 DDL의 CASE 보호), `character_id ~ '^[A-Za-z0-9_-]{1,64}$'`.
 
 이름·성별·관심사·캐릭터 ID 제한은 **사용자 확정 D-06**, 이름과 애칭의 분리·별도 입력/저장은 **사용자 확정 F-06**이다. 신규 nickname은 필수이며 trim 후 1–20 Unicode 코드포인트는 통합 기술 기준이다. null/빈 문자열을 거부하고 유일성·실명 인증은 추가하지 않는다. 서비스는 Unicode 입력을 trim한 뒤 코드포인트로 검사하며 DB의 btrim 검사만으로 모든 Unicode 공백 정규화가 보장된다고 보지 않는다. ChildView/CreateChildRequest/Home.child/내부 ChildContext에 nickname을 포함한다. 아이 화면·서버 Home.greeting·FE 고정 첫 인사는 nickname을 사용한다. AI에는 nickname을 호칭으로 매핑하며 실명 name을 자동 전송하지 않는다. 실제 AI 필드명은 D13 대기다. 관심사는 각 trim 후 1–30 코드포인트, 동일값 중복 거부·순서 보존을 서비스에서 검사한다. 다차원 배열에는 array_position을 호출하지 않도록 CASE로 분기해 CHECK 위반으로 거부하며 빈 배열은 허용한다. birth_date 미래 여부는 동적 CHECK가 아닌 서비스 검사이며 최저 연령을 만들지 않는다. 실제 캐릭터 카탈로그·기본값·폐기 ID 처리는 미정. Home은 children와 대화 행에서 아이 최소 프로필·인사·joinedAt/daysTogether·메뉴 및 당일 이용 가능 대화 ID를 읽으며 전용 테이블이 없다. 밤에도 Home은 읽을 수 있지만 TALK는 비활성이고 CLOSING ID를 activeConversationId에 반환하지 않는다. 시간 안의 CLOSING은 activeConversationId=null, canEnter=false/reason=CONVERSATION_CLOSING이고 시간 밖은 OUTSIDE_SERVICE_HOURS가 우선이다. ENDED 존재만으로 새 진입을 막지 않는다. 관심사 M:N 테이블·캐릭터 테이블은 현재 추가하지 않는다. 기존 긴 이름·UNSPECIFIED 등의 데이터 존재를 검증하지 않았으며, 이관 시 임의 절단·성별 지정 금지. Part 2는 이 행에서 ChildContext를 읽고 대화 행에 아이 정보를 복제하지 않는다.
 
-**근거:** P1-ERD §6·§8.3; P1-F §7; P0 §파트 간 데이터·의존성 계약.
+[V10 migration](../../src/main/resources/db/migration/V10__add_personalization_document.sql) 적용 후 기존 아이와 신규 아이 모두 문서 미생성 상태는 SQL NULL이다. 빈 문자열로 대체하거나 backfill하지 않는다. 별도 테이블·FK·인덱스·버전/수정 시각 컬럼 없이 기존 children.id PK로 조회·교체하며 기존 프로필·PK/FK/UNIQUE/CHECK를 유지한다.
+
+요청 당시 문서와 DB 현재 값이 NULL을 포함해 같을 때만 전체 문서를 원자적으로 교체하고 충돌 시 현재 최신 값을 유지한다. 문서는 내부 전용이며 공개 ChildView·Home·기존 ChildContext에 포함하지 않는다. [ChildRepository](../../src/main/java/com/dodamdodam/backend/child/infrastructure/ChildRepository.java)의 사용 계약·트랜잭션 경계와 후속 AI 연동 책임은 [인계서 §14](../CONVERSATION_HANDOFF.md#14-scrum-217-개인화-문서-저장-기반)를 따른다.
+
+**근거:** P1-ERD §6·§8.3; P1-F §7; P0 §파트 간 데이터·의존성 계약; SCRUM-217(2026-12-23 BE–AI API 계약서 및 개인화 문서 저장 ERD 변경 설계서 기준).
 
 ### 3.4 guardian_pins
 
@@ -1004,7 +1011,7 @@ COMMIT;
 | 세션·정리 | framework 저장 실패 대 업무 커밋·고정 버전 무상한 설정·긴 이메일 principal 색인·FK 참조 정리 순서·활성 제한/유효 토큰 유지 |
 | 조회 | ENDED-only·페이지 전부 읽기·sequence 공백·필드별 visibility·금지 원문 검색 제외·한글/영문/와일드카드 문자 검색 |
 
-v1.1의 PostgreSQL 18.4 검사 108건과 v1.2의 문서/도식 검증은 **이전 110컬럼 설계의 이력**이다. v2.0의 112컬럼/150건 검사도 이전 이력이며 현재 116컬럼 DDL은 변경됐으므로 이전 PASS를 승계하지 않는다. 최종 DDL의 별도 검증 결과는 §12.3에 기록한다. 실제 애플리케이션 트랜잭션·두 인스턴스 경합·framework 인증 동작·기존 데이터 migration·부하·파일 삭제는 문서만으로 검증되지 않는다.
+v1.1의 PostgreSQL 18.4 검사 108건과 v1.2의 문서/도식 검증은 **이전 110컬럼 설계의 이력**이다. v2.0의 112컬럼/150건 검사도 이전 이력이며 현재 117컬럼 DDL은 변경됐으므로 이전 PASS를 승계하지 않는다. 최종 DDL의 별도 검증 결과는 §12.3에 기록한다. 실제 애플리케이션 트랜잭션·두 인스턴스 경합·framework 인증 동작·기존 데이터 migration·부하·파일 삭제는 문서만으로 검증되지 않는다.
 
 **근거:** P1-ERD §2·§5·§8.1–8.2·§10; P1-F §11·§13·§15; P2-ERD §4–6; P2-API §9. 실제 migration은 대상 schema/데이터 조사 후 작성한다.
 
@@ -1036,7 +1043,7 @@ v1.1의 PostgreSQL 18.4 검사 108건과 v1.2의 문서/도식 검증은 **이�
 
 ### 12.1 적용 경계와 DB가 보장하지 않는 조건
 
-§12.2는 13개 테이블·116개 컬럼을 빈 스키마에 생성하는 **검토용 전체 DDL**이다. 사용자 확정 동작을 반영했으며 운영 migration 적용은 별도다. v2.0의 112컬럼에 children.nickname과 conversations.end_requested_at/end_reason을 추가했다. CLOSING을 명시 상태로 추가하고 일별 UNIQUE를 제거했으며 미종료 부분 UNIQUE를 ACTIVE/CLOSING으로 확장했다. 동의·별도 PIN proof·종료 요청용 신규 테이블은 추가하지 않는다.
+§12.2는 13개 테이블·117개 컬럼을 빈 스키마에 생성하는 **검토용 전체 DDL**이다. 사용자 확정 동작을 반영했으며 운영 migration 적용은 별도다. v2.0의 112컬럼에 children.nickname과 conversations.end_requested_at/end_reason을 추가했고, 이후 SCRUM-82의 토큰 정밀도 컬럼과 SCRUM-217의 개인화 문서 컬럼을 반영했다. CLOSING을 명시 상태로 추가하고 일별 UNIQUE를 제거했으며 미종료 부분 UNIQUE를 ACTIVE/CLOSING으로 확장했다. 동의·별도 PIN proof·종료 요청용 신규 테이블은 추가하지 않는다.
 
 UUID는 앱 생성하므로 확장이나 DB UUID DEFAULT를 추가하지 않는다. 미확정 AI TTL·요약/발화 timeout·음성 크기·문자열 길이를 DDL에 추정값으로 넣지 않는다. timestamp DEFAULT는 편의값이며 판정용 created_at/ended_at/completed_at과 deadline은 필요한 잠금 후 얻은 DB 시각으로 명시한다. `CURRENT_TIMESTAMP`의 트랜잭션 시작 시각을 잠금 대기 뒤의 새 판정 시각으로 착각하지 않는다.
 
@@ -1101,6 +1108,7 @@ CREATE TABLE children (
     interests text[] NOT NULL DEFAULT '{}'::text[],
     character_id varchar(64) NOT NULL,
     created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    personalization_document text,
     CONSTRAINT ck_child_name CHECK (char_length(name) BETWEEN 1 AND 5 AND name=btrim(name)),
     CONSTRAINT ck_child_nickname CHECK (char_length(nickname) BETWEEN 1 AND 20 AND nickname=btrim(nickname)),
     CONSTRAINT ck_child_gender CHECK (gender IN ('MALE','FEMALE')),
@@ -1417,9 +1425,11 @@ CREATE TABLE SPRING_SESSION_ATTRIBUTES (
 
 ### 12.3 최종 DDL의 실제 검증 결과
 
-**현재 검증 (2026-11-21)** · PostgreSQL 18.6에서 빈 스키마에 §12.2를 적용한 경우와, 기존 115컬럼 문서 스키마에 실제 V9를 적용한 경우 모두 [검증 SQL](support/validate_erd.sql) 187/187건이 통과했다(정상·구조 55건, 기대 오류 132건). 같은 DB 기한을 가진 두 토큰에서 구버전의 초 단위 기한과 신규 발급분의 마이크로초 기한을 확인한다. 현재 §12.2 SQL 블록의 끝 개행을 제외한 SHA256은 `256a7c700c7298891463958279c826f2b27ed700f599d797348ae4d9a5b4d50f`이다.
+**SCRUM-217 현행 DDL 검증 (2026-12-25)** · PostgreSQL 18.6 임시 컨테이너에서 현행 §12.2와 [검증 SQL](support/validate_erd.sql) 193/193건이 통과했다(정상·구조 61건, 기대 오류 132건). 검증 범위는 기존 187건과 개인화 문서의 TEXT·NULL 허용·DEFAULT 없음·신규 초기값·전체 문자열 저장·SQL NULL 허용 6건이다. 과거 116컬럼 DDL+당시 SQL 187건, 기존 v3.1 115컬럼 DDL+당시 SQL 184건도 별도 트랜잭션에서 통과했다. 기존 아이가 있는 116컬럼 스키마에 V10을 적용한 경우에도 프로필·NULL 초기값과 현행 193건을 확인했다. 컬럼 누락·잘못된 타입·NOT NULL·추가 DEFAULT 변형 4건은 각각 거부됐다.
 
-저장소 루트에서 `ERD_TEST_DB`를 빈 PostgreSQL 검증 DB 이름으로 지정하고 실행한다. 스키마 생성부터 검사까지 같은 연결에서 실행한 뒤 롤백한다.
+**이전 검증 (2026-11-21)** · PostgreSQL 18.6에서 당시 빈 스키마에 §12.2를 적용한 경우와, 기존 115컬럼 문서 스키마에 실제 V9를 적용한 경우 모두 [당시 검증 SQL](https://github.com/DodamDodam-Capstone/backend/blob/4ff8ac0/docs/p0/support/validate_erd.sql) 187/187건이 통과했다(정상·구조 55건, 기대 오류 132건). 같은 DB 기한을 가진 두 토큰에서 구버전의 초 단위 기한과 신규 발급분의 마이크로초 기한을 확인한다. 당시 §12.2 SQL 블록의 끝 개행을 제외한 SHA256은 `256a7c700c7298891463958279c826f2b27ed700f599d797348ae4d9a5b4d50f`이다.
+
+아래 명령은 현행 117컬럼 검증용이다. 과거 116컬럼·187건은 [당시 DDL과 검증 SQL을 함께 보존한 커밋](https://github.com/DodamDodam-Capstone/backend/tree/4ff8ac0/docs/p0)에서 같은 절차로 재현한다. 서로 다른 버전의 DDL과 검사기를 혼용하지 않는다. 저장소 루트에서 `ERD_TEST_DB`를 빈 PostgreSQL 검증 DB 이름으로 지정하고 실행한다. 스키마 생성부터 검사까지 같은 연결에서 실행한 뒤 롤백한다.
 
 ```sh
 awk '/^<!-- integrated-ddl:start -->$/{ddl=1;next} /^<!-- integrated-ddl:end -->$/{ddl=0} ddl && !/^`/' docs/p0/Integrated_ERD_Design.md |
@@ -1473,6 +1483,8 @@ awk '/^<!-- integrated-ddl:start -->$/{ddl=1;next} /^<!-- integrated-ddl:end -->
 ### 13.2 children → ChildView
 
 DB에서 account_id는 소유권 판단에 쓰지만 ChildView에는 넣지 않는다. name은 보호자용 이름, nickname은 별도 필수 애칭이다. nickname을 ChildView·CreateChildRequest·Home.child·ChildContext에 그대로 매핑하고 인사/AI 호칭에 사용한다. AI의 실명 name 자동 전송은 금지하며 wire 필드명은 D13에서 확인한다. `id → childId`, `birth_date → birthDate`, `character_id → characterId`, `created_at → createdAt`이며 나머지 공개 필드는 같은 의미로 옮긴다. DB 예시의 created_at `05:00Z`와 DTO의 `14:00+09:00`은 같은 순간이다.
+
+`personalization_document`는 내부 전용이며 아래 공개 프로필용 SELECT 투영과 ChildView·Home 응답에 포함하지 않는다. 내부 반환 타입과 NULL·교체 계약은 [인계서 §14](../CONVERSATION_HANDOFF.md#14-scrum-217-개인화-문서-저장-기반)를 따른다.
 
 DB 선택 결과:
 
@@ -1608,7 +1620,7 @@ DB 선택 결과:
 <a id="integrated-db-schema-json"></a>
 ## 14. 전체 테이블 스키마의 JSON 사전
 
-13개 테이블·116개 컬럼을 §3\~6 컬럼 사전과 동일한 JSON 메타데이터로 표현한다. `nullable=true`는 SQL NULL 허용이다. `defaultOrCreationRule`은 실제 DEFAULT 또는 애플리케이션 생성 규칙을 원문대로 구분한 설명이고, 모든 값을 SQL DEFAULT로 선언한다는 뜻이 아니다. PK/FK/UNIQUE/CHECK/index·다중 행 제약의 정확한 구현은 §7·§12.2 DDL을 함께 적용한다. 이 JSON은 API body나 DB에 저장할 JSONB 객체가 아니다.
+13개 테이블·117개 컬럼을 §3\~6 컬럼 사전과 동일한 JSON 메타데이터로 표현한다. `nullable=true`는 SQL NULL 허용이다. `defaultOrCreationRule`은 실제 DEFAULT 또는 애플리케이션 생성 규칙을 원문대로 구분한 설명이고, 모든 값을 SQL DEFAULT로 선언한다는 뜻이 아니다. PK/FK/UNIQUE/CHECK/index·다중 행 제약의 정확한 구현은 §7·§12.2 DDL을 함께 적용한다. 이 JSON은 API body나 DB에 저장할 JSONB 객체가 아니다.
 
 ### 14.1 accounts
 
@@ -1767,6 +1779,12 @@ DB 선택 결과:
       "nullable": false,
       "defaultOrCreationRule": "CURRENT_TIMESTAMP",
       "keyAndMeaning": "Part 2 홈 joinedAt 기준"
+    },
+    "personalization_document": {
+      "postgresType": "text",
+      "nullable": true,
+      "defaultOrCreationRule": "없음",
+      "keyAndMeaning": "아이별 최신 개인화 문서 전체 문자열, 내부 AI 문맥용"
     }
   }
 }

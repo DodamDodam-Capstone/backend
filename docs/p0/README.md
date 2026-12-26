@@ -14,7 +14,7 @@
 
 요구사항은 담당 범위와 인수 기준, 결정 기록은 정책 근거, 기능별 API·스키마와 ERD는 상세 계약을 관리합니다. 중복된 상세 설명은 해당 기준 문서의 링크로 연결합니다.
 
-API는 24개 경로·26개 operation·61개 schema, ERD는 13개 테이블·116개 컬럼입니다. API 담당은 각 operation의 `x-owner`와 명세에 표시합니다. D13/D14 AI 실제 wire·필드별 허용·음성 수치 및 D17 운영값은 아직 외부 확정 대기입니다.
+API는 24개 경로·26개 operation·61개 schema를 유지합니다. 현재 ERD는 SCRUM-217의 `children.personalization_document TEXT NULL`을 반영한 13개 테이블·117개 컬럼입니다(2026-12-25). 공개 API/OpenAPI 계약은 변경하지 않았으며 이전 116컬럼 검증은 당시 이력으로 보존합니다. API 담당은 각 operation의 `x-owner`와 명세에 표시합니다. SCRUM-217의 내부 저장 기반 사용법과 SCRUM-87·107의 후속 책임은 [대화 인계서 §14](../CONVERSATION_HANDOFF.md#14-scrum-217-개인화-문서-저장-기반)를 따릅니다. D13/D14 전체 확정 상태나 D17 운영값을 이번 저장 기반 구현으로 완료 처리하지 않습니다.
 
 GitHub에서는 각 문서의 Mermaid 또는 SVG를 확인합니다. 통합 HTML 사본은 별도로 관리하지 않습니다. Mermaid 원문 32개와 렌더된 SVG의 연결은 manifest로 검증합니다. 아래 도식은 별도 FE 전달서에서 공통 참고 도식만 옮긴 것입니다.
 
@@ -30,9 +30,9 @@ GitHub에서는 각 문서의 Mermaid 또는 SVG를 확인합니다. 통합 HTML
 python docs/p0/support/validate_contract.py
 ```
 
-이 검사는 OpenAPI 구조·예시·거부 사례·업무 의미·DB JSON/DTO 대응·문서 링크·32개 Mermaid 원문 해시와 SVG XML을 검증합니다. 실제 HTTP 서버, 브라우저, AI 연동 또는 SVG 재렌더를 실행하지 않습니다. 원문은 배포하지 않으므로 원문 SHA 및 원문 schema 대조는 미실행으로 표시합니다. 원문을 별도로 보유한 경우 `docs/p0/sources/` 아래 원래 파일명으로 두어 비교할 수 있으나 원문을 커밋하지 않습니다. 과거 v2 비교 역시 해당 자료가 없으면 수행되지 않습니다.
+이 검사는 OpenAPI 구조·예시·거부 사례·업무 의미·DB JSON/DTO 대응·문서 링크·32개 Mermaid 원문 해시와 SVG XML을 검증합니다. SCRUM-217의 13테이블·117컬럼과 개인화 문서의 TEXT·NULL 허용·DEFAULT 없음도 검사합니다. 공개 API만 확인하는 `python docs/p0/support/validate_contract.py --api-only`는 DB·문서 전체 검증을 대체하지 않습니다. 실제 HTTP 서버, 브라우저, AI 연동 또는 SVG 재렌더를 실행하지 않습니다. 원문은 배포하지 않으므로 원문 SHA 및 원문 schema 대조는 미실행으로 표시합니다. 원문을 별도로 보유한 경우 `docs/p0/sources/` 아래 원래 파일명으로 두어 비교할 수 있으나 원문을 커밋하지 않습니다. 과거 v2 비교 역시 해당 자료가 없으면 수행되지 않습니다.
 
-빈 PostgreSQL 검증 DB에서 [ERD §12.3의 명령](Integrated_ERD_Design.md#123-최종-ddl의-실제-검증-결과)으로 §12.2 DDL과 [검증 SQL](support/validate_erd.sql)을 실행합니다. SCRUM-82를 반영한 187건과 이전 115컬럼 설계의 184건 검증 기록은 같은 절에서 확인할 수 있습니다.
+빈 PostgreSQL 검증 DB에서 [ERD §12.3 명령](Integrated_ERD_Design.md#123-최종-ddl의-실제-검증-결과)으로 현재 DDL과 [검증 SQL](support/validate_erd.sql)을 함께 실행합니다. 현행 117컬럼·193건, SCRUM-82를 반영한 116컬럼·187건과 이전 115컬럼·184건 결과는 같은 절에 구분해 기록합니다. 과거 검증은 당시 커밋의 DDL과 검증 SQL을 함께 사용합니다.
 
 ## 대화 종료 확인 도식
 

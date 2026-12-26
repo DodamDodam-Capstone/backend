@@ -1,4 +1,4 @@
--- SCRUM-82를 반영한 13테이블/116컬럼 검증. 검토용 DDL은 Integrated_ERD_Design.md §12.2다.
+-- SCRUM-82·217을 반영한 13테이블/117컬럼 검증. 검토용 DDL은 Integrated_ERD_Design.md §12.2다.
 -- 검증 대상은 DB row/구조 제약이다. 실제 현재 권한·교차 테이블 업무 상태·HTTP/AI 실행은 별도 서비스 검사다.
 -- 독립 임시 DB에서 BEGIN; CREATE SCHEMA ...; SET LOCAL search_path=...;
 -- 본문 §12.2 DDL; 이 파일; ROLLBACK; 순으로 실행한다. 운영 DB 사용 금지.
@@ -28,8 +28,15 @@ END $$;
 
 SELECT pg_temp.expect_true((SELECT count(*)=13 FROM information_schema.tables
   WHERE table_schema=current_schema() AND table_type='BASE TABLE'),'13 tables');
-SELECT pg_temp.expect_true((SELECT count(*)=116 FROM information_schema.columns
-  WHERE table_schema=current_schema()),'116 columns');
+SELECT pg_temp.expect_true((SELECT count(*)=117 FROM information_schema.columns
+  WHERE table_schema=current_schema()),'117 columns');
+-- 개수와 별도로 실제 PostgreSQL 컬럼의 타입·NULL·기본값을 확인한다.
+SELECT pg_temp.expect_true((SELECT data_type='text' FROM information_schema.columns
+  WHERE table_schema=current_schema() AND table_name='children' AND column_name='personalization_document'), 'personalization document TEXT');
+SELECT pg_temp.expect_true((SELECT is_nullable='YES' FROM information_schema.columns
+  WHERE table_schema=current_schema() AND table_name='children' AND column_name='personalization_document'), 'personalization document nullable');
+SELECT pg_temp.expect_true((SELECT column_default IS NULL FROM information_schema.columns
+  WHERE table_schema=current_schema() AND table_name='children' AND column_name='personalization_document'), 'personalization document no DEFAULT');
 
 -- 세션 timezone을 UTC로 두어 날짜 CHECK가 Asia/Seoul을 명시적으로 사용하는지 확인한다.
 SET LOCAL TIME ZONE 'UTC';
@@ -50,6 +57,12 @@ INSERT INTO auth_identities(id,account_id,provider,issuer,subject)
 INSERT INTO children(id,account_id,name,nickname,birth_date,gender,character_id)
   VALUES (pg_temp.uid(11),pg_temp.uid(1),'도담','도담이','2020-01-01','MALE','dodam'),
          (pg_temp.uid(12),pg_temp.uid(2),'다솜','다솜이','2021-01-01','FEMALE','dodam');
+SELECT pg_temp.expect_true((SELECT count(*)=2 AND bool_and(personalization_document IS NULL) FROM children), 'new children document starts NULL');
+-- 가상 문서의 전체 문자열 저장과 명시적 SQL NULL 허용을 실제 DB에서 확인한다.
+UPDATE children SET personalization_document=repeat('[synthetic] 별 관찰 ',200) WHERE id=pg_temp.uid(11);
+SELECT pg_temp.expect_true((SELECT personalization_document=repeat('[synthetic] 별 관찰 ',200) FROM children WHERE id=pg_temp.uid(11)), 'personalization document text round trip');
+UPDATE children SET personalization_document=NULL WHERE id=pg_temp.uid(11);
+SELECT pg_temp.expect_true((SELECT personalization_document IS NULL FROM children WHERE id=pg_temp.uid(11)), 'personalization document accepts NULL');
 INSERT INTO guardian_pins(account_id,pin_hash) VALUES (pg_temp.uid(1),'fixture-encoded-hash');
 INSERT INTO session_security(id,account_id,session_version,created_at)
   VALUES (pg_temp.uid(21),pg_temp.uid(1),0,'2026-10-02 10:00+09'),
@@ -392,8 +405,8 @@ SELECT pg_temp.expect_reject($s$UPDATE email_verifications SET token_expiry_incl
                              '23502','token expiry precision is required');
 
 DO $$ BEGIN
-  IF (SELECT count(*) FROM erd_audit_results)<>187 THEN RAISE EXCEPTION 'Unexpected test count'; END IF;
+  IF (SELECT count(*) FROM erd_audit_results)<>193 THEN RAISE EXCEPTION 'Unexpected test count'; END IF;
 END $$;
 \o
 SELECT kind,count(*) AS passed FROM erd_audit_results GROUP BY kind ORDER BY kind;
-SELECT 'PASS '||count(*)||' / 187' AS result FROM erd_audit_results;
+SELECT 'PASS '||count(*)||' / 193' AS result FROM erd_audit_results;
