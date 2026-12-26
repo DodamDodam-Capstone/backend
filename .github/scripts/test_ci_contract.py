@@ -103,8 +103,8 @@ class CiContractTests(unittest.TestCase):
                 actual = output.read_text() if succeeds else result.stderr
                 self.assertIn(expected, actual)
 
-    def test_observe_only(self):
-        # 기존 필수 job을 유지하고 관찰자에게 쓰기 권한을 주지 않는다.
+    def test_only_scheduled_dependabot_merge_can_write(self):
+        # PR 이벤트와 수동 조회에는 쓰기 권한을 주지 않는다.
         workflows = ROOT / ".github/workflows"
         ci = (workflows / "ci.yml").read_text()
         self.assertIn("run: python3 .github/scripts/test_dependabot_merge.py", ci)
@@ -115,13 +115,22 @@ class CiContractTests(unittest.TestCase):
             source = (workflows / f"{path}.yml").read_text()
             self.assertIn(job, source)
             self.assertIn("PR evidence " + "${{ github.event.pull_request.number }}", source)
-        observe = (workflows / "dependabot-merge.yml").read_text()
+        workflow = (workflows / "dependabot-merge.yml").read_text()
+        observe, merge = workflow.split("\n  merge:\n")
         for text in ("workflows: [Backend CI, PR Title, Jira Key]", "types: [completed]",
                      "workflow_dispatch:", "github.ref == 'refs/heads/main'", "persist-credentials: false",
                      "ref: ${{ github.workflow_sha }}", "python3 .github/scripts/dependabot_merge.py observe"):
             self.assertIn(text, observe)
-        for text in (": write", "secrets.", "pull_request_target", "download-artifact", "actions/cache", "./gradlew"):
-            self.assertNotIn(text, observe)
+        self.assertNotIn(": write", observe)
+        self.assertEqual(workflow.count(": write"), 1)
+        self.assertIn("schedule:", observe)
+        for text in ("contents: write", "github.event_name == 'schedule'", "github.ref == 'refs/heads/main'",
+                     "github.repository_id == '1340757090'", "ref: ${{ github.workflow_sha }}",
+                     "persist-credentials: false", "python3 .github/scripts/dependabot_merge.py merge"):
+            self.assertIn(text, merge)
+        for text in ("secrets.", "pull_request_target", "download-artifact", "actions/cache", "./gradlew",
+                     "--admin", "gh pr review"):
+            self.assertNotIn(text, workflow)
 
     def test_compose_contracts(self):
         compose = (ROOT / "compose.yaml").read_text()

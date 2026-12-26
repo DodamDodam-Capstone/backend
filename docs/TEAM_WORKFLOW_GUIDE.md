@@ -167,14 +167,14 @@ database credential, 개인정보는 첨부하지 않습니다.
 - `main` 승격 PR에는 `Resolves #번호`, `Closes #번호`, `Fixes #번호`를
   적지 않습니다. GitHub는 기본 브랜치 병합 시 이 키워드로 Issue를 닫습니다.
 
-### Dependabot 관찰 모드
+### Dependabot 자동 병합
 
-`Dependabot observe`는 공식 Gradle Wrapper의 정식 패치에서 배포 URL만 바뀐 경우를 후보로 기록합니다.
-팀원 승인과 보호 경로 검토, 필수 CI 세 개는 그대로 적용합니다. 관찰 결과는 필수 검사가 아니며 승인·병합·예약을 수행하지 않습니다.
+`Dependabot merge`는 `main`에 반영된 뒤 매시 13분과 43분에 `development` 대상 PR을 다시 검사합니다.
+최신 커밋에 대한 팀원 승인, 보호 경로의 필수 리뷰, 모든 대화 해결, 필수 CI 세 개와 브랜치 최신 상태를 확인한 뒤 검증한 커밋 한 건만 squash 병합합니다. 자동 승인이나 관리자 우회는 사용하지 않습니다.
 
-- `main`에 워크플로를 반영하면 Wrapper PR의 CI 완료 때마다 Actions 실행 요약을 확인할 수 있습니다. 승인 후에는 Actions에서 `Dependabot observe`를 선택하고 `main`과 PR 번호로 다시 실행합니다.
-- `MANUAL`은 대상 외 변경이나 검증 실패, `WAIT`는 최신 검사·승인 대기, `ELIGIBLE`은 조회 시점에 기존 조건을 충족했다는 뜻입니다. 보류할 때는 `do-not-merge` 라벨을 붙입니다.
-- 오판이 의심되면 담당자가 해당 실행과 PR을 대조하고 관리자가 관찰 워크플로만 중지합니다. 일반 리뷰 절차는 계속 진행합니다.
+- 자동 병합 대상은 공식 Gradle Wrapper 배포 URL 패치(SHA-256 검증), Spring Boot 플러그인 패치, `actions/*` 하나의 마이너·패치입니다. 액션은 기존 및 새 커밋 SHA가 각 정식 버전 태그와 일치해야 합니다. Docker 이미지, 메이저 버전, 다른 변경이 섞인 PR은 수동 검토합니다.
+- CI 완료 시점과 Actions에서 `main`과 PR 번호로 수동 실행할 때는 판정만 기록합니다. `MANUAL`은 수동 검토, `WAIT`는 대기, `ELIGIBLE`은 조건 충족, `MERGED`는 실제 병합을 뜻합니다.
+- 보류하려면 승인 전에 `do-not-merge` 라벨을 붙입니다. 기준 브랜치가 앞서면 Dependabot이 리베이스한 뒤 새 검사와 승인이 필요합니다. 전체 자동 병합을 중지하려면 관리자가 `Dependabot merge`를 비활성화합니다.
 
 ## 7. 완료 확인
 
