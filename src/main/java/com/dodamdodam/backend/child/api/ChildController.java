@@ -10,10 +10,12 @@ import com.dodamdodam.backend.global.error.ApiErrorResponses;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
@@ -25,10 +27,17 @@ public class ChildController {
     private final AuthenticatedSessionService authentication;
     private final ChildService children;
 
-    /** 기존 세션 검증과 자녀 등록 서비스를 연결한다. */
+    /** 세션 검증과 자녀 프로필 서비스를 연결한다. */
     public ChildController(AuthenticatedSessionService authentication, ChildService children) {
         this.authentication = authentication;
         this.children = children;
+    }
+
+    /** 등록 응답을 받지 못한 경우에도 현재 계정의 프로필을 다시 확인할 수 있다. */
+    @GetMapping("/api/v1/children")
+    public Map<String, Map<String, List<ChildView>>> listChildren(HttpServletRequest request) {
+        var current = authentication.requireAuthenticatedSession(request);
+        return Map.of("data", Map.of("items", children.listChildren(current)));
     }
 
     /** 로그인 계정에 자녀를 등록하고 공개 프로필과 식별 URI를 반환한다. */

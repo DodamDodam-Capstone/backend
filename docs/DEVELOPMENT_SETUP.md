@@ -922,8 +922,16 @@ DB 서버 시계 자체를 바꾸는 방식은 아니며, 저장소 시각만 �
 동시 등록의 잠금 대기를 확인합니다. 같은 계정은 201/409와 한 행, 다른 계정은 같은 애칭으로도
 독립 등록을 검증하며, 테스트 전용 응답 advice와 latch로 등록 커밋 후 폐기 순서를 고정합니다.
 응답 직전 재검사에서 폐기를 확인하면 자녀 본문·Location 없이 401을 반환하고 세션 쿠키를
-갱신하지 않습니다. 이미 등록이 확정됐을 수 있으므로 POST를 자동 재실행하지 않고,
-재로그인 후 목록으로 확인하는 계약을 SCRUM-81에 인계합니다. 목록 API는 이 작업에 포함하지 않습니다.
+갱신하지 않습니다. 같은 계정으로 다시 로그인한 뒤 등록 POST를 반복하지 않고
+`GET /api/v1/children`에서 이미 커밋된 아이 한 명을 복구하는지 확인합니다.
+
+[SCRUM-81](https://dodamdodam.atlassian.net/browse/SCRUM-81)의 `CurrentAccountHttpTests`는
+실제 JDBC 세션으로 [아이 목록과 계정의 PIN 상태](CURRENT_ACCOUNT.md#프로필-선택과-등록-결과-확인)를 대조합니다.
+두 GET 모두 응답 직전에 세션을 잃으면 401, 인증 상태 확인에 실패하면 503을 반환하며
+아이 정보와 갱신 쿠키를 노출하지 않습니다. 목록의 아이 ID만으로는 접근 권한을 증명할 수 없습니다.
+Part 2의 Home과 대화 시작은 `requireAuthenticatedSession` 뒤 `requireChildAccess`로 소유권을 다시 확인하며
+미소유·미존재 아이는 모두 `404 RESOURCE_NOT_FOUND`로 처리합니다.
+신규 가입부터 홈까지 실기기 검증은 [SCRUM-133](https://dodamdodam.atlassian.net/browse/SCRUM-133)에서 진행합니다.
 
 **전체 Spring 구성과 요청·응답 흐름**
 

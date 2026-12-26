@@ -105,13 +105,52 @@ FE는 아이 등록 흐름으로 이동한다. 별도 `hasChild` 필드를 추�
 
 다른 로그인 문맥의 보호자 확인도 상속하지 않는다. 일반 로그인까지 무효가 되었으면 이 예시 대신 401을 반환한다.
 
+## 프로필 선택과 등록 결과 확인
+
+[SCRUM-81](https://dodamdodam.atlassian.net/browse/SCRUM-81)의
+[`GET /api/v1/children`](p0/api/03-children.md#operation-listchildren)은 로그인한 계정의 아이만 조회한다.
+본문·계정 ID·아이 ID·PIN·CSRF 헤더 없이 같은 세션 쿠키로 요청한다.
+미등록이면 `200 {"data":{"items":[]}}`, 등록 후에는 `items`에
+[ChildView](p0/api/schemas/children.md#schema-childview) 한 개가 들어간다.
+아이마다 `childId`, `name`, `nickname`, `birthDate`, `gender`, `interests`, `characterId`, `createdAt`만 반환한다.
+
+| 상태 | 목록의 `items` | 계정의 `childId` | `hasPin` | `guardianUnlockedUntil` |
+| --- | --- | --- | --- | --- |
+| 등록 전, PIN 미설정 | 빈 배열 | null | false | null |
+| 등록 후, PIN 미설정 | 1명 | 목록과 동일 | false | null |
+| PIN 설정 후 잠김 | 1명 | 목록과 동일 | true | null |
+| 현재 로그인에서 PIN 확인 유효 | 1명 | 목록과 동일 | true | 기존 확인 기한 |
+| 확인 만료·PIN 버전 불일치·다른 로그인에서만 확인 | 1명 | 목록과 동일 | true | null |
+
+보호자를 선택하면 PIN 미설정 시 이메일 재인증과 최초 설정을 거친 뒤 별도로 PIN을 확인한다.
+`hasPin`은 설정 여부만 나타낸다.
+
+[P0의 아이 홈 진입 절차](p0/api/09-diagrams.md#section-13-4)는 새로 아이를 등록한 경우와
+기존 아이를 선택한 경우에 모두 적용한다. 아이 화면으로 전환하기 전에
+[`POST /api/v1/guardian/lock`](p0/api/04-guardian.md#operation-lockguardian)의 204 응답을 확인한다.
+두 GET은 보호자 권한이나 미사용 PIN 인증을 해제하지 않는다. 잠금 API는
+[SCRUM-98](https://dodamdodam.atlassian.net/browse/SCRUM-98)에서 구현할 예정이다.
+
+두 GET 사이에도 다른 탭에서 등록을 마칠 수 있다. [등록 결과 복구](https://github.com/DodamDodam-Capstone/frontend/pull/69) 시
+같은 계정의 최신 응답을 대조하고 등록 POST를 자동으로 재전송하지 않는다.
+
+| 등록 결과 | 확인 절차 |
+| --- | --- |
+| 201 | 생성된 아이 ID와 최신 `/auth/me`의 `childId`가 일치하면 등록 성공으로 확인한다. |
+| 409 또는 응답 유실 후 목록에 아이가 있음 | 목록의 아이 ID와 최신 `/auth/me`의 ID를 대조한다. 세션이 만료됐다면 같은 계정으로 다시 로그인해 조회한다. |
+| 전송 실패·5xx 이후 사용자가 재조회한 목록이 비어 있음 | 해당 요청이 끝난 뒤 시작한 조회이고 최신 `/auth/me`도 `childId=null`일 때만 입력을 유지한 채 등록 재개를 허용한다. |
+| 409 뒤 빈 목록, ID 불일치, 이전 계정의 늦은 응답 | 등록을 다시 열지 않고 현재 계정의 상태를 재확인한다. |
+
 ## 오류와 확인 방법
 
 | HTTP / code | 조건과 FE 처리 |
 | --- | --- |
 | 401 AUTHENTICATION_REQUIRED | 세션 없음·만료·폐기·계정 버전 불일치·계정/문맥 불일치. 인증 상태 정리 및 로그인 안내 |
-| 503 AUTH_STATE_UNAVAILABLE | 계정·아이·PIN·문맥 저장소 확인 불가 또는 잘못된 저장 이메일. 자동 로그아웃으로 해석하지 않고 오류 안내·조회 재시도 |
-| 429 RATE_LIMITED | 전역 요청 제한의 공통 오류. SCRUM-77 필터 통합 시 적용하며 Retry-After 준수 |
+| 429 RATE_LIMITED | 전역 요청 제한. `Retry-After`에 지정된 초만큼 기다린 뒤 조회 |
+| 500 INTERNAL_ERROR | 인증 성공 후 아이 목록의 업무 DB 조회 실패 |
+| 503 AUTH_STATE_UNAVAILABLE | 두 GET의 인증 저장소 장애 또는 `/auth/me`의 계정·아이·PIN 상태 확인 실패 |
+
+5xx는 조회 결과를 확인할 수 없는 상태다. 로그인과 입력을 유지하고 조회를 다시 시도한다.
 
 로그인 없이 `curl -i http://localhost:8080/api/v1/auth/me`로 401과 공통 오류 헤더를 확인할 수 있다.
 성공 응답은 이미 생성된 유효 로그인 세션으로 확인한다. 이메일 로그인 API 자체는 SCRUM-78 범위이며,

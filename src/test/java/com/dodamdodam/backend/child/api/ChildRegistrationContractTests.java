@@ -81,6 +81,50 @@ class ChildRegistrationContractTests {
     }
 
     @Test
+    void listsOnlySessionChildrenWithoutPinOrCsrf() throws Exception {
+        var current = authenticated();
+        var other = authenticated();
+        var foreignId = seedChild(other.accountId());
+
+        // 쿼리로 다른 계정과 아이를 지정해도 로그인 계정만 조회한다.
+        var empty = mockMvc.perform(get(PATH).cookie(current.cookie())
+                        .param("accountId", other.accountId().toString()).param("childId", foreignId.toString()))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        assertThat(JsonPath.<Map<String, Object>>read(empty.getContentAsString(), "$"))
+                .isEqualTo(Map.of("data", Map.of("items", List.of())));
+        assertHeaders(empty);
+
+        var mine = seedChild(current.accountId());
+        mockMvc.perform(get(PATH).cookie(current.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].childId").value(mine.toString()))
+                .andExpect(jsonPath("$.data.items[0].characterId").value("test-character"));
+    }
+
+    @Test
+    void anonymousListRequiresLogin() throws Exception {
+        error(get(PATH), 401, "AUTHENTICATION_REQUIRED");
+    }
+
+    @Test
+    void listHonorsGlobalRateLimit() throws Exception {
+        var current = authenticated();
+        mockMvc.perform(get(PATH).cookie(current.cookie())).andExpect(status().isOk());
+        jdbc.update("""
+                UPDATE auth_rate_limits SET attempt_count = 300, window_started_at = clock_timestamp(),
+                    expires_at = clock_timestamp() + INTERVAL '60 seconds' WHERE action = 'API_IP'
+                """);
+        try {
+            var response = error(get(PATH).cookie(current.cookie()), 429, "RATE_LIMITED");
+            assertThat(Long.parseLong(response.getHeader("Retry-After"))).isBetween(1L, 60L);
+        }
+        finally {
+            jdbc.update("DELETE FROM auth_rate_limits WHERE action = 'API_IP'");
+        }
+    }
+
+    @Test
     void createsChildWith201AndLocation() throws Exception {
         var current = authenticated();
         var response = mockMvc.perform(registration(current, csrf(current.cookie())).content(BODY)
@@ -213,20 +257,45 @@ class ChildRegistrationContractTests {
         }
 
         var response = error(registration(current, csrf).content(BODY), 401, "AUTHENTICATION_REQUIRED");
+        var list = error(get(PATH).cookie(current.cookie()), 401, "AUTHENTICATION_REQUIRED");
 
         assertThat(response.getContentAsString()).doesNotContain(childId.toString(), "별 이", "가나");
+        assertThat(list.getContentAsString()).doesNotContain(childId.toString(), "별 이", "가나");
         assertChildCount(1);
     }
 
     @Test
-    void duplicateRegistrationReturns409() throws Exception {
+    void listMatchesCreatedProfileAndSurvivesConflict() throws Exception {
         var current = authenticated();
         var csrf = csrf(current.cookie());
-        mockMvc.perform(registration(current, csrf).content(BODY)).andExpect(status().isCreated());
+        var response = mockMvc.perform(registration(current, csrf).content(BODY))
+                .andExpect(status().isCreated()).andReturn().getResponse();
+        Map<String, Object> created = JsonPath.read(response.getContentAsString(), "$.data");
 
         error(registration(current, csrf).content(BODY), 409, "CHILD_LIMIT_REACHED");
 
+        for (int read = 0; read < 2; read++) {
+            var list = mockMvc.perform(get(PATH).cookie(current.cookie()))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            assertThat(JsonPath.<Map<String, Object>>read(list.getContentAsString(), "$"))
+                    .isEqualTo(Map.of("data", Map.of("items", List.of(created))));
+            assertThat(list.getHeader("Location")).isNull();
+            assertHeaders(list);
+        }
         assertChildCount(1);
+    }
+
+    @Test
+    void listFailureDoesNotLookLikeAnEmptyProfile() throws Exception {
+        var current = authenticated();
+        jdbc.execute("ALTER TABLE children RENAME TO unavailable_children");
+        try {
+            var response = error(get(PATH).cookie(current.cookie()), 500, "INTERNAL_ERROR");
+            assertThat(response.getContentAsString()).doesNotContain("unavailable_children", "SELECT", "PSQL");
+        }
+        finally {
+            jdbc.execute("ALTER TABLE unavailable_children RENAME TO children");
+        }
     }
 
     @Test
@@ -252,6 +321,7 @@ class ChildRegistrationContractTests {
         jdbc.execute("ALTER TABLE " + table + " RENAME TO unavailable_auth_store");
         try {
             error(registration(current, csrf).content(BODY), 503, "AUTH_STATE_UNAVAILABLE");
+            error(get(PATH).cookie(current.cookie()), 503, "AUTH_STATE_UNAVAILABLE");
         }
         finally {
             jdbc.execute("ALTER TABLE unavailable_auth_store RENAME TO " + table);
