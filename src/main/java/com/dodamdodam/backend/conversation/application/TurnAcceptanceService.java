@@ -85,7 +85,7 @@ public class TurnAcceptanceService {
         if (validateNewAudio != null) {
             var previous = Objects.requireNonNull(transaction.execute(_ -> {
                 var conversation = lockAcceptingConversation(session, childId, conversationId);
-                return findExistingOrCheckNew(session, conversation, clientRequestId, hash);
+                return findExistingOrCheckNew(session, sessionId, conversation, clientRequestId, hash);
             }));
             if (previous.isPresent()) {
                 var stored = previous.orElseThrow();
@@ -107,13 +107,13 @@ public class TurnAcceptanceService {
     private AcceptanceDecision acceptInTransaction(AuthenticatedSession session, @Nullable String sessionId, UUID childId,
                                                    UUID conversationId, UUID clientRequestId, String hash) {
         var conversation = lockAcceptingConversation(session, childId, conversationId);
-        var existing = findExistingOrCheckNew(session, conversation, clientRequestId, hash);
+        var existing = findExistingOrCheckNew(session, sessionId, conversation, clientRequestId, hash);
         if (existing.isPresent()) {
             return new AcceptanceDecision(existing.orElseThrow(), false);
         }
 
         int sequence = turns.nextSequence(conversationId);
-        requireStoredSessionForAcceptance(session, sessionId);
+        requireStoredSessionIfHttp(session, sessionId);
         // 순번 조회 이후 DB 시각으로 최초 기한을 확정하고 재전송에서는 다시 계산하지 않는다.
         var createdAt = conversations.currentTime();
         requireAccepting(conversation, createdAt);
@@ -128,8 +128,8 @@ public class TurnAcceptanceService {
         return new AcceptanceDecision(stored, true);
     }
 
-    /** 신규 HTTP 접수의 INSERT 전에 저장 세션과 기대 문맥을 대조한다. */
-    private void requireStoredSessionForAcceptance(AuthenticatedSession session, @Nullable String sessionId) {
+    /** HTTP 요청의 충돌 응답 또는 INSERT 전에 현재 저장 세션과 기대 문맥을 대조한다. */
+    private void requireStoredSessionIfHttp(AuthenticatedSession session, @Nullable String sessionId) {
         if (sessionId != null) {
             authentication.requireCurrentStoredSession(sessionId, session);
         }
@@ -147,7 +147,7 @@ public class TurnAcceptanceService {
     }
 
     /** 기존 요청과 신규 충돌을 같은 규칙으로 확인하며 접근이 유효한 뒤에만 판정한다. */
-    private Optional<StoredTurn> findExistingOrCheckNew(AuthenticatedSession session, StoredConversation conversation,
+    private Optional<StoredTurn> findExistingOrCheckNew(AuthenticatedSession session, @Nullable String sessionId, StoredConversation conversation,
                                                        UUID clientRequestId, String hash) {
         var conversationId = conversation.conversationId();
         // 발화→연결 순서로 잠그되, 아직 기존 결과를 반환하거나 해시 충돌을 공개하지 않는다.
@@ -163,11 +163,13 @@ public class TurnAcceptanceService {
         if (existing.isPresent()) {
             var stored = existing.orElseThrow();
             if (!stored.requestHash().equals(hash)) {
+                requireStoredSessionIfHttp(session, sessionId);
                 throw ConversationException.idempotencyConflict();
             }
             return existing;
         }
         if (processing) {
+            requireStoredSessionIfHttp(session, sessionId);
             throw ConversationException.turnInProgress();
         }
 

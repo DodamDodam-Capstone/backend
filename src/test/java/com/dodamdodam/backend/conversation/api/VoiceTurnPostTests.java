@@ -52,6 +52,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -624,6 +625,78 @@ class VoiceTurnPostTests {
         assertThat(count(fixture)).isZero();
         verify(turns, never()).insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
         verifyNoInteractions(context, gateway);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false", "false, false", "true, true", "false, true"})
+    void rejectsDeletedJdbcSessionAfterWaitingForAConflictingTurn(boolean sameKey, boolean afterDecode) throws Exception {
+        var fixture = fixture(true);
+        var firstKey = UUID.randomUUID();
+        var requestKey = sameKey ? firstKey : UUID.randomUUID();
+        var token = csrf(fixture);
+        var decoding = new CountDownLatch(1);
+        var proceedAfterDecode = new CountDownLatch(1);
+        var heldTurnLock = new CountDownLatch(1);
+        var releaseTurnLock = new CountDownLatch(1);
+        var reachedLockCheck = new CountDownLatch(1);
+        var waiter = new AtomicInteger();
+        var blocker = new AtomicInteger();
+        if (afterDecode) {
+            doAnswer(invocation -> {
+                invocation.callRealMethod();
+                if (Arrays.equals(invocation.<byte[]>getArgument(0), audio)) {
+                    decoding.countDown();
+                    awaitStage(proceedAfterDecode);
+                }
+                return null;
+            }).when(validator).validate(any(byte[].class));
+        }
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                var pending = afterDecode ? worker.submit(() ->
+                        send(fixture, multipart(requestKey, audio, "audio/webm", ""), token, true)) : null;
+                if (afterDecode) {
+                    awaitStage(decoding);
+                }
+                accepted(post(fixture, firstKey, paddedAudio(4096)), fixture, firstKey);
+                doAnswer(invocation -> {
+                    waiter.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    reachedLockCheck.countDown();
+                    return invocation.callRealMethod();
+                }).when(AopTestUtils.<ConversationRepository>getUltimateTargetObject(conversations)).findForUpdate(any(), any());
+                var lock = worker.submit(() -> new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+                    jdbc.queryForList("SELECT id FROM conversation_turns WHERE conversation_id = ? FOR UPDATE", fixture.conversationId());
+                    blocker.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    heldTurnLock.countDown();
+                    awaitStage(releaseTurnLock);
+                }));
+                awaitStage(heldTurnLock);
+                if (pending == null) {
+                    pending = worker.submit(() -> send(fixture, multipart(requestKey, audio, "audio/webm", ""), token, true));
+                }
+                proceedAfterDecode.countDown();
+                awaitStage(reachedLockCheck);
+                assertDatabaseWaiters(List.of(waiter.get()), blocker.get());
+                // 발화 잠금을 기다리는 동안 JDBC 세션만 폐기하고 업무 문맥과 연결은 유지한다.
+                sessions.deleteById(fixture.sessionId());
+                releaseTurnLock.countDown();
+                lock.get(5, TimeUnit.SECONDS);
+                error(pending.get(5, TimeUnit.SECONDS), 401, "AUTHENTICATION_REQUIRED");
+            }
+            finally {
+                proceedAfterDecode.countDown();
+                releaseTurnLock.countDown();
+            }
+        }
+
+        assertOnlyJdbcSessionDeleted(fixture);
+        assertThat(count(fixture)).isEqualTo(1);
+        assertThat(state(fixture)).isEqualTo("PROCESSING");
+        assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
+        verify(validator, times(afterDecode ? 2 : 1)).validate(any(byte[].class));
+        verify(context).read(any());
+        verify(gateway).request(any());
     }
 
     @Test
