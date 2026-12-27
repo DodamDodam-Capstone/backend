@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Enumeration;
@@ -144,15 +145,21 @@ class VoiceTurnPostTests {
 
     @BeforeAll
     static void createAudio(@TempDir Path directory) throws Exception {
-        var output = directory.resolve("silent-fixture.webm");
+        audio = encodeWebm(directory.resolve("silent-fixture.webm"));
+    }
+
+    private static byte[] encodeWebm(Path output, String... tracks) throws Exception {
         var ffmpeg = System.getenv().getOrDefault("VOICE_FFMPEG", "ffmpeg");
-        var encoder = new ProcessBuilder(ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi",
-                "-i", "anullsrc=r=48000:cl=mono", "-t", "0.15", "-c:a", "libopus", "-live", "1", output.toString())
+        var command = new ArrayList<>(List.of(ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                "-i", "anullsrc=r=48000:cl=mono"));
+        command.addAll(List.of(tracks));
+        command.addAll(List.of("-t", "0.15", "-c:a", "libopus", "-live", "1", output.toString()));
+        var encoder = new ProcessBuilder(command)
                 .redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try {
             assertThat(encoder.waitFor(10, TimeUnit.SECONDS)).isTrue();
             assertThat(encoder.exitValue()).isZero();
-            audio = Files.readAllBytes(output);
+            return Files.readAllBytes(output);
         }
         finally {
             encoder.destroyForcibly();
@@ -637,6 +644,22 @@ class VoiceTurnPostTests {
         verify(uploads, timeout(5000).times(4)).release();
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(context, gateway);
+    }
+
+    @Test
+    void rejectsWebmWithOpusAndVp8BeforeAcceptance(@TempDir Path directory) throws Exception {
+        var mixed = encodeWebm(directory.resolve("audio-video-fixture.webm"),
+                "-f", "lavfi", "-i", "color=c=black:s=32x32:r=10", "-map", "0:a", "-map", "1:v", "-c:v", "libvpx");
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var parts = multipart(key, mixed, "audio/webm", "");
+
+        error(send(fixture, parts, csrf(fixture), true), 415, "AUDIO_FORMAT_UNSUPPORTED");
+
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
     }
 
     @ParameterizedTest

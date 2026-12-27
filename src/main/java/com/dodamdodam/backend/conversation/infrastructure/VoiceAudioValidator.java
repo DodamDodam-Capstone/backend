@@ -106,21 +106,28 @@ public class VoiceAudioValidator {
         }
     }
 
-    /** 파일명이 없는 서버 입력으로 프로브를 실행해 모든 오디오 트랙의 Opus 여부를 확인한다. */
+    /** 모든 미디어 트랙을 조회하고 하나 이상의 Opus 오디오 트랙만 포함됐는지 확인한다. */
     private int probe(Path file, long deadline) {
         var tracks = new AtomicInteger();
         boolean success = processes.run(List.of(properties.ffprobe(), "-v", "error", "-max_alloc", MAX_ALLOCATION,
-                "-protocol_whitelist", "file", "-f", "matroska", "-select_streams", "a",
-                "-show_entries", "stream=codec_name", "-of", "csv=p=0", "-i", file.toString()), deadline, line -> {
-                    if (!line.equals("opus")) {
-                        throw new VoiceValidationException(INVALID_AUDIO);
-                    }
+                "-protocol_whitelist", "file", "-f", "matroska", "-show_entries", "stream=codec_name,codec_type",
+                "-of", "compact=p=0:nk=0", "-i", file.toString()), deadline, line -> {
+                    requireOpusAudioTrack(line);
                     tracks.incrementAndGet();
                 });
         if (!success || tracks.get() == 0) {
             throw new VoiceValidationException(INVALID_AUDIO);
         }
         return tracks.get();
+    }
+
+    /** ffprobe의 트랙 한 줄에 필드 순서와 관계없이 두 필드가 정확히 있어야 한다. */
+    static void requireOpusAudioTrack(String line) {
+        boolean opusAudio = line.equals("codec_name=opus|codec_type=audio")
+                || line.equals("codec_type=audio|codec_name=opus");
+        if (!opusAudio) {
+            throw new VoiceValidationException(INVALID_AUDIO);
+        }
     }
 
     /** 실제 디코딩 결과의 프레임 정보만 읽으며 음성 출력 파일을 만들지 않는다. */

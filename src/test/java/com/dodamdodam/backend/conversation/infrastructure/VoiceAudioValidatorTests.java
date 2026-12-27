@@ -15,6 +15,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class VoiceAudioValidatorTests {
 
@@ -36,6 +38,22 @@ class VoiceAudioValidatorTests {
         assertThat(WebmHeader.isWebm(hex.parseHex("1a45dfa38b4282886d6174726f736b6118538067ff"))).isFalse();
         assertThat(WebmHeader.isWebm(hex.parseHex("1a45dfa3874282847765626d1853806790"))).isFalse();
         assertThat(WebmHeader.isWebm(hex.parseHex("1a45dfa3874282847765"))).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"codec_name=opus|codec_type=audio", "codec_type=audio|codec_name=opus"})
+    void acceptsNamedOpusAudioFieldsInEitherOrder(String track) {
+        VoiceAudioValidator.requireOpusAudioTrack(track);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "codec_name=opus", "codec_type=audio", "codec_name=unknown|codec_type=audio",
+            "codec_name=vorbis|codec_type=audio", "codec_name=vp8|codec_type=video",
+            "codec_name=webvtt|codec_type=subtitle", "codec_name=opus|codec_type=data",
+            "codec_name=opus|codec_type=attachment", "codec_name=opus|codec_type=audio|codec_type=video"})
+    void rejectsOtherTracksAndIncompleteProbeFields(String track) {
+        assertThatThrownBy(() -> VoiceAudioValidator.requireOpusAudioTrack(track)).isInstanceOfSatisfying(
+                VoiceValidationException.class, error -> assertThat(error.reason()).isEqualTo(INVALID_AUDIO));
     }
 
     @Test

@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
@@ -83,6 +84,40 @@ class VoiceAudioValidatorIntegrationTests {
     }
 
     @Test
+    void acceptsWebmWithTwoOpusAudioTracks() throws Exception {
+        byte[] clip = media("webm", false, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+                "-map", "0:a", "-map", "0:a", "-t", "0.2", "-c:a", "libopus");
+        assertThat(validator.validate(new ByteArrayInputStream(clip))).isEqualTo(clip);
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    @Test
+    void rejectsWebmWithOpusAndVp8AndReturnsValidationSlot() throws Exception {
+        byte[] mixed = media("webm", false, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+                "-f", "lavfi", "-i", "color=c=black:s=32x32:r=10", "-map", "0:a", "-map", "1:v",
+                "-t", "0.2", "-c:a", "libopus", "-c:v", "libvpx");
+        rejected(mixed, INVALID_AUDIO);
+        rejected(mixed, INVALID_AUDIO);
+        byte[] valid = audio("webm", "libopus", 4_800, false);
+        assertThat(validator.validate(new ByteArrayInputStream(valid))).isEqualTo(valid);
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    @Test
+    void rejectsVideoOnlyWebm() throws Exception {
+        rejected(media("webm", false, "-f", "lavfi", "-i", "color=c=black:s=32x32:r=10",
+                "-t", "0.2", "-c:v", "libvpx"), INVALID_AUDIO);
+    }
+
+    @Test
+    void rejectsWebmWhenProbeFindsNoTracks() {
+        // WebM DocType, 빈 Tracks와 시간 정보만 있는 Cluster로 빈 프로브 결과를 만든다.
+        byte[] noTracks = HexFormat.of().parseHex("1a45dfa3874282847765626d185380678d1654ae6b801f43b67583e78100");
+        assertThat(WebmHeader.isWebm(noTracks)).isTrue();
+        rejected(noTracks, INVALID_AUDIO);
+    }
+
+    @Test
     void rejectsTruncatedLiveWebmAndEmptyInput() throws Exception {
         byte[] clip = audio("webm", "libopus", 48_000, true);
         rejected(Arrays.copyOf(clip, clip.length - 4), INVALID_AUDIO);
@@ -120,10 +155,15 @@ class VoiceAudioValidatorIntegrationTests {
     }
 
     private byte[] audio(String format, String codec, int samples, boolean live) throws Exception {
+        return media(format, live, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+                "-af", "atrim=end_sample=" + samples, "-c:a", codec);
+    }
+
+    private byte[] media(String format, boolean live, String... tracks) throws Exception {
         Path file = Files.createTempFile(fixtures, "synthetic-", ".webm");
-        var command = new ArrayList<>(List.of(FFMPEG, "-nostdin", "-v", "error", "-y",
-                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-af", "atrim=end_sample=" + samples,
-                "-c:a", codec, "-f", format));
+        var command = new ArrayList<>(List.of(FFMPEG, "-nostdin", "-v", "error", "-y"));
+        command.addAll(List.of(tracks));
+        command.addAll(List.of("-f", format));
         if (live) {
             command.addAll(List.of("-live", "1"));
         }
