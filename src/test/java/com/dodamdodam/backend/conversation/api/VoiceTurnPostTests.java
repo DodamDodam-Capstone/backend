@@ -9,7 +9,14 @@ import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnRepository;
 import com.dodamdodam.backend.conversation.infrastructure.VoiceAudioValidator;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceUploadAdmission;
+import jakarta.servlet.Filter;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
+import jakarta.servlet.http.Part;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -18,14 +25,21 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Enumeration;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -39,10 +53,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.Ordered;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -58,10 +76,15 @@ import org.springframework.session.Session;
 import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.session.web.http.CookieSerializer;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.util.AopTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.multipart.support.StandardServletMultipartResolver;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -72,12 +95,16 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"spring.session.jdbc.cleanup-cron=-", "app.conversation.turn.processing-timeout=20s"})
-@Import(TestcontainersConfiguration.class)
+        properties = {"spring.session.jdbc.cleanup-cron=-", "app.conversation.turn.processing-timeout=20s",
+                "app.conversation.voice-validation.max-concurrent=2"})
+@Import({TestcontainersConfiguration.class, VoiceTurnPostTests.MultipartObservations.class})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Timeout(45)
 class VoiceTurnPostTests {
@@ -87,17 +114,30 @@ class VoiceTurnPostTests {
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
     private static byte[] audio;
+    @TempDir static Path uploadRoot;
 
     @LocalServerPort private int port;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JdbcIndexedSessionRepository sessions;
     @Autowired private TurnResultService results;
+    @Autowired private PlatformTransactionManager transactions;
+    @Autowired private MultipartRequestProbe multipartRequests;
     @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
     @MockitoSpyBean private ConversationRepository conversations;
     @MockitoSpyBean private ConversationTurnRepository turns;
     @MockitoSpyBean private VoiceAudioValidator validator;
     @MockitoSpyBean private AiTurnContextService context;
     @MockitoSpyBean private AiTurnGateway gateway;
+    @MockitoSpyBean private VoiceUploadAdmission uploads;
+    @MockitoSpyBean(name = "multipartResolver") private StandardServletMultipartResolver multipartResolver;
+
+    @DynamicPropertySource
+    static void uploadDirectories(DynamicPropertyRegistry properties) throws IOException {
+        var multipart = Files.createDirectories(uploadRoot.resolve("multipart"));
+        var decoder = Files.createDirectories(uploadRoot.resolve("decoder"));
+        properties.add("spring.servlet.multipart.location", multipart::toString);
+        properties.add("app.conversation.voice-validation.temp-directory", decoder::toString);
+    }
 
     @BeforeAll
     static void createAudio(@TempDir Path directory) throws Exception {
@@ -119,6 +159,7 @@ class VoiceTurnPostTests {
     @BeforeEach
     void setTime() {
         doReturn(NOW).when(conversations).currentTime();
+        multipartRequests.clear();
     }
 
     @Test
@@ -307,6 +348,150 @@ class VoiceTurnPostTests {
         error(post(fixture, UUID.randomUUID(), audio), 500, "INTERNAL_ERROR");
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(context, gateway);
+        assertUploadFilesCleaned();
+        verify(uploads, timeout(5000)).release();
+    }
+
+    @Test
+    void uploadSlotsCoverDatabaseWaitMockAndServletCleanup() throws Exception {
+        var first = fixture(true);
+        var second = fixture(true);
+        var rejected = fixture(true);
+        var firstKey = UUID.randomUUID();
+        var secondKey = UUID.randomUUID();
+        var rejectedKey = UUID.randomUUID();
+        var firstCsrf = csrf(first);
+        var secondCsrf = csrf(second);
+        var rejectedCsrf = csrf(rejected);
+        var firstParts = multipartRequests.watch(first.path());
+        var rejectedParts = multipartRequests.watch(rejected.path());
+
+        var dbLocked = new CountDownLatch(1);
+        var releaseDb = new CountDownLatch(1);
+        var reachedPrecheck = new CountDownLatch(2);
+        var enteredMock = new CountDownLatch(2);
+        var releaseMock = new CountDownLatch(1);
+        var reachedCleanup = new CountDownLatch(2);
+        var releaseCleanup = new CountDownLatch(1);
+        var blocker = new AtomicInteger();
+        var waiters = new ConcurrentLinkedQueue<Integer>();
+
+        doAnswer(invocation -> {
+            waiters.add(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+            reachedPrecheck.countDown();
+            return invocation.callRealMethod();
+        }).when(AopTestUtils.<ConversationRepository>getUltimateTargetObject(conversations)).findForUpdate(any(), any());
+        doAnswer(invocation -> {
+            enteredMock.countDown();
+            awaitStage(releaseMock);
+            return invocation.callRealMethod();
+        }).when(gateway).request(any());
+        doAnswer(invocation -> {
+            reachedCleanup.countDown();
+            awaitStage(releaseCleanup);
+            return invocation.callRealMethod();
+        }).when(multipartResolver).cleanupMultipart(any());
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            var lock = worker.submit(() -> new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+                jdbc.queryForList("SELECT id FROM conversations WHERE id IN (?, ?) ORDER BY id FOR UPDATE",
+                        first.conversationId(), second.conversationId());
+                blocker.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                dbLocked.countDown();
+                awaitStage(releaseDb);
+            }));
+            try {
+                awaitStage(dbLocked);
+                var one = worker.submit(() -> send(first, multipart(firstKey, audio, "audio/webm", ""), firstCsrf, true));
+                var two = worker.submit(() -> send(second, multipart(secondKey, audio, "audio/webm", ""), secondCsrf, true));
+
+                awaitStage(reachedPrecheck);
+                assertDatabaseWaiters(waiters, blocker.get());
+                assertThat(firstParts.get()).isPositive();
+                assertThat(uploadRoot.resolve("multipart")).isNotEmptyDirectory();
+                assertSaturated(rejected, rejectedKey, rejectedCsrf, rejectedParts);
+                verify(validator, times(2)).readBounded(any());
+                verify(validator, never()).validate(any(byte[].class));
+                verifyNoInteractions(context, gateway);
+
+                releaseDb.countDown();
+                lock.get(5, TimeUnit.SECONDS);
+                awaitStage(enteredMock);
+                assertSaturated(rejected, rejectedKey, rejectedCsrf, rejectedParts);
+                assertThat(uploadRoot.resolve("multipart")).isNotEmptyDirectory();
+                assertThat(uploadRoot.resolve("decoder")).isEmptyDirectory();
+
+                releaseMock.countDown();
+                awaitStage(reachedCleanup);
+                assertSaturated(rejected, rejectedKey, rejectedCsrf, rejectedParts);
+                assertThat(uploadRoot.resolve("multipart")).isNotEmptyDirectory();
+                verify(uploads, never()).release();
+
+                releaseCleanup.countDown();
+                accepted(one.get(5, TimeUnit.SECONDS), first, firstKey);
+                accepted(two.get(5, TimeUnit.SECONDS), second, secondKey);
+            }
+            finally {
+                releaseDb.countDown();
+                releaseMock.countDown();
+                releaseCleanup.countDown();
+            }
+        }
+        assertUploadFilesCleaned();
+        verify(uploads, timeout(5000).times(2)).release();
+        verify(gateway, times(2)).request(any());
+
+        accepted(post(rejected, rejectedKey, audio), rejected, rejectedKey);
+        verify(uploads, timeout(5000).times(3)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @Test
+    void authenticationAndCsrfRejectBeforeMultipartAccessOrSlotAcquisition() throws Exception {
+        var fixture = fixture(true);
+        var token = csrf(fixture);
+        var parts = multipartRequests.watch(fixture.path());
+        var anonymous = new Fixture(fixture.accountId(), fixture.childId(), fixture.conversationId(), "", "unrelated=1");
+        var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+
+        error(send(anonymous, body, token, true), 401, "AUTHENTICATION_REQUIRED");
+        error(send(fixture, body, token, false), 403, "CSRF_INVALID");
+
+        assertThat(parts.get()).isZero();
+        assertUploadFilesCleaned();
+        verifyNoInteractions(uploads, validator, context, gateway);
+        assertThat(count(fixture)).isZero();
+    }
+
+    @Test
+    void returnsSlotsAndDeletesFilesAfterSuccessReplayAndInputFailures() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var extra = "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nvalue\r\n";
+
+        var decoder = uploadRoot.resolve("decoder");
+        try (var events = decoder.getFileSystem().newWatchService()) {
+            decoder.register(events, StandardWatchEventKinds.ENTRY_CREATE);
+            accepted(post(fixture, key, audio), fixture, key);
+            assertThat(events.poll(5, TimeUnit.SECONDS)).isNotNull();
+        }
+        assertUploadFilesCleaned();
+        accepted(post(fixture, key, audio), fixture, key);
+        assertUploadFilesCleaned();
+        error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/webm", extra), token, true), 400, "VALIDATION_FAILED");
+        assertUploadFilesCleaned();
+        var corrupt = fixture(true);
+        error(post(corrupt, UUID.randomUUID(), Arrays.copyOf(audio, audio.length - 4)), 415, "AUDIO_FORMAT_UNSUPPORTED");
+        assertThat(count(corrupt)).isZero();
+        assertUploadFilesCleaned();
+
+        verify(uploads, timeout(5000).times(4)).release();
+        verify(gateway).request(any());
+        var next = fixture(true);
+        var nextKey = UUID.randomUUID();
+        accepted(post(next, nextKey, audio), next, nextKey);
+        assertUploadFilesCleaned();
     }
 
     @Test
@@ -383,6 +568,8 @@ class VoiceTurnPostTests {
         error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/ogg", ""), csrf, true), 415, "AUDIO_FORMAT_UNSUPPORTED");
         error(post(fixture, UUID.randomUUID(), new byte[] {0, 1, 2}), 415, "AUDIO_FORMAT_UNSUPPORTED");
         error(post(fixture, UUID.randomUUID(), new byte[VoiceAudioValidator.MAX_BYTES + 1]), 413, "AUDIO_TOO_LARGE");
+        assertUploadFilesCleaned();
+        verify(uploads, timeout(5000).times(4)).release();
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(context, gateway);
     }
@@ -475,6 +662,45 @@ class VoiceTurnPostTests {
         return HTTP.send(call.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(), HttpResponse.BodyHandlers.ofString());
     }
 
+    private void assertSaturated(Fixture fixture, UUID key, String csrf, AtomicInteger parts) throws Exception {
+        var response = send(fixture, multipart(key, audio, "audio/webm", ""), csrf, true);
+        error(response, 500, "INTERNAL_ERROR");
+        var detail = JSON.readTree(response.body()).path("error");
+        assertThat(detail.path("message").stringValue()).isEqualTo("요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.");
+        assertThat(detail.path("requestId").stringValue()).isNotBlank();
+        assertThat(response.body()).doesNotContain("PROCESS_BUSY");
+        assertThat(parts.get()).isZero();
+        assertThat(count(fixture)).isZero();
+    }
+
+    private void assertDatabaseWaiters(Collection<Integer> waiters, int blocker) throws InterruptedException {
+        assertThat(waiters).hasSize(2);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (waiters.stream().allMatch(pid -> Boolean.TRUE.equals(jdbc.queryForObject(
+                    "SELECT ? = ANY(pg_blocking_pids(?))", Boolean.class, blocker, pid)))) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("두 발화 요청이 PostgreSQL 잠금을 대기하지 않았습니다.");
+    }
+
+    private static void awaitStage(CountDownLatch stage) {
+        try {
+            assertThat(stage.await(12, TimeUnit.SECONDS)).isTrue();
+        }
+        catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("발화 검증 대기가 중단되었습니다.", failure);
+        }
+    }
+
+    private void assertUploadFilesCleaned() {
+        assertThat(uploadRoot.resolve("multipart")).isEmptyDirectory();
+        assertThat(uploadRoot.resolve("decoder")).isEmptyDirectory();
+    }
+
     private URI uri(String path) {
         return URI.create("http://localhost:" + port + path);
     }
@@ -530,6 +756,79 @@ class VoiceTurnPostTests {
     private record Fixture(UUID accountId, UUID childId, UUID conversationId, String sessionId, String cookie) {
         private String path() {
             return "/api/v1/children/%s/conversations/%s/turns".formatted(childId, conversationId);
+        }
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class MultipartObservations {
+
+        @Bean
+        MultipartRequestProbe multipartRequestProbe() {
+            return new MultipartRequestProbe();
+        }
+
+        @Bean
+        FilterRegistrationBean<Filter> multipartRequestObserver(MultipartRequestProbe probe) {
+            Filter observer = (request, response, chain) -> {
+                var http = (HttpServletRequest) request;
+                var accesses = probe.watched.get(http.getRequestURI());
+                if (accesses == null || !"POST".equals(http.getMethod())) {
+                    chain.doFilter(request, response);
+                    return;
+                }
+                chain.doFilter(new HttpServletRequestWrapper(http) {
+                    @Override
+                    public Collection<Part> getParts() throws IOException, ServletException {
+                        accesses.incrementAndGet();
+                        return super.getParts();
+                    }
+
+                    @Override
+                    public Part getPart(String name) throws IOException, ServletException {
+                        accesses.incrementAndGet();
+                        return super.getPart(name);
+                    }
+
+                    @Override
+                    public String getParameter(String name) {
+                        accesses.incrementAndGet();
+                        return super.getParameter(name);
+                    }
+
+                    @Override
+                    public Map<String, String[]> getParameterMap() {
+                        accesses.incrementAndGet();
+                        return super.getParameterMap();
+                    }
+
+                    @Override
+                    public Enumeration<String> getParameterNames() {
+                        accesses.incrementAndGet();
+                        return super.getParameterNames();
+                    }
+
+                    @Override
+                    public String[] getParameterValues(String name) {
+                        accesses.incrementAndGet();
+                        return super.getParameterValues(name);
+                    }
+                }, response);
+            };
+            var registration = new FilterRegistrationBean<>(observer);
+            registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
+            return registration;
+        }
+    }
+
+    private static class MultipartRequestProbe {
+        private final Map<String, AtomicInteger> watched = new ConcurrentHashMap<>();
+
+        private AtomicInteger watch(String path) {
+            return watched.computeIfAbsent(path, _ -> new AtomicInteger());
+        }
+
+        private void clear() {
+            watched.clear();
         }
     }
 }

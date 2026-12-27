@@ -17,6 +17,7 @@ import com.dodamdodam.backend.child.exception.ChildException;
 import com.dodamdodam.backend.conversation.application.ConversationEndService;
 import com.dodamdodam.backend.conversation.application.ConversationResumeService;
 import com.dodamdodam.backend.conversation.application.TurnAcceptanceService;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceUploadAdmission;
 import com.dodamdodam.backend.conversation.application.ConversationService;
 import com.dodamdodam.backend.conversation.api.ConversationStartResponseFilter;
 import com.dodamdodam.backend.global.auth.CsrfAccessDeniedHandler;
@@ -118,6 +119,7 @@ class ChildHomeControllerTests {
     @MockitoBean private ConversationResumeService resumes;
     @MockitoBean private ConversationEndService ends;
     @MockitoBean private TurnAcceptanceService turns;
+    @MockitoBean private VoiceUploadAdmission uploads;
     @MockitoBean private JdbcIndexedSessionRepository sessions;
     // 운영 쿠키 필터의 명시적 빈 이름과 테스트 대체 빈을 일치시킨다.
     @MockitoBean(name = "cookieSerializer") private CookieSerializer cookies;

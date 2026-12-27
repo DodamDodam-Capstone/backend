@@ -14,6 +14,9 @@ import com.dodamdodam.backend.conversation.dto.EndConversationResult;
 import com.dodamdodam.backend.conversation.dto.EndConversationResult.EndPendingReceipt;
 import com.dodamdodam.backend.conversation.dto.TurnView;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
+import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceUploadAdmission;
+import com.dodamdodam.backend.global.error.ApiErrorResponses;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import io.micrometer.observation.ObservationRegistry;
 import jakarta.servlet.FilterChain;
@@ -34,6 +37,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.web.firewall.CompositeRequestRejectedHandler;
@@ -72,6 +76,7 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
     private final ConversationResumeService resumes;
     private final ConversationEndService ends;
     private final TurnAcceptanceService turns;
+    private final VoiceUploadAdmission uploads;
     private final ChildExceptionHandler childErrors;
     private final ConversationExceptionHandler conversationErrors;
     private final JsonMapper json;
@@ -79,13 +84,15 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
     /** Security가 인증을 마친 경로의 요청·응답을 보호한다. */
     public ConversationActionResponseFilter(SecurityFilterProperties security,
             AuthenticatedSessionService authentication,
-            ConversationResumeService resumes, ConversationEndService ends, TurnAcceptanceService turns, ChildExceptionHandler childErrors,
+            ConversationResumeService resumes, ConversationEndService ends, TurnAcceptanceService turns,
+            VoiceUploadAdmission uploads, ChildExceptionHandler childErrors,
             ConversationExceptionHandler conversationErrors, JsonMapper json) {
         this.order = Math.addExact(security.getOrder(), 1);
         this.authentication = authentication;
         this.resumes = resumes;
         this.ends = ends;
         this.turns = turns;
+        this.uploads = uploads;
         this.childErrors = childErrors;
         this.conversationErrors = conversationErrors;
         this.json = json;
@@ -139,11 +146,34 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
                 });
     }
 
-    /** MVC 오류는 그대로 전달하고 접수가 끝난 요청만 전송 전에 재검증한다. */
+    /** 인증 이후 MVC가 음성 파트를 읽기 전에 원본 보관 슬롯을 얻는다. */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         boolean submitting = TURN.matches(request);
+        if (submitting) {
+            try {
+                uploads.acquire();
+            }
+            catch (VoiceValidationException busy) {
+                writeError(response, ApiErrorResponses.internalError(response));
+                return;
+            }
+        }
+        try {
+            filterResponse(request, response, chain, submitting);
+        }
+        finally {
+            // 지연 multipart 파싱과 DispatcherServlet의 파트 정리까지 같은 슬롯으로 보호한다.
+            if (submitting) {
+                uploads.release();
+            }
+        }
+    }
+
+    /** MVC 오류는 그대로 전달하고 접수가 끝난 요청만 전송 전에 재검증한다. */
+    private void filterResponse(HttpServletRequest request, HttpServletResponse response, FilterChain chain,
+                                boolean submitting) throws ServletException, IOException {
         // 이어하기·종료의 빈 본문 검사만 여기에서 수행하고 multipart 원본은 MVC에 전달한다.
         if (!submitting && (request.getContentLengthLong() > 0 || request.getInputStream().read() != -1)) {
             writeError(response, ConversationException.validation("body"));
@@ -264,6 +294,11 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
                 ? childErrors.handle(child, response)
                 : conversationErrors.handle(rejection instanceof ConversationException conversation
                         ? conversation : new ConversationException(rejection), response);
+        writeError(response, error);
+    }
+
+    /** 기존 오류 정책이 생성한 상태와 본문을 그대로 출력한다. */
+    private void writeError(HttpServletResponse response, ResponseEntity<?> error) throws IOException {
         response.setStatus(error.getStatusCode().value());
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);

@@ -171,14 +171,20 @@ CI와 Docker 런타임은 배포판의 FFmpeg 패키지를 설치합니다.
 | --- | --- | --- |
 | `VOICE_FFMPEG`, `VOICE_FFPROBE` | `ffmpeg`, `ffprobe` | PATH에서 찾는 실행 파일명 또는 신뢰할 수 있는 절대 경로 |
 | `VOICE_TEMP_DIRECTORY` | JVM 임시 디렉터리 | 실행 계정이 읽고 쓸 수 있는 디렉터리. Compose에서는 64 MiB tmpfs |
+| `SPRING_SERVLET_MULTIPART_LOCATION` | 서블릿 컨테이너 임시 디렉터리 | multipart 원본 저장 위치. 지정할 때는 실행 계정이 쓸 수 있는 디렉터리를 준비합니다. Compose에서는 디코더 사본과 같은 tmpfs를 사용합니다. |
 | `VOICE_VALIDATION_TIMEOUT` | `5s` | probe와 decode를 합한 실행 시간. 0초 초과 60초 이하 |
-| `VOICE_VALIDATION_MAX_CONCURRENT` | `2` | 동시 파일·프로세스 검증 수. 1~32, 포화 시 대기열 없이 실패 |
+| `VOICE_VALIDATION_MAX_CONCURRENT` | `2` | 업로드 원본 보관과 FFmpeg 검증에 각각 적용하는 동시성 한도. 1~32, 포화 시 대기열 없이 실패 |
 
 로컬과 CI는 프로세스 동시성, 실행 시간, 스레드 수, 단일 메모리 할당 및 출력 크기를 제한합니다.
-Compose의 app 서비스는 CPU 2개, 메모리 1536 MiB, PID 384개로 제한하고 임시 음성을 tmpfs에 둡니다.
-발화 POST는 Spring MVC의 지연 multipart 파싱을 사용합니다. 파일은 10 MiB, 요청 전체는 두 파트의 헤더와
-boundary를 포함해 11 MiB까지 허용합니다. 기존 Security의 로그인·CSRF 검사 뒤에 파트를 읽습니다.
-동시성을 높일 때는 검증당 최대 10 MiB를 기준으로 임시 공간과 메모리를 함께 산정합니다.
+Compose의 app 서비스는 CPU 2개, 메모리 1536 MiB, PID 384개로 제한합니다. 서블릿 multipart 원본과 디코더 사본을
+`/tmp/voice-validation`의 64 MiB tmpfs에 저장하며 동시성은 2로 설정합니다. 파일 10 MiB와 multipart 요청
+전체 11 MiB 한도에서 요청당 최대 21 MiB, 2건에 42 MiB를 보수적으로 산정합니다.
+동시성을 높일 때는 `compose.yaml`의 동시성 설정과 tmpfs 용량을 함께 조정하고 파일시스템 여유 공간을 둡니다.
+JVM 힙은 원본 배열과 AI 요청의 복사본까지 별도로 산정합니다.
+
+발화 POST는 지연 multipart 파싱을 사용합니다. 업로드 슬롯은 로그인·CSRF 검사가 끝난 뒤 파싱 전에 확보하며,
+원본 바이트 사용과 서블릿 파트 정리가 끝나면 반환합니다. 포화 상태에는 기존 공통 `500 INTERNAL_ERROR` 응답을 사용합니다.
+같은 키 재전송도 원본을 비교해야 하므로 업로드 슬롯이 필요합니다.
 프로세스 강제 종료나 호스트 장애가 일어나면 일반 디스크의 임시 파일이 남을 수 있으므로, 운영에서는
 수명이 제한된 전용 임시 공간을 사용합니다. 5초 실행 한도는 발화 처리 기한 20초와 별개입니다.
 
@@ -785,7 +791,7 @@ order 값부터 진행하며, `H`는 `Ordered.HIGHEST_PRECEDENCE`(`Integer.MIN_V
 | Spring Session `SessionRepositoryFilter` | `H + 50` | 요청의 HttpSession을 JDBC 세션으로 연결하고 응답 커밋 시 native 세션을 저장합니다. |
 | Spring Security 위임 필터 (`springSecurityFilterChain`) | `-100` | [SecurityConfig](../src/main/java/com/dodamdodam/backend/global/config/SecurityConfig.java)의 보안 필터 체인을 실행합니다. |
 | [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 보안 체인이 다음 서블릿 필터를 호출하는 동안 인증 문맥을 유지한 채 대화 시작 성공 응답을 전송 전에 재검사합니다. |
-| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문을 확인합니다. 이어하기·종료·발화 POST를 전송하기 전에 접근 권한을 다시 검사하며 종료·발화 응답은 최신 결과로 교체합니다. |
+| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문을 확인합니다. 발화 POST는 MVC 진입부터 서블릿 파트 정리까지 업로드 슬롯으로 보호합니다. 이어하기·종료·발화 응답을 전송하기 전에 접근 권한을 다시 검사합니다. |
 | [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Security 위임 필터 order + 2, 기본 `-98` | Home 성공 본문을 보류하고 별도 업무 Tx로 인증·현재 상태를 재검사해 최신 Home으로 교체합니다. |
 
 `H + 50`과 `-100`은 현재 Spring Session 4.1.1·Spring Boot 4.1.2의 기본값을 사용합니다.

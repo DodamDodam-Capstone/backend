@@ -32,6 +32,8 @@ services:
     environment:
       SPRING_DOCKER_COMPOSE_ENABLED: "false"
       VOICE_TEMP_DIRECTORY: /tmp/voice-validation
+      SPRING_SERVLET_MULTIPART_LOCATION: /tmp/voice-validation
+      VOICE_VALIDATION_MAX_CONCURRENT: "2"
       DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-dodamdodam}
       DB_USERNAME: ${POSTGRES_USER:-dodamdodam}
       DB_PASSWORD: ${POSTGRES_PASSWORD:-dodamdodam_local}
