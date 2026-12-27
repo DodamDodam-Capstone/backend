@@ -128,8 +128,7 @@ FE는 아이 등록 흐름으로 이동한다. 별도 `hasChild` 필드를 추�
 [P0의 아이 홈 진입 절차](p0/api/09-diagrams.md#section-13-4)는 새로 아이를 등록한 경우와
 기존 아이를 선택한 경우에 모두 적용한다. 아이 화면으로 전환하기 전에
 [`POST /api/v1/guardian/lock`](p0/api/04-guardian.md#operation-lockguardian)의 204 응답을 확인한다.
-두 GET은 보호자 권한이나 미사용 PIN 인증을 해제하지 않는다. 잠금 API는
-[SCRUM-98](https://dodamdodam.atlassian.net/browse/SCRUM-98)에서 구현할 예정이다.
+두 GET은 보호자 권한이나 미사용 PIN 인증을 해제하지 않는다.
 
 두 GET 사이에도 다른 탭에서 등록을 마칠 수 있다. [등록 결과 복구](https://github.com/DodamDodam-Capstone/frontend/pull/69) 시
 같은 계정의 최신 응답을 대조하고 등록 POST를 자동으로 재전송하지 않는다.
@@ -140,6 +139,35 @@ FE는 아이 등록 흐름으로 이동한다. 별도 `hasChild` 필드를 추�
 | 409 또는 응답 유실 후 목록에 아이가 있음 | 목록의 아이 ID와 최신 `/auth/me`의 ID를 대조한다. 세션이 만료됐다면 같은 계정으로 다시 로그인해 조회한다. |
 | 전송 실패·5xx 이후 사용자가 재조회한 목록이 비어 있음 | 해당 요청이 끝난 뒤 시작한 조회이고 최신 `/auth/me`도 `childId=null`일 때만 입력을 유지한 채 등록 재개를 허용한다. |
 | 409 뒤 빈 목록, ID 불일치, 이전 계정의 늦은 응답 | 등록을 다시 열지 않고 현재 계정의 상태를 재확인한다. |
+
+## 아이 모드로 전환할 때
+
+[SCRUM-98](https://dodamdodam.atlassian.net/browse/SCRUM-98)의 잠금은 현재 로그인에만 적용된다.
+아이를 선택하거나 보호자 영역 전체에서 아이 모드로 나갈 때 이전 기록을 먼저 숨긴다.
+세션과 CSRF 쿠키를 유지하고 `GET /api/v1/auth/csrf`에서 받은 값을 `X-XSRF-TOKEN` 헤더에 넣어
+`POST /api/v1/guardian/lock`을 보낸다. 본문은 0바이트로 두고 Content-Type은 생략할 수 있다.
+`{}`나 공백도 보내지 않는다. 보호자 내부 이동이나 PIN 이메일 재인증 중에는 일괄 호출하지 않는다.
+
+| 응답 | 화면에서 할 일 |
+| --- | --- |
+| 204, 본문 없음 | 아이 홈으로 이동한다. PIN 미설정·이미 잠김·반복 요청도 같은 응답이다. |
+| 400 `VALIDATION_FAILED`, 413 `REQUEST_TOO_LARGE`, 415 `UNSUPPORTED_MEDIA_TYPE` | 요청 본문을 제거하고 잘못 지정한 Content-Type을 수정한다. |
+| 401 `AUTHENTICATION_REQUIRED` | 로그인을 복구하고 현재 계정과 전환 대상을 다시 확인한다. |
+| 403 `CSRF_INVALID` | CSRF를 다시 발급받고 전환 의사를 확인한 뒤 다시 시도한다. |
+| 429 `RATE_LIMITED` | `Retry-After`에 지정된 초만큼 기다린다. |
+| 503 `AUTH_STATE_UNAVAILABLE` 또는 응답 유실 | 기록을 숨긴 채 전환을 보류한다. 현재 계정을 다시 확인한 뒤 사용자가 잠금을 재시도한다. |
+
+실패 시 아이 화면으로 넘어가지 않는다. 이전 요청을 뒤늦게 자동 재전송하면 그사이 새로 발급한
+PIN 설정·재설정 인증번호와 토큰도 폐기된다. `guardianUnlockedUntil=null`만으로 잠금 완료를 판단할 수 없다.
+
+성공 직후 같은 쿠키로 `GET /api/v1/auth/me`를 호출하면 `accountId`, `childId`, `hasPin`은
+그대로이고 `guardianUnlockedUntil`은 null이다. 본인 기록 목록·검색·상세는 PIN을 다시 확인할 때까지
+403 `GUARDIAN_UNLOCK_REQUIRED`로 거부된다. 같은 로그인 문맥을 공유하는 탭의 이후 요청에도 적용된다.
+별도 로그인과 진행 중인 아이 대화는 유지된다.
+
+[SCRUM-147](https://dodamdodam.atlassian.net/browse/SCRUM-147)은 보호자 영역 이탈과 실패 시 화면 차단,
+[SCRUM-133](https://dodamdodam.atlassian.net/browse/SCRUM-133)은 신규 등록 후 홈 진입,
+[SCRUM-151](https://dodamdodam.atlassian.net/browse/SCRUM-151)은 실제 서버에서 잠금 후 기록 접근을 확인한다.
 
 ## 오류와 확인 방법
 
