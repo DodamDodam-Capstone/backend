@@ -18,6 +18,7 @@ import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.Part;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -215,11 +216,8 @@ class VoiceTurnPostTests {
     void acceptsExactlyTenMebibytesAtTheMultipartAndDecoderBoundary() throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
-        var exactLimit = Arrays.copyOf(audio, VoiceAudioValidator.MAX_BYTES);
-        // 길이 미지정 Segment 안에 EBML Void를 추가해 실제 WebM의 파일 크기만 늘린다.
-        ByteBuffer.wrap(exactLimit, audio.length, 5).put((byte) 0xec).putInt(0x10000000 | (exactLimit.length - audio.length - 5));
 
-        accepted(post(fixture, key, exactLimit), fixture, key);
+        accepted(post(fixture, key, paddedAudio(VoiceAudioValidator.MAX_BYTES)), fixture, key);
 
         assertThat(state(fixture)).isEqualTo("PROCESSING");
         verify(gateway).request(any());
@@ -496,6 +494,48 @@ class VoiceTurnPostTests {
         accepted(post(rejected, rejectedKey, audio), rejected, rejectedKey);
         verify(uploads, timeout(5000).times(3)).release();
         assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {3, 10})
+    void returnsCommonErrorForLargeUploadsWhenSlotsAreFull(int sizeMebibytes) throws Exception {
+        var fixture = fixture(true);
+        var token = csrf(fixture);
+        var parts = multipartRequests.watch(fixture.path());
+        var body = multipart(UUID.randomUUID(), paddedAudio(sizeMebibytes * 1024 * 1024), "audio/webm", "");
+        doThrow(new VoiceValidationException(VoiceValidationException.Reason.PROCESS_BUSY)).when(uploads).acquire();
+
+        // 일반 고정 길이 HTTP 전송으로 서버가 본문을 읽기 전에 거부하는 경로를 검증한다.
+        var connection = (HttpURLConnection) uri(fixture.path()).toURL().openConnection();
+        connection.setConnectTimeout(5_000);
+        connection.setReadTimeout(5_000);
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + token);
+        connection.setRequestProperty("X-XSRF-TOKEN", token);
+        connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + BOUNDARY);
+        connection.setFixedLengthStreamingMode(body.length);
+        connection.setDoOutput(true);
+        try {
+            try (var output = connection.getOutputStream()) {
+                output.write(body);
+            }
+            assertThat(connection.getResponseCode()).isEqualTo(500);
+            assertThat(connection.getContentType()).startsWith(MediaType.APPLICATION_JSON_VALUE);
+            try (var input = connection.getErrorStream()) {
+                assertThat(input).isNotNull();
+                assertSaturationError(JSON.readTree(input), connection.getHeaderField("X-Request-ID"));
+            }
+        }
+        finally {
+            connection.disconnect();
+        }
+
+        assertThat(parts.get()).isZero();
+        assertThat(count(fixture)).isZero();
+        assertUploadFilesCleaned();
+        verify(uploads).acquire();
+        verify(uploads, never()).release();
+        verifyNoInteractions(validator, context, gateway);
     }
 
     @Test
@@ -819,13 +859,21 @@ class VoiceTurnPostTests {
 
     private void assertSaturated(Fixture fixture, UUID key, String csrf, AtomicInteger parts) throws Exception {
         var response = send(fixture, multipart(key, audio, "audio/webm", ""), csrf, true);
-        error(response, 500, "INTERNAL_ERROR");
-        var detail = JSON.readTree(response.body()).path("error");
-        assertThat(detail.path("message").stringValue()).isEqualTo("요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.");
-        assertThat(detail.path("requestId").stringValue()).isNotBlank();
-        assertThat(response.body()).doesNotContain("PROCESS_BUSY");
+        assertThat(response.statusCode()).isEqualTo(500);
+        assertSaturationError(JSON.readTree(response.body()), response.headers().firstValue("X-Request-ID").orElseThrow());
         assertThat(parts.get()).isZero();
         assertThat(count(fixture)).isZero();
+    }
+
+    private void assertSaturationError(JsonNode body, String requestId) {
+        assertThat(body.propertyNames()).containsExactly("error");
+        var detail = body.path("error");
+        assertThat(detail.propertyNames()).containsExactlyInAnyOrder("code", "message", "requestId", "fields");
+        assertThat(detail.path("code").stringValue()).isEqualTo("INTERNAL_ERROR");
+        assertThat(detail.path("message").stringValue()).isEqualTo("요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.");
+        assertThat(detail.path("requestId").stringValue()).isNotBlank().isEqualTo(requestId);
+        assertThat(detail.path("fields").isArray()).isTrue();
+        assertThat(detail.path("fields").size()).isZero();
     }
 
     private void assertDatabaseWaiters(Collection<Integer> waiters, int blocker) throws InterruptedException {
@@ -857,6 +905,13 @@ class VoiceTurnPostTests {
 
     private URI uri(String path) {
         return URI.create("http://localhost:" + port + path);
+    }
+
+    private static byte[] paddedAudio(int size) {
+        var padded = Arrays.copyOf(audio, size);
+        // 길이 미지정 Segment에 EBML Void를 덧붙여 실제 WebM의 길이만 늘린다.
+        ByteBuffer.wrap(padded, audio.length, 5).put((byte) 0xec).putInt(0x10000000 | (size - audio.length - 5));
+        return padded;
     }
 
     private byte[] multipart(UUID key, byte[] bytes, String mediaType, String extra) {
