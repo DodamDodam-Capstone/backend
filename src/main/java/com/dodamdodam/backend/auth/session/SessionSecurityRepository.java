@@ -150,6 +150,7 @@ public class SessionSecurityRepository {
         }
     }
 
+    /** 로그아웃·세션 교체 시 로그인 문맥과 미사용 PIN 자격을 함께 폐기하며, 유효한 문맥이 없으면 false를 반환한다. */
     @Transactional
     public boolean revokeCurrentContext(UUID accountId, UUID securityContextId) {
         var accountVersions = jdbcTemplate.queryForList(
