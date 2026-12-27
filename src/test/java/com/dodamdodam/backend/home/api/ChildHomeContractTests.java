@@ -18,6 +18,7 @@ import com.dodamdodam.backend.home.dto.ChildHome;
 import com.dodamdodam.backend.home.application.ChildHomeService;
 import com.jayway.jsonpath.JsonPath;
 import jakarta.servlet.http.Cookie;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -568,6 +569,40 @@ class ChildHomeContractTests {
         assertThat(time("SELECT processing_deadline_at FROM conversation_turns WHERE id = ?", pending.turn().turnId()))
                 .isEqualTo(pending.processingDeadlineAt().toInstant());
         assertThat(link(browser, conversation)).isEqualTo(originalLink);
+    }
+
+    /** 최초 조회 이후의 삭제를 재검사하고 HTTP 헤더 뒤에 실제 바이트가 남지 않는지 확인한다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void realHeadReturnsNoBodyAndRechecksChildAccess(boolean deleteAfterLookup) throws Exception {
+        var browser = authenticated();
+        var child = child(browser.accountId(), JOINED);
+        var pause = responseGate.pauseNext();
+        try (var socket = new Socket("localhost", port)) {
+            socket.setSoTimeout((int) Duration.ofSeconds(20).toMillis());
+            var request = "HEAD /api/v1/children/" + child + "/home HTTP/1.1\r\n"
+                    + "Host: localhost:" + port + "\r\n"
+                    + "Cookie: " + browser.cookie().getName() + "=" + browser.cookie().getValue() + "\r\n"
+                    + "Connection: close\r\n\r\n";
+            try {
+                socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                assertThat(pause.ready.await(10, TimeUnit.SECONDS)).as("초기 Home Tx 커밋 후 응답 대기").isTrue();
+                if (deleteAfterLookup) {
+                    assertThat(jdbc.update("DELETE FROM children WHERE id = ?", child)).isEqualTo(1);
+                }
+            } finally {
+                pause.resume.countDown();
+            }
+
+            // HEAD 본문을 해석하지 않는 HTTP 클라이언트 대신 연결이 닫힐 때까지 읽는다.
+            var response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+            var message = response.split("\r\n\r\n", 2);
+            assertThat(message.length).isEqualTo(2);
+            var status = deleteAfterLookup ? 404 : 200;
+            assertThat(message[0].lines().findFirst().orElseThrow()).startsWith("HTTP/1.1 " + status + " ");
+            assertThat(message[0].lines()).anyMatch(line -> line.matches("(?i)content-length: [1-9][0-9]*"));
+            assertThat(message[1]).as("실제 HEAD 응답 본문").isEmpty();
+        }
     }
 
     @ParameterizedTest

@@ -308,7 +308,7 @@ class ChildHomeResponseFilterTests {
     }
 
     @ParameterizedTest
-    @CsvSource({"POST,/home", "HEAD,/home", "GET,/home/", "GET,/home/extra", "GET,/conversations", "GET,/homebrew"})
+    @CsvSource({"POST,/home", "HEAD,/home/extra", "GET,/home/", "GET,/home/extra", "GET,/conversations", "GET,/homebrew"})
     void otherMethodsAndPathsAreNotWrapped(String method, String suffix) throws Exception {
         var other = new MockHttpServletRequest(method, "/api/v1/children/" + CHILD + suffix);
         filter.doFilter(other, response, (req, res) -> assertThat(res).isSameAs(response));
