@@ -76,7 +76,9 @@ class StoredSessionConfigurationTests {
             Session inside = authentication.requireCurrentStoredSession(fixture.id(), fixture.context());
             assertThat(inside.<UUID>getAttribute(AuthenticatedSessionService.ACCOUNT_ID)).isEqualTo(fixture.context().accountId());
             assertThat(inside.<String>getAttribute("hidden-marker")).isNull();
-            authentication.requireCurrentStoredSession(fixture.id(), fixture.context());
+            Session locked = authentication.requireCurrentStoredSessionWithKeyShare(fixture.id(), fixture.context());
+            assertThat(locked.<UUID>getAttribute(AuthenticatedSessionService.ACCOUNT_ID)).isEqualTo(fixture.context().accountId());
+            assertThat(locked.<String>getAttribute("hidden-marker")).isNull();
         });
 
         assertThat(jdbc.queryForMap("SELECT * FROM validation_sessions WHERE SESSION_ID = ?", fixture.id())).isEqualTo(before);
@@ -90,7 +92,7 @@ class StoredSessionConfigurationTests {
         sessions.deleteById(fixture.id());
 
         assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(_ ->
-                authentication.requireCurrentStoredSession(fixture.id(), fixture.context())))
+                authentication.requireCurrentStoredSessionWithKeyShare(fixture.id(), fixture.context())))
                 .isInstanceOf(org.springframework.security.authentication.InsufficientAuthenticationException.class);
     }
 

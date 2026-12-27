@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -63,6 +64,7 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.Ordered;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -363,6 +365,45 @@ class VoiceTurnPostTests {
     }
 
     @Test
+    void holdsJdbcSessionLockUntilNewTurnAcceptanceCommits() throws Exception {
+        var fixture = fixture(true);
+        var probe = new TransactionTemplate(transactions);
+        probe.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        var lockState = new AtomicReference<String>();
+        var repository = AopTestUtils.<ConversationTurnRepository>getUltimateTargetObject(turns);
+        doAnswer(invocation -> {
+            var inserted = invocation.callRealMethod();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void beforeCommit(boolean readOnly) {
+                    // 데이터를 변경하지 않고 삭제와 충돌하는 행 잠금이 남아 있는지 검사한다.
+                    try {
+                        probe.executeWithoutResult(_ -> jdbc.queryForObject("""
+                                SELECT SESSION_ID FROM SPRING_SESSION WHERE SESSION_ID = ? FOR UPDATE NOWAIT
+                                """, String.class, fixture.sessionId()));
+                        lockState.set("lock acquired");
+                    }
+                    catch (DataAccessException failure) {
+                        if (failure.getMostSpecificCause() instanceof SQLException sqlFailure) {
+                            lockState.set(sqlFailure.getSQLState());
+                        }
+                        else {
+                            throw failure;
+                        }
+                    }
+                }
+            });
+            return inserted;
+        }).when(repository).insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
+
+        var key = UUID.randomUUID();
+        accepted(post(fixture, key, audio), fixture, key);
+
+        assertThat(lockState.get()).isEqualTo("55P03");
+        verify(gateway).request(any());
+    }
+
+    @Test
     void uploadSlotsCoverDatabaseWaitMockAndServletCleanup() throws Exception {
         var first = fixture(true);
         var second = fixture(true);
@@ -416,6 +457,7 @@ class VoiceTurnPostTests {
                 var two = worker.submit(() -> send(second, multipart(secondKey, audio, "audio/webm", ""), secondCsrf, true));
 
                 awaitStage(reachedPrecheck);
+                assertThat(waiters).hasSize(2);
                 assertDatabaseWaiters(waiters, blocker.get());
                 assertThat(firstParts.get()).isPositive();
                 assertThat(uploadRoot.resolve("multipart")).isNotEmptyDirectory();
@@ -545,20 +587,45 @@ class VoiceTurnPostTests {
     }
 
     @Test
-    void rollsBackTurnWhenJdbcSessionIsDeletedAfterInsert() throws Exception {
+    void rollsBackTurnWhenConcurrentJdbcSessionDeletionCommitsFirst() throws Exception {
         var fixture = fixture(true);
-        var separateCommit = new TransactionTemplate(transactions);
-        separateCommit.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        var reachedInsert = new CountDownLatch(1);
+        var deletionStarted = new CountDownLatch(1);
+        var allowDeletionCommit = new CountDownLatch(1);
+        var acceptancePid = new AtomicInteger();
+        var deletionPid = new AtomicInteger();
         doAnswer(invocation -> {
             var inserted = invocation.callRealMethod();
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
             assertThat(count(fixture)).isEqualTo(1);
-            separateCommit.executeWithoutResult(_ -> sessions.deleteById(fixture.sessionId()));
+            acceptancePid.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+            reachedInsert.countDown();
+            awaitStage(deletionStarted);
             return inserted;
         }).when(AopTestUtils.<ConversationTurnRepository>getUltimateTargetObject(turns))
                 .insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
 
-        error(post(fixture, UUID.randomUUID(), audio), 401, "AUTHENTICATION_REQUIRED");
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = worker.submit(() -> post(fixture, UUID.randomUUID(), audio));
+            var deletion = worker.submit(() -> new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+                awaitStage(reachedInsert);
+                deletionPid.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                assertThat(jdbc.update("DELETE FROM SPRING_SESSION WHERE SESSION_ID = ?", fixture.sessionId())).isEqualTo(1);
+                deletionStarted.countDown();
+                awaitStage(allowDeletionCommit);
+            }));
+            try {
+                awaitStage(deletionStarted);
+                assertDatabaseWaiters(List.of(acceptancePid.get()), deletionPid.get());
+                assertThat(count(fixture)).isZero();
+                verifyNoInteractions(context, gateway);
+            }
+            finally {
+                allowDeletionCommit.countDown();
+            }
+            deletion.get(5, TimeUnit.SECONDS);
+            error(pending.get(5, TimeUnit.SECONDS), 401, "AUTHENTICATION_REQUIRED");
+        }
 
         assertOnlyJdbcSessionDeleted(fixture);
         assertThat(count(fixture)).isZero();
@@ -762,7 +829,6 @@ class VoiceTurnPostTests {
     }
 
     private void assertDatabaseWaiters(Collection<Integer> waiters, int blocker) throws InterruptedException {
-        assertThat(waiters).hasSize(2);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < deadline) {
             if (waiters.stream().allMatch(pid -> Boolean.TRUE.equals(jdbc.queryForObject(
@@ -771,7 +837,7 @@ class VoiceTurnPostTests {
             }
             Thread.sleep(10);
         }
-        throw new AssertionError("두 발화 요청이 PostgreSQL 잠금을 대기하지 않았습니다.");
+        throw new AssertionError("예상한 PostgreSQL 잠금 대기가 확인되지 않았습니다.");
     }
 
     private static void awaitStage(CountDownLatch stage) {

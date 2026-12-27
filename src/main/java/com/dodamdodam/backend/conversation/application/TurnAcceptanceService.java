@@ -120,13 +120,15 @@ public class TurnAcceptanceService {
         var stored = turns.insertProcessing(UUID.randomUUID(), conversationId, clientRequestId, hash, sequence,
                 createdAt, createdAt.plus(properties.processingTimeout()));
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-        // INSERT 중 저장 세션이 무효화된 경우 이 트랜잭션의 접수도 함께 롤백한다.
-        requireStoredSessionForAcceptance(session, sessionId);
+        // 기존 업무 행을 모두 잠근 뒤 저장 세션의 삭제와 접수 커밋 순서를 확정한다.
+        if (sessionId != null) {
+            authentication.requireCurrentStoredSessionWithKeyShare(sessionId, session);
+        }
         requireAccepting(conversation, conversations.currentTime());
         return new AcceptanceDecision(stored, true);
     }
 
-    /** HTTP 접수만 현재 READ COMMITTED 트랜잭션에서 저장 세션과 기대 문맥을 대조한다. */
+    /** 신규 HTTP 접수의 INSERT 전에 저장 세션과 기대 문맥을 대조한다. */
     private void requireStoredSessionForAcceptance(AuthenticatedSession session, @Nullable String sessionId) {
         if (sessionId != null) {
             authentication.requireCurrentStoredSession(sessionId, session);
