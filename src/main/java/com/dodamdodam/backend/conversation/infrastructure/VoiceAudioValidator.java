@@ -80,15 +80,17 @@ public class VoiceAudioValidator {
         }
     }
 
-    /** 허용 컨테이너 안의 실제 Opus 디코딩을 검증하고 임시 파일을 정리한다. */
+    /** 원본과 프로브의 트랙 선언을 대조한 뒤 실제 디코딩을 검증한다. */
     private void validateContent(byte[] bytes) {
-        if (!WebmHeader.isWebm(bytes)) {
+        int declaredTracks = WebmHeader.declaredOpusTracks(bytes);
+        if (declaredTracks == 0) {
             throw new VoiceValidationException(INVALID_AUDIO);
         }
         try (var file = createTempFile()) {
             write(file.path(), bytes);
             long deadline = System.nanoTime() + properties.timeout().toNanos();
-            decode(file.path(), deadline, probe(file.path(), deadline));
+            probe(file.path(), deadline, declaredTracks);
+            decode(file.path(), deadline, declaredTracks);
         }
     }
 
@@ -106,8 +108,8 @@ public class VoiceAudioValidator {
         }
     }
 
-    /** 모든 미디어 트랙을 조회하고 하나 이상의 Opus 오디오 트랙만 포함됐는지 확인한다. */
-    private int probe(Path file, long deadline) {
+    /** 프로브가 보고한 모든 트랙의 형식과 개수를 원본의 Opus 선언과 대조한다. */
+    private void probe(Path file, long deadline, int declaredTracks) {
         var tracks = new AtomicInteger();
         boolean success = processes.run(List.of(properties.ffprobe(), "-v", "error", "-max_alloc", MAX_ALLOCATION,
                 "-protocol_whitelist", "file", "-f", "matroska", "-show_entries", "stream=codec_name,codec_type",
@@ -115,10 +117,9 @@ public class VoiceAudioValidator {
                     requireOpusAudioTrack(line);
                     tracks.incrementAndGet();
                 });
-        if (!success || tracks.get() == 0) {
+        if (!success || tracks.get() != declaredTracks) {
             throw new VoiceValidationException(INVALID_AUDIO);
         }
-        return tracks.get();
     }
 
     /** ffprobe의 트랙 한 줄에 필드 순서와 관계없이 두 필드가 정확히 있어야 한다. */

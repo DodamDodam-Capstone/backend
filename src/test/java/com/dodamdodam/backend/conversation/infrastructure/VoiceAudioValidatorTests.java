@@ -20,6 +20,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class VoiceAudioValidatorTests {
 
+    private static final String WEBM_HEADER = "1a45dfa3874282847765626d";
+    private static final String OPUS_TRACKS = "1654ae6b8dae8b8381028686415f4f505553";
+    private static final String OPEN_CLUSTER = "1f43b675ffe78100";
+
     @TempDir Path temp;
 
     @Test
@@ -31,13 +35,38 @@ class VoiceAudioValidatorTests {
         assertThat(temp).isEmptyDirectory();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"92", "ff"})
+    void readsOpusDeclarationsInSizedAndOpenSegments(String segmentSize) {
+        byte[] audio = HexFormat.of().parseHex(WEBM_HEADER + "18538067" + segmentSize + OPUS_TRACKS);
+        assertThat(WebmHeader.declaredOpusTracks(audio)).isEqualTo(1);
+    }
+
     @Test
-    void distinguishesDocTypeAndRejectsTruncatedSegment() {
-        var hex = HexFormat.of();
-        assertThat(WebmHeader.isWebm(hex.parseHex("1a45dfa3874282847765626d18538067ff"))).isTrue();
-        assertThat(WebmHeader.isWebm(hex.parseHex("1a45dfa38b4282886d6174726f736b6118538067ff"))).isFalse();
-        assertThat(WebmHeader.isWebm(hex.parseHex("1a45dfa3874282847765626d1853806790"))).isFalse();
-        assertThat(WebmHeader.isWebm(hex.parseHex("1a45dfa3874282847765"))).isFalse();
+    void readsConsecutiveOpenClustersWithoutLosingTrackDeclarations() {
+        byte[] audio = HexFormat.of().parseHex(WEBM_HEADER + "18538067ff" + OPUS_TRACKS + OPEN_CLUSTER + OPEN_CLUSTER);
+        assertThat(WebmHeader.declaredOpusTracks(audio)).isEqualTo(1);
+    }
+
+    @Test
+    void permitsTrailingVoidOutsideSizedSegment() {
+        byte[] audio = HexFormat.of().parseHex(WEBM_HEADER + "1853806792" + OPUS_TRACKS + "ec8100");
+        assertThat(WebmHeader.declaredOpusTracks(audio)).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "1a45dfa38b4282886d6174726f736b6118538067ff" + OPUS_TRACKS,
+            WEBM_HEADER + "1853806793" + OPUS_TRACKS,
+            "1a45dfa3874282847765",
+            WEBM_HEADER + "18538067ff1654ae6b80",
+            WEBM_HEADER + "18538067ff1654ae6b85ae83838102",
+            WEBM_HEADER + "1853806792" + OPUS_TRACKS + "ec8200",
+            WEBM_HEADER + "18538067ff" + OPUS_TRACKS + OPEN_CLUSTER + OPUS_TRACKS,
+            WEBM_HEADER + "18538067ff" + OPUS_TRACKS + "1f43b675ffe78200"
+    })
+    void rejectsInvalidTrackDeclarationsAndContainerBoundaries(String header) {
+        assertThat(WebmHeader.declaredOpusTracks(HexFormat.of().parseHex(header))).isZero();
     }
 
     @ParameterizedTest

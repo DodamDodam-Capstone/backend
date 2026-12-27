@@ -3,6 +3,11 @@ package com.dodamdodam.backend.conversation.infrastructure;
 import static com.dodamdodam.backend.conversation.exception.VoiceValidationException.Reason.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import java.io.ByteArrayInputStream;
@@ -15,9 +20,12 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class VoiceAudioValidatorIntegrationTests {
 
@@ -80,15 +88,42 @@ class VoiceAudioValidatorIntegrationTests {
     @Test
     void rejectsMatroskaOpusAndWebmVorbis() throws Exception {
         rejected(audio("matroska", "libopus", 4_800, false), INVALID_AUDIO);
-        rejected(audio("webm", "libvorbis", 4_800, false), INVALID_AUDIO);
+        byte[] vorbis = audio("webm", "libvorbis", 4_800, false);
+        assertThat(WebmHeader.declaredOpusTracks(vorbis)).isZero();
+        rejected(vorbis, INVALID_AUDIO);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void acceptsWebmWithTwoOpusAudioTracks(boolean live) throws Exception {
+        byte[] clip = twoOpusTracks(live);
+        assertThat(WebmHeader.declaredOpusTracks(clip)).isEqualTo(2);
+        assertThat(validator.validate(new ByteArrayInputStream(clip))).isEqualTo(clip);
+        assertThat(scratch).isEmptyDirectory();
     }
 
     @Test
-    void acceptsWebmWithTwoOpusAudioTracks() throws Exception {
-        byte[] clip = media("webm", false, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
-                "-map", "0:a", "-map", "0:a", "-t", "0.2", "-c:a", "libopus");
-        assertThat(validator.validate(new ByteArrayInputStream(clip))).isEqualTo(clip);
-        assertThat(scratch).isEmptyDirectory();
+    void rejectsWhenMediaToolsReportFewerTracksThanDeclared() throws Exception {
+        byte[] clip = twoOpusTracks(false);
+        // 정상 파일에 대해 도구 출력만 한 트랙으로 제한해 선언과의 불일치를 검증한다.
+        try (var runners = mockConstruction(VoiceProcessRunner.class, (runner, _) -> {
+            when(runner.run(any(), anyLong(), any())).thenAnswer(invocation -> {
+                List<String> command = invocation.getArgument(0);
+                Consumer<String> output = invocation.getArgument(2);
+                if (command.contains("-show_entries")) {
+                    output.accept("codec_name=opus|codec_type=audio");
+                }
+                else {
+                    output.accept("#tb 0: 1/48000");
+                    output.accept("0, 0, 0, 960, 0, 0x00000000");
+                }
+                return true;
+            });
+        })) {
+            configureValidator();
+            rejected(clip, INVALID_AUDIO);
+            verify(runners.constructed().getFirst()).run(any(), anyLong(), any());
+        }
     }
 
     @Test
@@ -96,6 +131,7 @@ class VoiceAudioValidatorIntegrationTests {
         byte[] mixed = media("webm", false, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
                 "-f", "lavfi", "-i", "color=c=black:s=32x32:r=10", "-map", "0:a", "-map", "1:v",
                 "-t", "0.2", "-c:a", "libopus", "-c:v", "libvpx");
+        assertThat(WebmHeader.declaredOpusTracks(mixed)).isZero();
         rejected(mixed, INVALID_AUDIO);
         rejected(mixed, INVALID_AUDIO);
         byte[] valid = audio("webm", "libopus", 4_800, false);
@@ -110,10 +146,9 @@ class VoiceAudioValidatorIntegrationTests {
     }
 
     @Test
-    void rejectsWebmWhenProbeFindsNoTracks() {
-        // WebM DocType, 빈 Tracks와 시간 정보만 있는 Cluster로 빈 프로브 결과를 만든다.
+    void rejectsWebmWithoutDeclaredTracks() {
+        // WebM DocType, 빈 Tracks와 시간 정보만 있는 Cluster를 사용한다.
         byte[] noTracks = HexFormat.of().parseHex("1a45dfa3874282847765626d185380678d1654ae6b801f43b67583e78100");
-        assertThat(WebmHeader.isWebm(noTracks)).isTrue();
         rejected(noTracks, INVALID_AUDIO);
     }
 
@@ -157,6 +192,11 @@ class VoiceAudioValidatorIntegrationTests {
     private byte[] audio(String format, String codec, int samples, boolean live) throws Exception {
         return media(format, live, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
                 "-af", "atrim=end_sample=" + samples, "-c:a", codec);
+    }
+
+    private byte[] twoOpusTracks(boolean live) throws Exception {
+        return media("webm", live, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+                "-map", "0:a", "-map", "0:a", "-t", "0.2", "-c:a", "libopus");
     }
 
     private byte[] media(String format, boolean live, String... tracks) throws Exception {
