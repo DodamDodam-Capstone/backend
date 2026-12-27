@@ -19,6 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -44,11 +45,16 @@ class VoiceTurnController {
         this.submissions = submissions;
     }
 
-    /** 필수 파트의 원본만 전달하고 전송 전 다시 검증할 접수 정보를 기록한다. */
+    /** 서버 로그인 세션과 원본 음성을 접수에 전달하고 응답 전 재검사할 정보를 기록한다. */
     @PostMapping(ConversationActionResponseFilter.TURN_PATH)
     ResponseEntity<Map<String, Accepted>> submit(HttpServletRequest request, @PathVariable String childId,
                                                   @PathVariable String conversationId) {
         var session = authentication.requireAuthenticatedSession(request);
+        var servletSession = request.getSession(false);
+        if (servletSession == null) {
+            throw new InsufficientAuthenticationException("로그인이 필요합니다.");
+        }
+        var sessionId = servletSession.getId();
         var child = StartConversationRequest.parseChildId(childId);
         var conversation = StartConversationRequest.parseUuid(conversationId, "conversationId");
         if (!hasMediaType(request.getContentType(), MediaType.MULTIPART_FORM_DATA)) {
@@ -64,7 +70,7 @@ class VoiceTurnController {
         var key = readKey(keyPart);
         try {
             var audio = readAudio(audioPart);
-            var result = submissions.submit(session, child, conversation, key, audio, () -> {
+            var result = submissions.submit(session, sessionId, child, conversation, key, audio, () -> {
                 if (!hasMediaType(audioPart.getContentType(), WEBM_AUDIO)) {
                     throw ConversationException.audioUnsupported();
                 }

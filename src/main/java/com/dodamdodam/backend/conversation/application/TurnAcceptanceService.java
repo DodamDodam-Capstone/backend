@@ -22,6 +22,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -59,20 +60,22 @@ public class TurnAcceptanceService {
     /** 검증된 서버 로그인 문맥과 원본 audio 바이트를 받으며 신규 실행 자격은 접수 커밋 이후에만 반환한다. */
     @Transactional(propagation = Propagation.NEVER)
     public Acceptance accept(AuthenticatedSession session, UUID childId, UUID conversationId, UUID clientRequestId, byte[] originalAudio) {
-        return acceptWithAudioCheck(session, childId, conversationId, clientRequestId, originalAudio, null);
+        return acceptWithAudioCheck(session, null, childId, conversationId, clientRequestId, originalAudio, null);
     }
 
-    /** 기존 키를 먼저 확인하고 신규인 경우에만 트랜잭션 밖에서 음성을 검증한다. */
+    /** HTTP 저장 세션을 받으며 기존 키 선확인 뒤 신규 음성만 트랜잭션 밖에서 검증한다. */
     @Transactional(propagation = Propagation.NEVER)
-    public Acceptance accept(AuthenticatedSession session, UUID childId, UUID conversationId, UUID clientRequestId,
+    public Acceptance accept(AuthenticatedSession session, String sessionId, UUID childId, UUID conversationId, UUID clientRequestId,
                              byte[] originalAudio, Runnable validateNewAudio) {
-        return acceptWithAudioCheck(session, childId, conversationId, clientRequestId, originalAudio,
+        return acceptWithAudioCheck(session, Objects.requireNonNull(sessionId, "서버 저장 세션 식별자가 필요합니다."),
+                childId, conversationId, clientRequestId, originalAudio,
                 Objects.requireNonNull(validateNewAudio));
     }
 
     /** 같은 해시로 신규 여부를 재검사하고 커밋 완료 이후에만 최초 실행 자격을 발급한다. */
-    private Acceptance acceptWithAudioCheck(AuthenticatedSession session, UUID childId, UUID conversationId,
-                                            UUID clientRequestId, byte[] originalAudio, Runnable validateNewAudio) {
+    private Acceptance acceptWithAudioCheck(AuthenticatedSession session, @Nullable String sessionId, UUID childId,
+                                            UUID conversationId, UUID clientRequestId, byte[] originalAudio,
+                                            @Nullable Runnable validateNewAudio) {
         Objects.requireNonNull(session, "서버 로그인 문맥이 필요합니다.");
         Objects.requireNonNull(childId, "아이 식별자가 필요합니다.");
         Objects.requireNonNull(conversationId, "대화 식별자가 필요합니다.");
@@ -90,7 +93,8 @@ public class TurnAcceptanceService {
             }
             validateNewAudio.run();
         }
-        var decision = Objects.requireNonNull(transaction.execute(_ -> acceptInTransaction(session, childId, conversationId, clientRequestId, hash)));
+        var decision = Objects.requireNonNull(transaction.execute(
+                _ -> acceptInTransaction(session, sessionId, childId, conversationId, clientRequestId, hash)));
         // 커밋 성공 후에만 최초 실행자에게 외부 입력으로 만들 수 없는 결과 저장 문맥을 발급한다.
         var permit = decision.created()
                 ? Optional.of(new AcceptedTurn(session.accountId(), session.securityContextId(), childId, conversationId,
@@ -99,9 +103,9 @@ public class TurnAcceptanceService {
         return new Acceptance(decision.stored().view(), decision.stored().processingDeadlineAt(), permit);
     }
 
-    /** 상위 행부터 잠그고 접근 검사를 통과한 뒤에만 키·해시·PROCESSING 상태를 판정한다. */
-    private AcceptanceDecision acceptInTransaction(AuthenticatedSession session, UUID childId, UUID conversationId,
-                                                   UUID clientRequestId, String hash) {
+    /** 상위 잠금과 기존 키 검사 뒤 신규 HTTP 접수의 저장 세션을 다시 검증한다. */
+    private AcceptanceDecision acceptInTransaction(AuthenticatedSession session, @Nullable String sessionId, UUID childId,
+                                                   UUID conversationId, UUID clientRequestId, String hash) {
         var conversation = lockAcceptingConversation(session, childId, conversationId);
         var existing = findExistingOrCheckNew(session, conversation, clientRequestId, hash);
         if (existing.isPresent()) {
@@ -109,14 +113,24 @@ public class TurnAcceptanceService {
         }
 
         int sequence = turns.nextSequence(conversationId);
+        requireStoredSessionForAcceptance(session, sessionId);
         // 순번 조회 이후 DB 시각으로 최초 기한을 확정하고 재전송에서는 다시 계산하지 않는다.
         var createdAt = conversations.currentTime();
         requireAccepting(conversation, createdAt);
         var stored = turns.insertProcessing(UUID.randomUUID(), conversationId, clientRequestId, hash, sequence,
                 createdAt, createdAt.plus(properties.processingTimeout()));
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
+        // INSERT 중 저장 세션이 무효화된 경우 이 트랜잭션의 접수도 함께 롤백한다.
+        requireStoredSessionForAcceptance(session, sessionId);
         requireAccepting(conversation, conversations.currentTime());
         return new AcceptanceDecision(stored, true);
+    }
+
+    /** HTTP 접수만 현재 READ COMMITTED 트랜잭션에서 저장 세션과 기대 문맥을 대조한다. */
+    private void requireStoredSessionForAcceptance(AuthenticatedSession session, @Nullable String sessionId) {
+        if (sessionId != null) {
+            authentication.requireCurrentStoredSession(sessionId, session);
+        }
     }
 
     /** 현재 로그인과 소유 아이를 기존 순서로 잠그고 대화가 응답 가능한지 확인한다. */

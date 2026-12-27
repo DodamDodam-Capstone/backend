@@ -1,6 +1,7 @@
 package com.dodamdodam.backend.conversation.api;
 
 import com.dodamdodam.backend.TestcontainersConfiguration;
+import com.dodamdodam.backend.auth.session.TransactionalStoredSessionLookup;
 import com.dodamdodam.backend.conversation.application.AiTurnContextService;
 import com.dodamdodam.backend.conversation.application.AiTurnGateway;
 import com.dodamdodam.backend.conversation.application.TurnResultService;
@@ -81,6 +82,7 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -128,6 +130,7 @@ class VoiceTurnPostTests {
     @MockitoSpyBean private VoiceAudioValidator validator;
     @MockitoSpyBean private AiTurnContextService context;
     @MockitoSpyBean private AiTurnGateway gateway;
+    @MockitoSpyBean private TransactionalStoredSessionLookup storedSessions;
     @MockitoSpyBean private VoiceUploadAdmission uploads;
     @MockitoSpyBean(name = "multipartResolver") private StandardServletMultipartResolver multipartResolver;
 
@@ -515,6 +518,68 @@ class VoiceTurnPostTests {
         }
         assertThat(count(fixture)).isEqualTo(1);
         verify(gateway).request(any());
+    }
+
+    @Test
+    void rejectsDeletedJdbcSessionDuringDecodingBeforeInsertingATurn() throws Exception {
+        var fixture = fixture(true);
+        doAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            sessions.deleteById(fixture.sessionId());
+            return invocation.callRealMethod();
+        }).when(validator).validate(any(byte[].class));
+
+        error(post(fixture, UUID.randomUUID(), audio), 401, "AUTHENTICATION_REQUIRED");
+
+        assertOnlyJdbcSessionDeleted(fixture);
+        assertThat(count(fixture)).isZero();
+        verify(turns, never()).insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
+        verifyNoInteractions(context, gateway);
+    }
+
+    @Test
+    void rollsBackTurnWhenJdbcSessionIsDeletedAfterInsert() throws Exception {
+        var fixture = fixture(true);
+        var separateCommit = new TransactionTemplate(transactions);
+        separateCommit.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        doAnswer(invocation -> {
+            var inserted = invocation.callRealMethod();
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+            assertThat(count(fixture)).isEqualTo(1);
+            separateCommit.executeWithoutResult(_ -> sessions.deleteById(fixture.sessionId()));
+            return inserted;
+        }).when(AopTestUtils.<ConversationTurnRepository>getUltimateTargetObject(turns))
+                .insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
+
+        error(post(fixture, UUID.randomUUID(), audio), 401, "AUTHENTICATION_REQUIRED");
+
+        assertOnlyJdbcSessionDeleted(fixture);
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
+    @Test
+    void returnsExisting503WhenJdbcSessionCannotBeReadForAcceptance() throws Exception {
+        var fixture = fixture(true);
+        doThrow(new DataAccessResourceFailureException("저장 세션 조회 시험용 내부 오류"))
+                .when(AopTestUtils.<TransactionalStoredSessionLookup>getUltimateTargetObject(storedSessions))
+                .findById(fixture.sessionId());
+
+        error(post(fixture, UUID.randomUUID(), audio), 503, "AUTH_STATE_UNAVAILABLE");
+
+        assertThat(count(fixture)).isZero();
+        verify(turns, never()).insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
+        verifyNoInteractions(context, gateway);
+    }
+
+    private void assertOnlyJdbcSessionDeleted(Fixture fixture) {
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM SPRING_SESSION WHERE SESSION_ID = ?",
+                Integer.class, fixture.sessionId())).isZero();
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM session_security s
+                JOIN conversation_session_links l ON l.session_security_id = s.id
+                WHERE s.account_id = ? AND l.conversation_id = ? AND s.revoked_at IS NULL
+                """, Integer.class, fixture.accountId(), fixture.conversationId())).isEqualTo(1);
     }
 
     @ParameterizedTest

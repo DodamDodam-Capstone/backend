@@ -34,11 +34,11 @@ public class VoiceTurnSubmissionService {
         this.conversations = conversations;
     }
 
-    /** 최초 접수 자격에만 호출을 허용하고 동일 요청에는 기존 발화를 반환한다. */
+    /** 저장 세션 재검사를 포함한 최초 접수 커밋에만 AI 호출을 허용한다. */
     @Transactional(propagation = Propagation.NEVER)
-    public Acceptance submit(AuthenticatedSession session, UUID childId, UUID conversationId, UUID clientRequestId,
+    public Acceptance submit(AuthenticatedSession session, String sessionId, UUID childId, UUID conversationId, UUID clientRequestId,
                              byte[] audio, Runnable validateNewAudio) {
-        var accepted = acceptance.accept(session, childId, conversationId, clientRequestId, audio, validateNewAudio);
+        var accepted = acceptance.accept(session, sessionId, childId, conversationId, clientRequestId, audio, validateNewAudio);
         accepted.completionPermit().ifPresent(permit -> dispatch(accepted, permit, audio));
         return accepted;
     }
