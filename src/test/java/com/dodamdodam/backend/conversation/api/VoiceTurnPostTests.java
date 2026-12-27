@@ -3,6 +3,7 @@ package com.dodamdodam.backend.conversation.api;
 import com.dodamdodam.backend.TestcontainersConfiguration;
 import com.dodamdodam.backend.conversation.application.AiTurnContextService;
 import com.dodamdodam.backend.conversation.application.AiTurnGateway;
+import com.dodamdodam.backend.conversation.application.TurnResultService;
 import com.dodamdodam.backend.conversation.dto.AiTurnRequest;
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
@@ -13,20 +14,24 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -34,6 +39,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -84,6 +91,7 @@ class VoiceTurnPostTests {
     @LocalServerPort private int port;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JdbcIndexedSessionRepository sessions;
+    @Autowired private TurnResultService results;
     @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
     @MockitoSpyBean private ConversationRepository conversations;
     @MockitoSpyBean private ConversationTurnRepository turns;
@@ -96,7 +104,7 @@ class VoiceTurnPostTests {
         var output = directory.resolve("silent-fixture.webm");
         var ffmpeg = System.getenv().getOrDefault("VOICE_FFMPEG", "ffmpeg");
         var encoder = new ProcessBuilder(ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi",
-                "-i", "anullsrc=r=48000:cl=mono", "-t", "0.15", "-c:a", "libopus", output.toString())
+                "-i", "anullsrc=r=48000:cl=mono", "-t", "0.15", "-c:a", "libopus", "-live", "1", output.toString())
                 .redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try {
             assertThat(encoder.waitFor(10, TimeUnit.SECONDS)).isTrue();
@@ -151,12 +159,31 @@ class VoiceTurnPostTests {
     }
 
     @Test
-    void contextFailureReturns502AndKeepsTerminalReplayWithoutCallingMock() throws Exception {
+    void acceptsExactlyTenMebibytesAtTheMultipartAndDecoderBoundary() throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
-        doThrow(new DataAccessResourceFailureException("문맥 조회 시험용 오류")).when(context).read(any());
+        var exactLimit = Arrays.copyOf(audio, VoiceAudioValidator.MAX_BYTES);
+        // 길이 미지정 Segment 안에 EBML Void를 추가해 실제 WebM의 파일 크기만 늘린다.
+        ByteBuffer.wrap(exactLimit, audio.length, 5).put((byte) 0xec).putInt(0x10000000 | (exactLimit.length - audio.length - 5));
 
-        error(post(fixture, key, audio), 502, "AI_UPSTREAM_FAILED");
+        accepted(post(fixture, key, exactLimit), fixture, key);
+
+        assertThat(state(fixture)).isEqualTo("PROCESSING");
+        verify(gateway).request(any());
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void contextFailureReturns502AndKeepsTerminalReplayWithoutCallingMock(CapturedOutput output) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var detail = "문맥 조회 시험용 내부 값";
+        doThrow(new DataAccessResourceFailureException(detail)).when(context).read(any());
+
+        var response = post(fixture, key, audio);
+        error(response, 502, "AI_UPSTREAM_FAILED");
+        assertThat(response.body()).doesNotContain(detail);
+        assertThat(output.getAll()).contains("발화 AI 문맥 조회 실패").doesNotContain(detail, "발화 AI 서버 응답 실패", "발화 AI 서버 호출 실패");
         assertThat(state(fixture)).isEqualTo("FAILED");
         assertThat(turnError(fixture)).isEqualTo("AI_UPSTREAM_FAILED");
         var replay = post(fixture, key, audio);
@@ -171,7 +198,8 @@ class VoiceTurnPostTests {
     }
 
     @Test
-    void mockTokenRejectionUsesExistingPublicError() throws Exception {
+    @ExtendWith(OutputCaptureExtension.class)
+    void mockTokenRejectionUsesExistingPublicError(CapturedOutput output) throws Exception {
         var fixture = fixture(true);
         doReturn(ResponseEntity.status(413).contentType(MediaType.APPLICATION_JSON)
                 .body("{\"error\":{\"stage\":\"REQUEST\",\"code\":\"CONTEXT_TOO_LARGE\"}}".getBytes(StandardCharsets.UTF_8)))
@@ -180,7 +208,56 @@ class VoiceTurnPostTests {
         var response = post(fixture, UUID.randomUUID(), audio);
         error(response, 502, "AI_UPSTREAM_FAILED");
         assertThat(response.body()).doesNotContain("CONTEXT_TOO_LARGE");
+        assertThat(output.getAll()).contains("발화 AI 서버 응답 실패 (HTTP 413)").doesNotContain("발화 AI 문맥 조회 실패");
+        assertThat(state(fixture)).isEqualTo("FAILED");
         assertThat(turnError(fixture)).isEqualTo("AI_UPSTREAM_FAILED");
+        verify(gateway).request(any());
+    }
+
+    @Test
+    void expireOverdueCanFinishTheCommittedTurnWhileMockIsWaiting() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var clock = new AtomicReference<>(NOW);
+        var dispatched = new CountDownLatch(1);
+        var resumeMock = new CountDownLatch(1);
+        var processingDeadline = NOW.plusSeconds(20);
+        doAnswer(_ -> clock.get()).when(conversations).currentTime();
+        doAnswer(invocation -> {
+            dispatched.countDown();
+            assertThat(resumeMock.await(15, TimeUnit.SECONDS)).isTrue();
+            return invocation.callRealMethod();
+        }).when(gateway).request(any());
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = worker.submit(() -> post(fixture, key, audio));
+            try {
+                assertThat(dispatched.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(state(fixture)).isEqualTo("PROCESSING");
+                clock.set(processingDeadline.minusNanos(1_000));
+                assertThat(results.expireOverdue(fixture.accountId(), fixture.childId(), fixture.conversationId()).expired()).isZero();
+                clock.set(processingDeadline);
+                assertThat(results.expireOverdue(fixture.accountId(), fixture.childId(), fixture.conversationId()).expired()).isEqualTo(1);
+                assertThat(state(fixture)).isEqualTo("FAILED");
+                assertThat(turnError(fixture)).isEqualTo("AI_TIMEOUT");
+                clock.set(processingDeadline.plusSeconds(1));
+            }
+            finally {
+                resumeMock.countDown();
+            }
+            error(pending.get(10, TimeUnit.SECONDS), 504, "AI_TIMEOUT");
+        }
+        assertThat(results.expireOverdue(fixture.accountId(), fixture.childId(), fixture.conversationId()).expired()).isZero();
+        assertThat(deadline(fixture)).isEqualTo(processingDeadline);
+        assertThat(jdbc.queryForObject("SELECT completed_at FROM conversation_turns WHERE id = ?", OffsetDateTime.class, turnId(fixture)))
+                .isEqualTo(processingDeadline);
+        var retry = post(fixture, key, audio);
+        assertThat(retry.statusCode()).isEqualTo(200);
+        var turn = JSON.readTree(retry.body()).path("data").path("turn");
+        assertThat(turn.path("status").stringValue()).isEqualTo("FAILED");
+        assertThat(turn.path("errorCode").stringValue()).isEqualTo("AI_TIMEOUT");
+        assertThat(turn.path("childText").isNull()).isTrue();
+        assertThat(turn.path("replyText").isNull()).isTrue();
         verify(gateway).request(any());
     }
 
@@ -291,7 +368,7 @@ class VoiceTurnPostTests {
         error(send(fixture, payload, csrf(fixture), false), 403, "CSRF_INVALID");
         error(post(fixture, UUID.randomUUID(), audio), 403, "CHILD_SESSION_REQUIRED");
         var other = fixture(true);
-        var borrowed = new Fixture(fixture.childId(), fixture.conversationId(), other.sessionId(), other.cookie());
+        var borrowed = new Fixture(other.accountId(), fixture.childId(), fixture.conversationId(), other.sessionId(), other.cookie());
         error(post(borrowed, UUID.randomUUID(), audio), 404, "RESOURCE_NOT_FOUND");
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(context, gateway);
@@ -306,6 +383,18 @@ class VoiceTurnPostTests {
         error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/ogg", ""), csrf, true), 415, "AUDIO_FORMAT_UNSUPPORTED");
         error(post(fixture, UUID.randomUUID(), new byte[] {0, 1, 2}), 415, "AUDIO_FORMAT_UNSUPPORTED");
         error(post(fixture, UUID.randomUUID(), new byte[VoiceAudioValidator.MAX_BYTES + 1]), 413, "AUDIO_TOO_LARGE");
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"text", "button"})
+    void rejectsNonAudioTurnSubmission(String field) throws Exception {
+        var fixture = fixture(true);
+        var token = csrf(fixture);
+        var body = "{\"clientRequestId\":\"%s\",\"%s\":\"값\"}".formatted(UUID.randomUUID(), field);
+        error(send(fixture, body.getBytes(StandardCharsets.UTF_8), token, true, MediaType.APPLICATION_JSON_VALUE),
+                415, "AUDIO_FORMAT_UNSUPPORTED");
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(context, gateway);
     }
@@ -357,7 +446,7 @@ class VoiceTurnPostTests {
         var response = new MockHttpServletResponse();
         cookies.writeCookieValue(new CookieSerializer.CookieValue(new MockHttpServletRequest(), response, session.getId()));
         var cookie = MockCookie.parse(response.getHeader("Set-Cookie"));
-        return new Fixture(child, conversation, session.getId(), cookie.getName() + "=" + cookie.getValue());
+        return new Fixture(account, child, conversation, session.getId(), cookie.getName() + "=" + cookie.getValue());
     }
 
     private String csrf(Fixture fixture) throws Exception {
@@ -372,9 +461,14 @@ class VoiceTurnPostTests {
     }
 
     private HttpResponse<String> send(Fixture fixture, byte[] body, String csrf, boolean includeCsrfHeader) throws Exception {
+        return send(fixture, body, csrf, includeCsrfHeader, "multipart/form-data; boundary=" + BOUNDARY);
+    }
+
+    private HttpResponse<String> send(Fixture fixture, byte[] body, String csrf, boolean includeCsrfHeader,
+                                      String contentType) throws Exception {
         var call = HttpRequest.newBuilder(uri(fixture.path())).timeout(Duration.ofSeconds(25))
                 .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + csrf)
-                .header("Content-Type", "multipart/form-data; boundary=" + BOUNDARY);
+                .header("Content-Type", contentType);
         if (includeCsrfHeader) {
             call.header("X-XSRF-TOKEN", csrf);
         }
@@ -433,7 +527,7 @@ class VoiceTurnPostTests {
                 fixture.conversationId());
     }
 
-    private record Fixture(UUID childId, UUID conversationId, String sessionId, String cookie) {
+    private record Fixture(UUID accountId, UUID childId, UUID conversationId, String sessionId, String cookie) {
         private String path() {
             return "/api/v1/children/%s/conversations/%s/turns".formatted(childId, conversationId);
         }

@@ -185,6 +185,16 @@ boundary를 포함해 11 MiB까지 허용합니다. 기존 Security의 로그인
 실제 바이너리 통합 테스트는 `./gradlew test --tests '*VoiceAudioValidatorIntegrationTests'`로 실행할 수
 있습니다. PATH를 쓰지 않는 경우 위의 두 실행 파일 환경 변수를 테스트에도 적용합니다.
 
+SCRUM-87의 HTTP 업로드, PostgreSQL 접수·만료 경합, AI 문맥과 Mock 요청을 함께 검증하려면
+Docker 데몬을 시작한 뒤 저장소 루트에서 실행합니다.
+
+```sh
+./gradlew test --tests '*VoiceTurnPostTests' --tests '*AiTurn*' --tests '*VoiceAudioValidator*' --tests '*VoiceProcessRunnerTests' --tests '*TurnAcceptanceTests' --tests '*TurnResultTests'
+./gradlew clean check
+```
+
+Windows PowerShell에서는 `./gradlew`를 `.\gradlew.bat`로 바꿉니다. [Backend CI](../.github/workflows/ci.yml)의 정책·CI 계약·Compose 검사는 Linux 셸에서 재실행합니다. 공개 계약 문서의 정적 검증 명령은 [P0 검증 재실행](p0/README.md#검증-재실행)을 따릅니다. 검증 범위와 후속 Task는 [대화 인계서 §16](CONVERSATION_HANDOFF.md#16-scrum-87-음성-발화-접수와-ai-요청)에 기록합니다.
+
 ## 4. 최초 설정
 
 저장소 루트에서 다음 순서로 진행합니다.
