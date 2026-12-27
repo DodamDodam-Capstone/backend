@@ -270,6 +270,25 @@ class ChildHomeResponseFilterTests {
         assertThat(response.getHeaders("Set-Cookie")).containsExactly("XSRF-TOKEN=preserved; Path=/");
     }
 
+    /** 컨테이너의 HEAD 본문 제거 없이 오류 전환 뒤 원본 응답에 남은 값을 검사한다. */
+    @Test
+    void headBusinessFailureKeepsOnlyTheErrorRepresentationLength() throws Exception {
+        var failure = new ConversationException(new DataAccessResourceFailureException("synthetic-store-failure"));
+        var error = new ConversationExceptionHandler().handle(failure, response);
+        request.setMethod("HEAD");
+        response.setHeader("Location", "/synthetic-old-location");
+        doThrow(failure).when(homes).getHome(SESSION, CHILD, SESSION_ID);
+
+        filter.doFilter(request, response, successfulResponse("HEADER", () -> { }));
+
+        assertThat(response.getStatus()).isEqualTo(500);
+        assertThat(response.getContentAsByteArray()).isEmpty();
+        assertThat(response.getContentLength()).isEqualTo(json.writeValueAsBytes(error.getBody()).length);
+        assertThat(response.getHeader("Location")).isNull();
+        assertThat(response.getHeaders("Set-Cookie")).containsExactly("XSRF-TOKEN=preserved; Path=/");
+        assertCommonHeaders();
+    }
+
     @Test
     void failedReserializationDoesNotReleaseThePreviouslySuccessfulBody() throws Exception {
         var brokenJson = spy(json);
