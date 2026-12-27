@@ -27,17 +27,18 @@ class Part1JsonRequestGuardTests {
 
     private static final String CHILDREN = "/api/v1/children";
     private static final String LOGOUT = "/api/v1/auth/logout";
+    private static final String LOCK = "/api/v1/guardian/lock";
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private final Part1JsonRequestGuardFilter guard = new Part1JsonRequestGuardFilter(JSON);
 
     @ParameterizedTest
-    @ValueSource(strings = {CHILDREN, LOGOUT})
+    @ValueSource(strings = {CHILDREN, LOGOUT, LOCK})
     void oversizedBodyRejected(String path) throws Exception {
         assertRejected(request(path, " ".repeat(16385)), 413, "REQUEST_TOO_LARGE");
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {CHILDREN, LOGOUT})
+    @ValueSource(strings = {CHILDREN, LOGOUT, LOCK})
     void exactUtf8ByteLimitReachesNextFilter(String path) throws Exception {
         var body = ("가".repeat(5461) + " ").getBytes(StandardCharsets.UTF_8);
         var request = request(path, "");
@@ -92,16 +93,19 @@ class Part1JsonRequestGuardTests {
 
     @ParameterizedTest
     @CsvSource({"0,true", "1,false", "2,false"})
-    void logoutKeepsActualEmptyBodyAttribute(int size, boolean empty) throws Exception {
-        guard.doFilter(request(LOGOUT, " ".repeat(size)), new MockHttpServletResponse(), (forwarded, response) ->
-                assertThat(forwarded.getAttribute(Part1JsonRequestGuardFilter.EMPTY_BODY)).isEqualTo(empty));
+    void logoutAndLockMarkActualEmptyBody(int size, boolean empty) throws Exception {
+        for (var path : List.of(LOGOUT, LOCK)) {
+            guard.doFilter(request(path, " ".repeat(size)), new MockHttpServletResponse(), (forwarded, response) ->
+                    assertThat(forwarded.getAttribute(Part1JsonRequestGuardFilter.EMPTY_BODY)).isEqualTo(empty));
+        }
     }
 
-    @Test
-    void onlyLogoutAllowsAnUntypedEmptyBody() throws Exception {
-        var logout = request(LOGOUT, "");
-        logout.setContentType(null);
-        guard.doFilter(logout, new MockHttpServletResponse(), (forwarded, response) ->
+    @ParameterizedTest
+    @ValueSource(strings = {LOGOUT, LOCK})
+    void onlyLogoutAndLockAllowAnUntypedEmptyBody(String path) throws Exception {
+        var empty = request(path, "");
+        empty.setContentType(null);
+        guard.doFilter(empty, new MockHttpServletResponse(), (forwarded, response) ->
                 assertThat(forwarded.getAttribute(Part1JsonRequestGuardFilter.EMPTY_BODY)).isEqualTo(true));
 
         var children = request(CHILDREN, "");
@@ -118,13 +122,14 @@ class Part1JsonRequestGuardTests {
     @ParameterizedTest
     @ValueSource(ints = {-1, 0, 1, 20000})
     void actualBytesDetermineLimitEvenWithMissingOrFalseContentLength(int declared) throws Exception {
-        var oversized = declaredLengthRequest(declared, " ".repeat(16385));
-        assertRejected(oversized, 413, "REQUEST_TOO_LARGE");
-        var small = declaredLengthRequest(declared, "{}");
-        guard.doFilter(small, new MockHttpServletResponse(), (forwarded, response) -> {
-            assertThat(forwarded.getInputStream().readAllBytes()).isEqualTo("{}".getBytes(StandardCharsets.UTF_8));
-            assertThat(forwarded.getContentLength()).isEqualTo(2);
-        });
+        for (var path : List.of(CHILDREN, LOGOUT, LOCK)) {
+            assertRejected(declaredLengthRequest(path, declared, " ".repeat(16385)), 413, "REQUEST_TOO_LARGE");
+            var small = declaredLengthRequest(path, declared, "{}");
+            guard.doFilter(small, new MockHttpServletResponse(), (forwarded, response) -> {
+                assertThat(forwarded.getInputStream().readAllBytes()).isEqualTo("{}".getBytes(StandardCharsets.UTF_8));
+                assertThat(forwarded.getContentLength()).isEqualTo(2);
+            });
+        }
     }
 
     @Test
@@ -161,8 +166,8 @@ class Part1JsonRequestGuardTests {
                 Arguments.of("POST", "/api/v1/children/another-resource"));
     }
 
-    private MockHttpServletRequest declaredLengthRequest(int declared, String body) {
-        var request = new MockHttpServletRequest("POST", CHILDREN) {
+    private MockHttpServletRequest declaredLengthRequest(String path, int declared, String body) {
+        var request = new MockHttpServletRequest("POST", path) {
             @Override
             public int getContentLength() {
                 return declared;
