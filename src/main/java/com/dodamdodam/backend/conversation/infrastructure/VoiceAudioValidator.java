@@ -48,19 +48,10 @@ public class VoiceAudioValidator {
 
     /** 크기가 제한된 원본을 읽고 검증 후 그대로 돌려준다. 스트림은 호출자가 닫는다. */
     public byte[] validate(InputStream audio) {
-        if (!slots.tryAcquire()) {
-            throw new VoiceValidationException(PROCESS_BUSY);
-        }
+        acquireSlot();
         try {
             byte[] bytes = readBounded(audio);
-            if (!WebmHeader.isWebm(bytes)) {
-                throw new VoiceValidationException(INVALID_AUDIO);
-            }
-            try (var file = createTempFile()) {
-                write(file.path(), bytes);
-                long deadline = System.nanoTime() + properties.timeout().toNanos();
-                decode(file.path(), deadline, probe(file.path(), deadline));
-            }
+            validateContent(bytes);
             return bytes;
         }
         finally {
@@ -68,8 +59,41 @@ public class VoiceAudioValidator {
         }
     }
 
-    /** 초과 여부를 판정하는 한 바이트까지만 읽는다. */
-    private byte[] readBounded(InputStream audio) {
+    /** 멱등 키 선확인에 사용한 원본으로 새 발화의 디코딩을 수행한다. */
+    public void validate(byte[] bytes) {
+        if (bytes.length > MAX_BYTES) {
+            throw new VoiceValidationException(TOO_LARGE);
+        }
+        acquireSlot();
+        try {
+            validateContent(bytes);
+        }
+        finally {
+            slots.release();
+        }
+    }
+
+    /** 검증 시작 전에 임시 파일과 프로세스의 동시 사용량을 제한한다. */
+    private void acquireSlot() {
+        if (!slots.tryAcquire()) {
+            throw new VoiceValidationException(PROCESS_BUSY);
+        }
+    }
+
+    /** 허용 컨테이너 안의 실제 Opus 디코딩을 검증하고 임시 파일을 정리한다. */
+    private void validateContent(byte[] bytes) {
+        if (!WebmHeader.isWebm(bytes)) {
+            throw new VoiceValidationException(INVALID_AUDIO);
+        }
+        try (var file = createTempFile()) {
+            write(file.path(), bytes);
+            long deadline = System.nanoTime() + properties.timeout().toNanos();
+            decode(file.path(), deadline, probe(file.path(), deadline));
+        }
+    }
+
+    /** 멱등 키 조회 전에 크기를 제한하며 초과 여부를 판정하는 한 바이트까지만 읽는다. */
+    public byte[] readBounded(InputStream audio) {
         try {
             byte[] bytes = audio.readNBytes(MAX_BYTES + 1);
             if (bytes.length > MAX_BYTES) {

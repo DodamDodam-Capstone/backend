@@ -17,6 +17,12 @@ spring:
     jdbc:
       initialize-schema: never
       flush-mode: immediate
+  servlet:
+    multipart:
+      # 음성 10 MiB와 두 파트의 경계를 허용하며 인증 이후 컨트롤러에서 파싱한다.
+      max-file-size: 10MB
+      max-request-size: 11MB
+      resolve-lazily: true
   jpa:
     open-in-view: false
     hibernate:

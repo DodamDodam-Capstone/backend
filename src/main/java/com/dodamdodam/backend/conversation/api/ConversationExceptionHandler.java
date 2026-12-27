@@ -28,7 +28,12 @@ public class ConversationExceptionHandler {
             case "VALIDATION_FAILED" -> HttpStatus.BAD_REQUEST;
             case "RESOURCE_NOT_FOUND" -> HttpStatus.NOT_FOUND;
             case "SERVICE_HOURS_CLOSED", "CHILD_SESSION_REQUIRED" -> HttpStatus.FORBIDDEN;
-            case "ACTIVE_CONVERSATION_EXISTS", "CONVERSATION_CLOSING", "CONVERSATION_ENDED" -> HttpStatus.CONFLICT;
+            case "ACTIVE_CONVERSATION_EXISTS", "CONVERSATION_CLOSING", "CONVERSATION_ENDED",
+                    "IDEMPOTENCY_CONFLICT", "TURN_IN_PROGRESS" -> HttpStatus.CONFLICT;
+            case "AUDIO_TOO_LARGE" -> HttpStatus.CONTENT_TOO_LARGE;
+            case "AUDIO_FORMAT_UNSUPPORTED" -> HttpStatus.UNSUPPORTED_MEDIA_TYPE;
+            case "AI_UPSTREAM_FAILED" -> HttpStatus.BAD_GATEWAY;
+            case "AI_TIMEOUT" -> HttpStatus.GATEWAY_TIMEOUT;
             default -> HttpStatus.INTERNAL_SERVER_ERROR;
         };
         var error = ApiErrorResponses.body(response, exception.code(), exception.getMessage(), exception.fields());

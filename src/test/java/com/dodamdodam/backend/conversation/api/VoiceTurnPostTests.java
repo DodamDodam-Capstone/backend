@@ -1,0 +1,441 @@
+package com.dodamdodam.backend.conversation.api;
+
+import com.dodamdodam.backend.TestcontainersConfiguration;
+import com.dodamdodam.backend.conversation.application.AiTurnContextService;
+import com.dodamdodam.backend.conversation.application.AiTurnGateway;
+import com.dodamdodam.backend.conversation.dto.AiTurnRequest;
+import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
+import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
+import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnRepository;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceAudioValidator;
+import java.io.ByteArrayOutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockCookie;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
+import org.springframework.session.Session;
+import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
+import org.springframework.session.web.http.CookieSerializer;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.util.AopTestUtils;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"spring.session.jdbc.cleanup-cron=-", "app.conversation.turn.processing-timeout=20s"})
+@Import(TestcontainersConfiguration.class)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+@Timeout(45)
+class VoiceTurnPostTests {
+
+    private static final OffsetDateTime NOW = OffsetDateTime.parse("2026-10-03T13:00:00.123456+09:00");
+    private static final String BOUNDARY = "scrum-87-test-boundary";
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+    private static byte[] audio;
+
+    @LocalServerPort private int port;
+    @Autowired private JdbcTemplate jdbc;
+    @Autowired private JdbcIndexedSessionRepository sessions;
+    @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
+    @MockitoSpyBean private ConversationRepository conversations;
+    @MockitoSpyBean private ConversationTurnRepository turns;
+    @MockitoSpyBean private VoiceAudioValidator validator;
+    @MockitoSpyBean private AiTurnContextService context;
+    @MockitoSpyBean private AiTurnGateway gateway;
+
+    @BeforeAll
+    static void createAudio(@TempDir Path directory) throws Exception {
+        var output = directory.resolve("silent-fixture.webm");
+        var ffmpeg = System.getenv().getOrDefault("VOICE_FFMPEG", "ffmpeg");
+        var encoder = new ProcessBuilder(ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                "-i", "anullsrc=r=48000:cl=mono", "-t", "0.15", "-c:a", "libopus", output.toString())
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        try {
+            assertThat(encoder.waitFor(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(encoder.exitValue()).isZero();
+            audio = Files.readAllBytes(output);
+        }
+        finally {
+            encoder.destroyForcibly();
+        }
+    }
+
+    @BeforeEach
+    void setTime() {
+        doReturn(NOW).when(conversations).currentTime();
+    }
+
+    @Test
+    void realUploadCommitsBeforeMockAndReplaysBeforeDecoding() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        doAnswer(invocation -> {
+            AiTurnRequest request = invocation.getArgument(0);
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            assertThat(request.metadata().child().nickname()).isEqualTo("별이");
+            assertThat(request.metadata().conversationId()).isEqualTo(fixture.conversationId());
+            assertThat(request.metadata().requestId()).isNotEqualTo(key);
+            assertThat(request.metadata().turnId()).isEqualTo(turnId(fixture));
+            assertThat(OffsetDateTime.parse(request.metadata().deadline())).isEqualTo(NOW.plusSeconds(20));
+            assertThat(state(fixture)).isEqualTo("PROCESSING");
+            return invocation.callRealMethod();
+        }).when(gateway).request(any());
+
+        var first = accepted(post(fixture, key, audio), fixture, key);
+        doReturn(NOW.plusSeconds(4)).when(conversations).currentTime();
+        var retry = send(fixture, multipart(key, audio, "application/octet-stream", ""), csrf(fixture), true);
+        assertThat(accepted(retry, fixture, key)).isEqualTo(first);
+        error(post(fixture, key, new byte[] {1, 2, 3}), 409, "IDEMPOTENCY_CONFLICT");
+        error(post(fixture, UUID.randomUUID(), audio), 409, "TURN_IN_PROGRESS");
+
+        assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
+        assertThat(state(fixture)).isEqualTo("PROCESSING");
+
+        doReturn(NOW.plusSeconds(20)).when(conversations).currentTime();
+        var expiredReplay = post(fixture, key, audio);
+        assertThat(expiredReplay.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(expiredReplay.body()).path("data").path("turn").path("errorCode").stringValue())
+                .isEqualTo("AI_TIMEOUT");
+        assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
+        verify(validator).validate(any(byte[].class));
+        verify(context).read(any());
+        verify(gateway).request(any());
+    }
+
+    @Test
+    void contextFailureReturns502AndKeepsTerminalReplayWithoutCallingMock() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        doThrow(new DataAccessResourceFailureException("문맥 조회 시험용 오류")).when(context).read(any());
+
+        error(post(fixture, key, audio), 502, "AI_UPSTREAM_FAILED");
+        assertThat(state(fixture)).isEqualTo("FAILED");
+        assertThat(turnError(fixture)).isEqualTo("AI_UPSTREAM_FAILED");
+        var replay = post(fixture, key, audio);
+        assertThat(replay.statusCode()).isEqualTo(200);
+        var data = JSON.readTree(replay.body()).path("data");
+        assertThat(data.path("turn").path("turnId").stringValue()).isEqualTo(turnId(fixture).toString());
+        assertThat(data.path("turn").path("errorCode").stringValue()).isEqualTo("AI_UPSTREAM_FAILED");
+        assertThat(data.path("audio").isNull()).isTrue();
+        assertThat(data.path("topicSuggestions").size()).isZero();
+        verify(validator).validate(audio);
+        verifyNoInteractions(gateway);
+    }
+
+    @Test
+    void mockTokenRejectionUsesExistingPublicError() throws Exception {
+        var fixture = fixture(true);
+        doReturn(ResponseEntity.status(413).contentType(MediaType.APPLICATION_JSON)
+                .body("{\"error\":{\"stage\":\"REQUEST\",\"code\":\"CONTEXT_TOO_LARGE\"}}".getBytes(StandardCharsets.UTF_8)))
+                .when(gateway).request(any());
+
+        var response = post(fixture, UUID.randomUUID(), audio);
+        error(response, 502, "AI_UPSTREAM_FAILED");
+        assertThat(response.body()).doesNotContain("CONTEXT_TOO_LARGE");
+        assertThat(turnError(fixture)).isEqualTo("AI_UPSTREAM_FAILED");
+        verify(gateway).request(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void deadlineEqualityBeforeOrDuringAiExpiresWithoutRenewal(boolean duringAi) throws Exception {
+        var fixture = fixture(true);
+        if (duringAi) {
+            doAnswer(invocation -> {
+                doReturn(NOW.plusSeconds(20)).when(conversations).currentTime();
+                return invocation.callRealMethod();
+            }).when(gateway).request(any());
+        } else {
+            doAnswer(invocation -> {
+                var metadata = invocation.callRealMethod();
+                doReturn(NOW.plusSeconds(20)).when(conversations).currentTime();
+                return metadata;
+            }).when(AopTestUtils.<AiTurnContextService>getUltimateTargetObject(context)).read(any());
+        }
+
+        error(post(fixture, UUID.randomUUID(), audio), 504, "AI_TIMEOUT");
+        assertThat(state(fixture)).isEqualTo("FAILED");
+        assertThat(turnError(fixture)).isEqualTo("AI_TIMEOUT");
+        assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
+        if (duringAi) {
+            verify(gateway).request(any());
+        } else {
+            verifyNoInteractions(gateway);
+        }
+    }
+
+    @Test
+    void commitFailureDoesNotReadContextOrRequestAi() throws Exception {
+        var fixture = fixture(true);
+        var repository = AopTestUtils.<ConversationTurnRepository>getUltimateTargetObject(turns);
+        doAnswer(invocation -> {
+            var result = invocation.callRealMethod();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void beforeCommit(boolean readOnly) {
+                    throw new DataAccessResourceFailureException("접수 커밋 실패 시험용 오류");
+                }
+            });
+            return result;
+        }).when(repository).insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
+
+        error(post(fixture, UUID.randomUUID(), audio), 500, "INTERNAL_ERROR");
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
+    @Test
+    void twoConcurrentPrechecksStillProduceOneTurnAndOneMockCall() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var csrf = csrf(fixture);
+        var bothDecoding = new CountDownLatch(2);
+        doAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            bothDecoding.countDown();
+            assertThat(bothDecoding.await(10, TimeUnit.SECONDS)).isTrue();
+            return invocation.callRealMethod();
+        }).when(validator).validate(any(byte[].class));
+
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = executor.submit(() -> send(fixture, multipart(key, audio, "audio/webm", ""), csrf, true));
+            var second = executor.submit(() -> send(fixture, multipart(key, audio, "audio/webm", ""), csrf, true));
+            assertThat(accepted(first.get(20, TimeUnit.SECONDS), fixture, key))
+                    .isEqualTo(accepted(second.get(20, TimeUnit.SECONDS), fixture, key));
+        }
+        assertThat(count(fixture)).isEqualTo(1);
+        verify(gateway).request(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unlink", "close", "deleteSession"})
+    void accessLossAfterCommitReplacesAcceptedBody(String change) throws Exception {
+        var fixture = fixture(true);
+        doAnswer(invocation -> {
+            switch (change) {
+                case "unlink" -> jdbc.update("DELETE FROM conversation_session_links WHERE conversation_id = ?", fixture.conversationId());
+                case "close" -> jdbc.update("""
+                        UPDATE conversations SET status = 'CLOSING', end_reason = 'MANUAL', end_requested_at = started_at
+                        WHERE id = ?
+                        """, fixture.conversationId());
+                case "deleteSession" -> sessions.deleteById(fixture.sessionId());
+                default -> throw new AssertionError(change);
+            }
+            return invocation.callRealMethod();
+        }).when(gateway).request(any());
+
+        var response = post(fixture, UUID.randomUUID(), audio);
+        switch (change) {
+            case "unlink" -> error(response, 403, "CHILD_SESSION_REQUIRED");
+            case "close" -> error(response, 409, "CONVERSATION_CLOSING");
+            case "deleteSession" -> error(response, 401, "AUTHENTICATION_REQUIRED");
+            default -> throw new AssertionError(change);
+        }
+        assertThat(response.body()).doesNotContain("statusUrl", turnId(fixture).toString());
+        assertThat(state(fixture)).isEqualTo("PROCESSING");
+        verify(gateway).request(any());
+    }
+
+    @Test
+    void rejectsMissingCsrfOwnershipAndUnlinkedSessionBeforeDecoding() throws Exception {
+        var fixture = fixture(false);
+        var payload = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+        error(send(fixture, payload, csrf(fixture), false), 403, "CSRF_INVALID");
+        error(post(fixture, UUID.randomUUID(), audio), 403, "CHILD_SESSION_REQUIRED");
+        var other = fixture(true);
+        var borrowed = new Fixture(fixture.childId(), fixture.conversationId(), other.sessionId(), other.cookie());
+        error(post(borrowed, UUID.randomUUID(), audio), 404, "RESOURCE_NOT_FOUND");
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
+    @Test
+    void rejectsExtraPartsInvalidPayloadAndOverLimitFileWithoutAcceptance() throws Exception {
+        var fixture = fixture(true);
+        var csrf = csrf(fixture);
+        var extra = "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nextra\r\n";
+        error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/webm", extra), csrf, true), 400, "VALIDATION_FAILED");
+        error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/ogg", ""), csrf, true), 415, "AUDIO_FORMAT_UNSUPPORTED");
+        error(post(fixture, UUID.randomUUID(), new byte[] {0, 1, 2}), 415, "AUDIO_FORMAT_UNSUPPORTED");
+        error(post(fixture, UUID.randomUUID(), new byte[VoiceAudioValidator.MAX_BYTES + 1]), 413, "AUDIO_TOO_LARGE");
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = VoiceValidationException.Reason.class,
+            names = {"PROCESS_UNAVAILABLE", "PROCESS_TIMEOUT", "TEMP_STORAGE_FAILED"})
+    void decoderEnvironmentFailureUsesTheCommonErrorWithoutAcceptance(VoiceValidationException.Reason reason) throws Exception {
+        var fixture = fixture(true);
+        doThrow(new VoiceValidationException(reason)).when(validator).validate(any(byte[].class));
+
+        var response = post(fixture, UUID.randomUUID(), audio);
+
+        error(response, 500, "INTERNAL_ERROR");
+        assertThat(JSON.readTree(response.body()).path("error").path("message").stringValue())
+                .isEqualTo("요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.");
+        assertThat(response.body()).doesNotContain(reason.name());
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
+    private Fixture fixture(boolean linked) {
+        var account = UUID.randomUUID();
+        var securityContext = UUID.randomUUID();
+        var child = UUID.randomUUID();
+        var conversation = UUID.randomUUID();
+        jdbc.update("INSERT INTO accounts (id, email) VALUES (?, ?)", account, account + "@example.invalid");
+        jdbc.update("INSERT INTO session_security (id, account_id, session_version) VALUES (?, ?, 0)", securityContext, account);
+        jdbc.update("""
+                INSERT INTO children (id, account_id, name, nickname, birth_date, gender, character_id)
+                VALUES (?, ?, '가나다', '별이', DATE '2020-05-12', 'FEMALE', 'test-character')
+                """, child, account);
+        jdbc.update("""
+                INSERT INTO conversations (id, child_id, client_request_id, service_date, scheduled_end_at,
+                    status, summary_status, started_at)
+                VALUES (?, ?, ?, DATE '2026-10-03', '2026-10-04T00:00:00+09:00', 'ACTIVE', 'NOT_STARTED', ?)
+                """, conversation, child, UUID.randomUUID(), NOW.minusHours(1));
+        if (linked) {
+            jdbc.update("INSERT INTO conversation_session_links (session_security_id, conversation_id, bound_at) VALUES (?, ?, ?)",
+                    securityContext, conversation, NOW.minusMinutes(5));
+        }
+        Session session = sessions.createSession();
+        var security = SecurityContextHolder.createEmptyContext();
+        security.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(account.toString(), null,
+                List.of(new SimpleGrantedAuthority("ROLE_USER"))));
+        session.setAttribute("accountId", account);
+        session.setAttribute("securityContextId", securityContext);
+        session.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY, security);
+        var response = new MockHttpServletResponse();
+        cookies.writeCookieValue(new CookieSerializer.CookieValue(new MockHttpServletRequest(), response, session.getId()));
+        var cookie = MockCookie.parse(response.getHeader("Set-Cookie"));
+        return new Fixture(child, conversation, session.getId(), cookie.getName() + "=" + cookie.getValue());
+    }
+
+    private String csrf(Fixture fixture) throws Exception {
+        var result = HTTP.send(HttpRequest.newBuilder(uri("/api/v1/auth/csrf")).header("Cookie", fixture.cookie()).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(result.statusCode()).isEqualTo(200);
+        return JSON.readTree(result.body()).path("token").stringValue();
+    }
+
+    private HttpResponse<String> post(Fixture fixture, UUID key, byte[] bytes) throws Exception {
+        return send(fixture, multipart(key, bytes, "audio/webm;codecs=opus", ""), csrf(fixture), true);
+    }
+
+    private HttpResponse<String> send(Fixture fixture, byte[] body, String csrf, boolean includeCsrfHeader) throws Exception {
+        var call = HttpRequest.newBuilder(uri(fixture.path())).timeout(Duration.ofSeconds(25))
+                .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + csrf)
+                .header("Content-Type", "multipart/form-data; boundary=" + BOUNDARY);
+        if (includeCsrfHeader) {
+            call.header("X-XSRF-TOKEN", csrf);
+        }
+        return HTTP.send(call.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private URI uri(String path) {
+        return URI.create("http://localhost:" + port + path);
+    }
+
+    private byte[] multipart(UUID key, byte[] bytes, String mediaType, String extra) {
+        var output = new ByteArrayOutputStream();
+        output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"clientRequestId\"\r\n\r\n"
+                + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"test.webm\"\r\n"
+                + "Content-Type: " + mediaType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        output.writeBytes(bytes);
+        output.writeBytes(("\r\n" + extra + "--" + BOUNDARY + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        return output.toByteArray();
+    }
+
+    private JsonNode accepted(HttpResponse<String> response, Fixture fixture, UUID key) {
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(202);
+        var data = JSON.readTree(response.body()).path("data");
+        assertThat(data.propertyNames()).containsExactlyInAnyOrder("turnId", "clientRequestId", "status", "statusUrl");
+        assertThat(data.path("turnId").stringValue()).isEqualTo(turnId(fixture).toString());
+        assertThat(data.path("clientRequestId").stringValue()).isEqualTo(key.toString());
+        assertThat(data.path("status").stringValue()).isEqualTo("PROCESSING");
+        assertThat(data.path("statusUrl").stringValue()).isEqualTo(fixture.path() + "/" + turnId(fixture));
+        return data;
+    }
+
+    private void error(HttpResponse<String> response, int status, String code) {
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(status);
+        assertThat(JSON.readTree(response.body()).path("error").path("code").stringValue()).isEqualTo(code);
+    }
+
+    private UUID turnId(Fixture fixture) {
+        return jdbc.queryForObject("SELECT id FROM conversation_turns WHERE conversation_id = ?", UUID.class, fixture.conversationId());
+    }
+
+    private String state(Fixture fixture) {
+        return jdbc.queryForObject("SELECT status FROM conversation_turns WHERE conversation_id = ?", String.class, fixture.conversationId());
+    }
+
+    private String turnError(Fixture fixture) {
+        return jdbc.queryForObject("SELECT error_code FROM conversation_turns WHERE conversation_id = ?", String.class, fixture.conversationId());
+    }
+
+    private OffsetDateTime deadline(Fixture fixture) {
+        return jdbc.queryForObject("SELECT processing_deadline_at FROM conversation_turns WHERE conversation_id = ?",
+                OffsetDateTime.class, fixture.conversationId());
+    }
+
+    private int count(Fixture fixture) {
+        return jdbc.queryForObject("SELECT count(*) FROM conversation_turns WHERE conversation_id = ?", Integer.class,
+                fixture.conversationId());
+    }
+
+    private record Fixture(UUID childId, UUID conversationId, String sessionId, String cookie) {
+        private String path() {
+            return "/api/v1/children/%s/conversations/%s/turns".formatted(childId, conversationId);
+        }
+    }
+}

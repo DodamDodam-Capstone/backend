@@ -1,13 +1,16 @@
 package com.dodamdodam.backend.conversation.application;
 
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
+import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.child.application.ChildService;
 import com.dodamdodam.backend.child.exception.ChildException;
 import com.dodamdodam.backend.conversation.domain.ConversationServiceHours;
+import com.dodamdodam.backend.conversation.domain.TurnStatus;
 import com.dodamdodam.backend.conversation.dto.TurnView;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
+import com.dodamdodam.backend.conversation.infrastructure.ConversationClosureRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository.StoredConversation;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnRepository.StoredTurn;
@@ -31,19 +34,24 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class TurnAcceptanceService {
 
     private final SessionSecurityRepository security;
+    private final AuthenticatedSessionService authentication;
     private final ChildService children;
     private final ConversationRepository conversations;
     private final ConversationTurnRepository turns;
+    private final ConversationClosureRepository closure;
     private final TurnProcessingProperties properties;
     private final TransactionTemplate transaction;
 
     /** 공통 접근·DB 시각과 발화 저장소를 하나의 짧은 접수 트랜잭션에 연결한다. */
-    public TurnAcceptanceService(SessionSecurityRepository security, ChildService children, ConversationRepository conversations,
-            ConversationTurnRepository turns, TurnProcessingProperties properties, PlatformTransactionManager transactions) {
+    public TurnAcceptanceService(SessionSecurityRepository security, AuthenticatedSessionService authentication,
+            ChildService children, ConversationRepository conversations, ConversationTurnRepository turns,
+            ConversationClosureRepository closure, TurnProcessingProperties properties, PlatformTransactionManager transactions) {
         this.security = security;
+        this.authentication = authentication;
         this.children = children;
         this.conversations = conversations;
         this.turns = turns;
+        this.closure = closure;
         this.properties = properties;
         this.transaction = new TransactionTemplate(transactions);
     }
@@ -51,12 +59,37 @@ public class TurnAcceptanceService {
     /** 검증된 서버 로그인 문맥과 원본 audio 바이트를 받으며 신규 실행 자격은 접수 커밋 이후에만 반환한다. */
     @Transactional(propagation = Propagation.NEVER)
     public Acceptance accept(AuthenticatedSession session, UUID childId, UUID conversationId, UUID clientRequestId, byte[] originalAudio) {
+        return acceptWithAudioCheck(session, childId, conversationId, clientRequestId, originalAudio, null);
+    }
+
+    /** 기존 키를 먼저 확인하고 신규인 경우에만 트랜잭션 밖에서 음성을 검증한다. */
+    @Transactional(propagation = Propagation.NEVER)
+    public Acceptance accept(AuthenticatedSession session, UUID childId, UUID conversationId, UUID clientRequestId,
+                             byte[] originalAudio, Runnable validateNewAudio) {
+        return acceptWithAudioCheck(session, childId, conversationId, clientRequestId, originalAudio,
+                Objects.requireNonNull(validateNewAudio));
+    }
+
+    /** 같은 해시로 신규 여부를 재검사하고 커밋 완료 이후에만 최초 실행 자격을 발급한다. */
+    private Acceptance acceptWithAudioCheck(AuthenticatedSession session, UUID childId, UUID conversationId,
+                                            UUID clientRequestId, byte[] originalAudio, Runnable validateNewAudio) {
         Objects.requireNonNull(session, "서버 로그인 문맥이 필요합니다.");
         Objects.requireNonNull(childId, "아이 식별자가 필요합니다.");
         Objects.requireNonNull(conversationId, "대화 식별자가 필요합니다.");
         Objects.requireNonNull(clientRequestId, "발화 요청 키가 필요합니다.");
         // 파일 처리·해시는 업무 잠금 전에 끝내며 메타데이터나 재인코딩 결과를 입력에 섞지 않는다.
         var hash = audioHash(Objects.requireNonNull(originalAudio, "원본 음성 바이트가 필요합니다."));
+        if (validateNewAudio != null) {
+            var previous = Objects.requireNonNull(transaction.execute(_ -> {
+                var conversation = lockAcceptingConversation(session, childId, conversationId);
+                return findExistingOrCheckNew(session, conversation, clientRequestId, hash);
+            }));
+            if (previous.isPresent()) {
+                var stored = previous.orElseThrow();
+                return new Acceptance(stored.view(), stored.processingDeadlineAt(), Optional.empty());
+            }
+            validateNewAudio.run();
+        }
         var decision = Objects.requireNonNull(transaction.execute(_ -> acceptInTransaction(session, childId, conversationId, clientRequestId, hash)));
         // 커밋 성공 후에만 최초 실행자에게 외부 입력으로 만들 수 없는 결과 저장 문맥을 발급한다.
         var permit = decision.created()
@@ -69,13 +102,38 @@ public class TurnAcceptanceService {
     /** 상위 행부터 잠그고 접근 검사를 통과한 뒤에만 키·해시·PROCESSING 상태를 판정한다. */
     private AcceptanceDecision acceptInTransaction(AuthenticatedSession session, UUID childId, UUID conversationId,
                                                    UUID clientRequestId, String hash) {
+        var conversation = lockAcceptingConversation(session, childId, conversationId);
+        var existing = findExistingOrCheckNew(session, conversation, clientRequestId, hash);
+        if (existing.isPresent()) {
+            return new AcceptanceDecision(existing.orElseThrow(), false);
+        }
+
+        int sequence = turns.nextSequence(conversationId);
+        // 순번 조회 이후 DB 시각으로 최초 기한을 확정하고 재전송에서는 다시 계산하지 않는다.
+        var createdAt = conversations.currentTime();
+        requireAccepting(conversation, createdAt);
+        var stored = turns.insertProcessing(UUID.randomUUID(), conversationId, clientRequestId, hash, sequence,
+                createdAt, createdAt.plus(properties.processingTimeout()));
+        security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
+        requireAccepting(conversation, conversations.currentTime());
+        return new AcceptanceDecision(stored, true);
+    }
+
+    /** 현재 로그인과 소유 아이를 기존 순서로 잠그고 대화가 응답 가능한지 확인한다. */
+    private StoredConversation lockAcceptingConversation(AuthenticatedSession session, UUID childId, UUID conversationId) {
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
         children.requireChildAccessForUpdate(session.accountId(), childId);
         var conversation = conversations.findForUpdate(childId, conversationId).orElseThrow(ChildException::notFound);
         // 하위 잠금 대기 중 만료된 로그인은 시간·상태 오류보다 먼저 거부한다.
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
         requireAccepting(conversation, conversations.currentTime());
+        return conversation;
+    }
 
+    /** 기존 요청과 신규 충돌을 같은 규칙으로 확인하며 접근이 유효한 뒤에만 판정한다. */
+    private Optional<StoredTurn> findExistingOrCheckNew(AuthenticatedSession session, StoredConversation conversation,
+                                                       UUID clientRequestId, String hash) {
+        var conversationId = conversation.conversationId();
         // 발화→연결 순서로 잠그되, 아직 기존 결과를 반환하거나 해시 충돌을 공개하지 않는다.
         var existing = turns.findRequestForUpdate(conversationId, clientRequestId);
         boolean processing = existing.isEmpty() && turns.hasProcessingForUpdate(conversationId);
@@ -91,21 +149,33 @@ public class TurnAcceptanceService {
             if (!stored.requestHash().equals(hash)) {
                 throw ConversationException.idempotencyConflict();
             }
-            return new AcceptanceDecision(stored, false);
+            return existing;
         }
         if (processing) {
             throw ConversationException.turnInProgress();
         }
 
-        int sequence = turns.nextSequence(conversationId);
-        // 순번 조회 이후 DB 시각으로 최초 기한을 확정하고 재전송에서는 다시 계산하지 않는다.
-        var createdAt = conversations.currentTime();
-        requireAccepting(conversation, createdAt);
-        var stored = turns.insertProcessing(UUID.randomUUID(), conversationId, clientRequestId, hash, sequence,
-                createdAt, createdAt.plus(properties.processingTimeout()));
-        security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-        requireAccepting(conversation, conversations.currentTime());
-        return new AcceptanceDecision(stored, true);
+        return Optional.empty();
+    }
+
+    /** 전송 직전에 저장 세션·소유권·현재 연결을 확인하고 기한이 지난 대상만 조건부 만료한다. */
+    @Transactional
+    public TurnView verifyResponse(AuthenticatedSession session, String sessionId, UUID childId, UUID conversationId,
+                                   UUID turnId) {
+        var conversation = lockAcceptingConversation(session, childId, conversationId);
+        var stored = turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound);
+        boolean linked = conversations.hasLinkForUpdate(session.securityContextId(), conversationId);
+        authentication.requireCurrentStoredSession(sessionId, session);
+        var checkedAt = conversations.currentTime();
+        requireAccepting(conversation, checkedAt);
+        if (!linked) {
+            throw ConversationException.childSessionRequired();
+        }
+        if (stored.view().status() == TurnStatus.PROCESSING && !checkedAt.isBefore(stored.processingDeadlineAt())) {
+            closure.expireProcessing(conversationId, checkedAt);
+            return turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound).view();
+        }
+        return stored.view();
     }
 
     /** 아이 내용 경로의 ENDED→이용시간→CLOSING/날짜 경계 우선순위를 유지한다. */

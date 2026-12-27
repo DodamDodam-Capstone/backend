@@ -176,6 +176,8 @@ CI와 Docker 런타임은 배포판의 FFmpeg 패키지를 설치합니다.
 
 로컬과 CI는 프로세스 동시성, 실행 시간, 스레드 수, 단일 메모리 할당 및 출력 크기를 제한합니다.
 Compose의 app 서비스는 CPU 2개, 메모리 1536 MiB, PID 384개로 제한하고 임시 음성을 tmpfs에 둡니다.
+발화 POST는 Spring MVC의 지연 multipart 파싱을 사용합니다. 파일은 10 MiB, 요청 전체는 두 파트의 헤더와
+boundary를 포함해 11 MiB까지 허용합니다. 기존 Security의 로그인·CSRF 검사 뒤에 파트를 읽습니다.
 동시성을 높일 때는 검증당 최대 10 MiB를 기준으로 임시 공간과 메모리를 함께 산정합니다.
 프로세스 강제 종료나 호스트 장애가 일어나면 일반 디스크의 임시 파일이 남을 수 있으므로, 운영에서는
 수명이 제한된 전용 임시 공간을 사용합니다. 5초 실행 한도는 발화 처리 기한 20초와 별개입니다.
@@ -385,6 +387,7 @@ Git에서 제외되며 `.env.example`만 커밋됩니다.
 기존 개인 `.env`는 자동으로 수정하지 않는다. 테스트의 `src/test/resources/application.properties`에
 지정한 60초는 합성 fixture용 값이며 운영 정책을 확정한 값이 아니다.
 발화 기한의 Spring 설정 경로는 `app.conversation.turn.processing-timeout`이며 요약 설정 접두어와 구분한다.
+SCRUM-87의 P0 발화 POST 검증에는 `TURN_PROCESSING_TIMEOUT=20s`를 명시한다.
 
 세션 쿠키 `JSESSIONID`는 HttpOnly이며, `XSRF-TOKEN`은 기존 FE 호환을 위해
 HttpOnly=false를 유지합니다. 두 쿠키 모두 Path=/, Domain 미설정(host-only)으로
@@ -772,7 +775,7 @@ order 값부터 진행하며, `H`는 `Ordered.HIGHEST_PRECEDENCE`(`Integer.MIN_V
 | Spring Session `SessionRepositoryFilter` | `H + 50` | 요청의 HttpSession을 JDBC 세션으로 연결하고 응답 커밋 시 native 세션을 저장합니다. |
 | Spring Security 위임 필터 (`springSecurityFilterChain`) | `-100` | [SecurityConfig](../src/main/java/com/dodamdodam/backend/global/config/SecurityConfig.java)의 보안 필터 체인을 실행합니다. |
 | [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 보안 체인이 다음 서블릿 필터를 호출하는 동안 인증 문맥을 유지한 채 대화 시작 성공 응답을 전송 전에 재검사합니다. |
-| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문을 확인하고 전송 직전 이어하기 200과 종료 200·202의 권한을 다시 검사합니다. 종료 응답은 최신 결과로 교체합니다. |
+| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문을 확인합니다. 이어하기·종료·발화 POST를 전송하기 전에 접근 권한을 다시 검사하며 종료·발화 응답은 최신 결과로 교체합니다. |
 | [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Security 위임 필터 order + 2, 기본 `-98` | Home 성공 본문을 보류하고 별도 업무 Tx로 인증·현재 상태를 재검사해 최신 Home으로 교체합니다. |
 
 `H + 50`과 `-100`은 현재 Spring Session 4.1.1·Spring Boot 4.1.2의 기본값을 사용합니다.
@@ -813,7 +816,7 @@ DB 판정과 네트워크 전송을 하나의 원자적 작업으로 보장하�
 **아이 Home GET의 응답 재검사**
 
 `ChildHomeResponseFilter`는 `@Component`와 `Ordered`로 서블릿에 한 번 등록하며,
-`SecurityFilterProperties`의 실제 order + 2를 사용합니다. 시작 필터와 이어하기·종료 필터는 모두 Security 직후 같은 순서에 등록되며 적용 경로가 겹치지 않습니다.
+`SecurityFilterProperties`의 실제 order + 2를 사용합니다. 시작 필터와 대화 동작 응답 필터는 모두 Security 직후 같은 순서에 등록되며 적용 경로가 겹치지 않습니다.
 두 필터 모두 Home GET을 건너뛰므로 Home 응답 필터만 이 경로의 본문을 보류합니다.
 
 1. 정확한 `GET /api/v1/children/{childId}/home`만 `ContentCachingResponseWrapper`로 감쌉니다.

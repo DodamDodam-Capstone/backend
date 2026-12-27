@@ -72,6 +72,27 @@ public class ConversationException extends RuntimeException {
         return new ConversationException("TURN_IN_PROGRESS", "처리 중인 발화가 있습니다.", List.of(), null, null);
     }
 
+    /** 업로드 한도 초과를 공개 음성 오류로 반환한다. */
+    public static ConversationException audioTooLarge() {
+        return new ConversationException("AUDIO_TOO_LARGE", "음성 최대 업로드 크기를 넘었습니다.", List.of(), null, null);
+    }
+
+    /** 지원하지 않는 업로드 형식 또는 검증에 실패한 음성이다. */
+    public static ConversationException audioUnsupported() {
+        return new ConversationException("AUDIO_FORMAT_UNSUPPORTED", "지원하지 않거나 잘못된 음성 형식입니다.",
+                List.of(), null, null);
+    }
+
+    /** 접수 후 최초 요청에서 확인한 내부 문맥 또는 AI 장애를 공개한다. */
+    public static ConversationException aiUpstreamFailed() {
+        return new ConversationException("AI_UPSTREAM_FAILED", "발화를 처리할 수 없습니다.", List.of(), null, null);
+    }
+
+    /** 접수 시 정한 전체 처리 기한의 만료를 공개한다. */
+    public static ConversationException aiTimeout() {
+        return new ConversationException("AI_TIMEOUT", "발화 처리 시간이 초과되었습니다.", List.of(), null, null);
+    }
+
     /** HTTP 처리 계층에서 사용할 업무 오류 코드를 반환한다. */
     public String code() {
         return code;
