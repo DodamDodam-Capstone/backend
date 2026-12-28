@@ -604,6 +604,29 @@ class ConversationResumeContractTests {
         return post(PATH, child, conversation).cookie(session, csrf).header("X-XSRF-TOKEN", token);
     }
 
+    @Test
+    void lockPreservesActiveLink() throws Exception {
+        mockMvc.perform(resume()).andExpect(status().isOk());
+        String links = """
+                SELECT session_security_id, conversation_id, bound_at, end_recovery_until
+                FROM conversation_session_links WHERE conversation_id = ? ORDER BY session_security_id
+                """;
+        var before = jdbc.queryForList(links, conversationId);
+        assertThat(before).hasSize(2);
+
+        mockMvc.perform(post("/api/v1/guardian/lock").cookie(session, csrf).header("X-XSRF-TOKEN", token))
+                .andExpect(status().isNoContent());
+
+        // resume이 잃어버린 연결을 다시 만들기 전에 원래 두 연결을 확인한다.
+        assertThat(linkCount()).isEqualTo(2);
+        assertThat(jdbc.queryForList(links, conversationId)).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?",
+                String.class, conversationId)).isEqualTo("ACTIVE");
+        var response = mockMvc.perform(resume()).andExpect(status().isOk()).andReturn().getResponse();
+        Map<String, Object> data = JsonPath.read(response.getContentAsString(), "$.data");
+        assertThat(data).containsEntry("conversationId", conversationId.toString()).containsEntry("status", "ACTIVE");
+    }
+
     private int linkCount() {
         return jdbc.queryForObject("""
                 SELECT count(*) FROM conversation_session_links WHERE conversation_id = ? OR session_security_id = ?

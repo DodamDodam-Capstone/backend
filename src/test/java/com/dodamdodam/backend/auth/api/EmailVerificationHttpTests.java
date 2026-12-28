@@ -6,6 +6,7 @@ import com.dodamdodam.backend.auth.domain.AuthRateLimitKey.Action;
 import com.dodamdodam.backend.auth.dto.IssueEmailVerificationRequest.Purpose;
 import com.dodamdodam.backend.auth.exception.EmailVerificationException;
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
+import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.auth.infrastructure.*;
 import com.dodamdodam.backend.auth.session.AuthStateUnavailableException;
 import com.dodamdodam.backend.global.web.ClientAddressResolver;
@@ -56,12 +57,14 @@ import static org.mockito.Mockito.*;
 class EmailVerificationHttpTests {
     static final String PATH="/api/v1/auth/email-verifications";
     static final String VERIFY_PATH = PATH + "/verify";
+    static final String LOCK_PATH = "/api/v1/guardian/lock";
     static final String RESET_PATH = "/api/v1/auth/password-resets";
     static final String OLD_PASSWORD = "previous synthetic password";
     static final String NEW_PASSWORD = "  새 비밀번호에 공백을 보존합니다🔑  ";
     @LocalServerPort int port;
     @Autowired JdbcTemplate jdbc;
     @Autowired EmailVerificationService verification;
+    @Autowired SessionSecurityRepository security;
     @Autowired PlatformTransactionManager transactions;
     @Autowired JsonMapper mapper;
     @Autowired JdbcIndexedSessionRepository sessions;
@@ -165,6 +168,7 @@ class EmailVerificationHttpTests {
     }
 
     @ParameterizedTest @CsvSource({"LOCK,403,PIN_SETUP_AUTHORIZATION_REQUIRED", "HTTP_LOGOUT,401,AUTHENTICATION_REQUIRED",
+            "HTTP_LOCK,403,PIN_SETUP_AUTHORIZATION_REQUIRED",
             "PIN_VERSION,403,PIN_RESET_AUTHORIZATION_REQUIRED", "EMAIL,403,PIN_SETUP_AUTHORIZATION_REQUIRED", "DB_FAILURE,503,AUTH_STATE_UNAVAILABLE"})
     void authorityChangeJustBeforeNativeBodyWriteDoesNotExposeSuccess(String change,int status,String code) throws Exception {
         fixture=fixture(change.equals("PIN_VERSION"));
@@ -176,6 +180,7 @@ class EmailVerificationHttpTests {
             assertThat(gate.entered.await(8,TimeUnit.SECONDS)).isTrue();
             switch(change) {
                 case "LOCK" -> jdbc.update("UPDATE session_security SET setup_generation=setup_generation+1 WHERE id=?",fixture.context);
+                case "HTTP_LOCK" -> assertThat(send(post(LOCK_PATH, "", csrf)).statusCode()).isEqualTo(204);
                 case "HTTP_LOGOUT" -> assertThat(send(HttpRequest.newBuilder(uri("/api/v1/auth/logout")).header("Cookie",csrf.cookie).header("X-XSRF-TOKEN",csrf.token).POST(HttpRequest.BodyPublishers.noBody()).build()).statusCode()).isEqualTo(204);
                 case "PIN_VERSION" -> jdbc.update("UPDATE guardian_pins SET pin_version=2 WHERE account_id=?",fixture.account);
                 case "EMAIL" -> jdbc.update("UPDATE accounts SET email='changed@example.invalid' WHERE id=?",fixture.account);
@@ -507,6 +512,7 @@ class EmailVerificationHttpTests {
 
     @ParameterizedTest
     @CsvSource({"GENERATION,403,PIN_RESET_AUTHORIZATION_REQUIRED", "PIN_VERSION,403,PIN_RESET_AUTHORIZATION_REQUIRED",
+            "HTTP_LOCK,403,PIN_RESET_AUTHORIZATION_REQUIRED",
             "LOGOUT,401,AUTHENTICATION_REQUIRED"})
     void pinAuthorityChangeBetweenVerificationAndResponseDoesNotExposeGrant(String change, int status, String code)
             throws Exception {
@@ -522,6 +528,7 @@ class EmailVerificationHttpTests {
             switch (change) {
                 case "GENERATION" -> jdbc.update(
                         "UPDATE session_security SET setup_generation=setup_generation+1 WHERE id=?", owner.context());
+                case "HTTP_LOCK" -> assertThat(send(post(LOCK_PATH, "", csrf)).statusCode()).isEqualTo(204);
                 case "PIN_VERSION" -> jdbc.update(
                         "UPDATE guardian_pins SET pin_version=pin_version+1 WHERE account_id=?", owner.account());
                 case "LOGOUT" -> assertThat(send(HttpRequest.newBuilder(uri("/api/v1/auth/logout"))
@@ -835,6 +842,71 @@ class EmailVerificationHttpTests {
         var responses = List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
         assertThat(responses).extracting(java.net.http.HttpResponse::statusCode).containsExactlyInAnyOrder(204, 409);
         assertError(responses.stream().filter(r -> r.statusCode() == 409).findFirst().orElseThrow(), 409, "PIN_ALREADY_SET");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"PIN_SETUP,false", "PIN_SETUP,true", "PIN_RESET,false", "PIN_RESET,true"})
+    void lockRejectsPendingPinCodeAndIssuedToken(Purpose purpose, boolean verified) throws Exception {
+        var owner = fixture(purpose == Purpose.PIN_RESET);
+        var csrf = csrf(owner.cookie());
+        var id = pinChallenge(owner, purpose.name());
+        String token = verified ? issuedToken(id, csrf) : null;
+
+        assertThat(send(post(LOCK_PATH, "", csrf)).statusCode()).isEqualTo(204);
+
+        String code = purpose.name() + "_AUTHORIZATION_REQUIRED";
+        if (!verified) {
+            assertError(send(verifyPost(id, "012345", csrf)), 403, code);
+        }
+        else {
+            assertConsumeError(token, purpose, new AuthenticatedSession(owner.account(), owner.context()), 403, code);
+            if (purpose == Purpose.PIN_SETUP) {
+                assertError(send(post(PIN_SETUP_PATH, pinSetupBody(token), csrf)), 403, code);
+            }
+        }
+        assertThat(jdbc.queryForObject("""
+                SELECT invalidated_at IS NOT NULL AND token_consumed_at IS NULL
+                FROM email_verifications WHERE id = ?
+                """, Boolean.class, id)).isTrue();
+    }
+
+    @Test
+    void lockSerializesWithPinSetup() throws Exception {
+        var owner = fixture(false);
+        var csrf = csrf(owner.cookie());
+        var id = pinChallenge(owner, "PIN_SETUP");
+        var setup = post(PIN_SETUP_PATH, pinSetupBody(issuedToken(id, csrf)), csrf);
+        var pending = new TransactionTemplate(transactions).execute(tx -> {
+            security.lockGuardian(owner.account(), owner.context());
+            int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+            var response = client.sendAsync(setup, java.net.http.HttpResponse.BodyHandlers.ofString());
+            // 설정 요청이 실제로 잠금을 기다릴 때만 먼저 잡은 트랜잭션을 커밋한다.
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(8)).until(() -> jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))
+                    """, Boolean.class, blocker));
+            return response;
+        });
+        assertError(pending.get(10, TimeUnit.SECONDS), 403, "PIN_SETUP_AUTHORIZATION_REQUIRED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM guardian_pins WHERE account_id = ?",
+                Long.class, owner.account())).isZero();
+        assertThat(jdbc.queryForObject("SELECT token_consumed_at IS NULL FROM email_verifications WHERE id = ?",
+                Boolean.class, id)).isTrue();
+    }
+
+    @Test
+    void lockAfterSetupPreservesPinAndConsumedProof() throws Exception {
+        var owner = fixture(false);
+        var csrf = csrf(owner.cookie());
+        var id = pinChallenge(owner, "PIN_SETUP");
+        var setup = post(PIN_SETUP_PATH, pinSetupBody(issuedToken(id, csrf)), csrf);
+        assertThat(send(setup).statusCode()).isEqualTo(204);
+        assertThat(send(post(LOCK_PATH, "", csrf)).statusCode()).isEqualTo(204);
+        assertThat(jdbc.queryForObject("SELECT pin_version FROM guardian_pins WHERE account_id = ?",
+                Long.class, owner.account())).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("""
+                SELECT token_consumed_at IS NOT NULL AND invalidated_at IS NULL
+                FROM email_verifications WHERE id = ?
+                """, Boolean.class, id)).isTrue();
     }
 
     @Test void guardianPinSetupChecksTokenExpiryAfterWaitingForSiblingProofLock() throws Exception {
