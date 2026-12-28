@@ -17,7 +17,7 @@
 
 [VoiceTurnRequest](schemas/voice.md#schema-voiceturnrequest) · `multipart/form-data`
 
-multipart audio+clientRequestId 두필드만. 실제 audio바이트 SHA-256 소문자hex64; 파일명/boundary/clientRequestId 제외. 실제파일디코딩검사. 의미있는추가처리옵션은P0없음. MIME/codec/용량/시간한도는D13/14대기.
+multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 실제 `audio` 바이트의 SHA-256 소문자 hex64이며 파일명·boundary·키를 제외한다. 기존 키와 처리 중 발화 충돌을 확인한 뒤 접수 가능한 새 키의 실제 파일을 디코딩한다. 추가 처리 옵션은 P0 범위에서 제외하며 MIME·코덱·용량·시간 한도는 D13·D14에서 확정한다.
 
 | 필드 | 필수 | 타입·검증 |
 | --- | --- | --- |
@@ -32,7 +32,12 @@ multipart audio+clientRequestId 두필드만. 실제 audio바이트 SHA-256 소�
 
 `POST /api/v1/children/{childId}/conversations/{conversationId}/turns` · `submitVoiceTurn` · **담당 Part 2** · B-03/B-04/B-05 · 권한 G+O+L+X+시간
 
-당일ACTIVE·08\~24·현재연결·CSRF필수. 대화잠금후최신DB시각이scheduled_end_at미만인때만접수;23:59업로드라도접수판정이00:00이면거부. 기존키+같은해시는PROCESSING202/terminal200,다른해시409,새키만다른PROCESSING409. 신규완전성공201,접수후미완료202. STT무음첫동기422 STT_NO_SPEECH/FAILED,AI또는TTS장애502 AI_UPSTREAM_FAILED/FAILED,전체기한초과504 AI_TIMEOUT/FAILED. 이미202이면GET200의FAILED로확인. TTS실패도허용텍스트만보존/audio=null/topics=[]. 종료 경계 전에 접수한 작업만 CLOSING에서도 원래 deadline까지 허용 결과 저장 가능. 수동 종료와 자정 이후 모든 아이 본문·음성 전달은 차단한다. CLOSING은409 CONVERSATION_CLOSING. 응답 직전 현재 상태/시간/로그인/소유권/연결 재검사; GET·동일 키 재전송도 우회 불가.
+당일ACTIVE·08\~24·현재연결·CSRF필수. 대화잠금후최신DB시각이scheduled_end_at미만인때만접수;23:59업로드라도접수판정이00:00이면거부. 신규완전성공201,접수후미완료202. STT무음첫동기422 STT_NO_SPEECH/FAILED,AI또는TTS장애502 AI_UPSTREAM_FAILED/FAILED,전체기한초과504 AI_TIMEOUT/FAILED. 이미202이면GET200의FAILED로확인. TTS실패도허용텍스트만보존/audio=null/topics=[]. 종료 경계 전에 접수한 작업만 CLOSING에서도 원래 deadline까지 허용 결과 저장 가능. 수동 종료와 자정 이후 모든 아이 본문·음성 전달은 차단한다. CLOSING은409 CONVERSATION_CLOSING. 응답 직전 현재 상태/시간/로그인/소유권/연결 재검사; GET·동일 키 재전송도 우회 불가.
+
+1. 최상위 전송 형식·크기와 CSRF·로그인을 검사한다. 업로드 슬롯을 확보한 뒤 경로·파트 구조·UUID·바이트 한도를 검증하고 원본 해시를 계산한다. 대화 잠금 후에는 세션·소유권·이용시간·상태·현재 연결을 확인한다.
+2. 기존 키의 해시가 같으면 기존 결과를 재사용한다. `PROCESSING`은 `202`, 완료 상태는 `200`이다. 같은 키에 다른 해시를 보내면 `409 IDEMPOTENCY_CONFLICT`를 반환한다.
+3. 새 키에 다른 `PROCESSING` 발화가 있으면 오디오 파트의 MIME·파일 디코딩·재생 길이 검사 전에 `409 TURN_IN_PROGRESS`를 반환한다. 기존 발화 ID와 기한을 유지한다.
+4. 충돌이 없으면 잠금 밖에서 오디오 파트를 검증한다. 미지원 MIME·손상 파일은 `415 AUDIO_FORMAT_UNSUPPORTED`, 길이 초과는 `400 VALIDATION_FAILED`를 반환한다. 검증을 통과하면 다시 잠근 뒤 접근·기존 키·충돌을 재검사한다.
 
 | 위치 | 필드 | 필수 | 타입·기본값·검증 |
 | --- | --- | --- | --- |
@@ -62,7 +67,7 @@ multipart audio+clientRequestId 두필드만. 실제 audio바이트 SHA-256 소�
 
 응답 추가 헤더: 429 `Retry-After`: 최소 재시도 대기 초. 실제 남은 차단시간으로 계산.; 201 `Location`: /api/v1/children/{childId}/conversations/{conversationId}/turns/{turnId}
 
-트랜잭션·재시도: 기존키검사→새키만유효음성/PROCESSING충돌→sequence MAX+1·created_at·deadline·PROCESSING커밋→잠금없이AI1회시도→잠금후현재PROCESSING을검사: now<deadline이면허용결과로terminal변경,now>=deadline이면AI_TIMEOUT/FAILED정리. 늦은결과terminal덮어쓰기금지. 최종응답권한검사와저장완료는별개. 이후 CLOSING/자정 대화는 공통 종료 조정기 실행. 수동 end와 동일 conversation 잠금/CAS 사용; end가 먼저면 신규 접수 거부, turn이 먼저면 기존 기한까지 drain. terminal 늦은 callback 덮어쓰기 금지.
+최종 재검사를 통과한 신규 요청은 `sequence` MAX+1·`created_at`·최초 deadline과 함께 `PROCESSING`을 커밋한다. 이 커밋을 완료한 요청만 잠금 밖에서 AI를 한 번 호출한다. 결과 저장은 잠금 후 `PROCESSING`과 기한을 확인해 `now < deadline`이면 허용 결과로 완료하고, `now >= deadline`이면 `FAILED/AI_TIMEOUT`으로 정리한다. 늦은 결과는 완료 상태를 덮어쓰지 않는다. 응답 직전에는 저장 결과와 별도로 전달 권한을 확인한다. 이후 CLOSING·자정 대화는 공통 종료 조정기로 처리한다. 수동 end는 같은 대화 잠금과 조건부 상태 전이를 사용하며 end가 먼저면 신규 접수를 거부하고, turn이 먼저면 최초 기한까지 기존 발화를 마무리한다.
 
 DB 기본 업무 읽기: `accounts, session_security, children, conversations, conversation_session_links, conversation_turns, turn_audio_assets`; 기본 업무 쓰기: `conversation_turns, turn_audio_assets`.
 

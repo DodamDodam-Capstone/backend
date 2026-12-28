@@ -130,6 +130,7 @@ class VoiceTurnPostTests {
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
     private static byte[] audio;
+    private static byte[] tooLongAudio;
     @TempDir static Path uploadRoot;
 
     @LocalServerPort private int port;
@@ -161,15 +162,16 @@ class VoiceTurnPostTests {
 
     @BeforeAll
     static void createAudio(@TempDir Path directory) throws Exception {
-        audio = encodeWebm(directory.resolve("silent-fixture.webm"));
+        audio = encodeWebm(directory.resolve("silent-fixture.webm"), "0.15");
+        tooLongAudio = encodeWebm(directory.resolve("long-silent-fixture.webm"), "31");
     }
 
-    private static byte[] encodeWebm(Path output, String... tracks) throws Exception {
+    private static byte[] encodeWebm(Path output, String duration, String... tracks) throws Exception {
         var ffmpeg = System.getenv().getOrDefault("VOICE_FFMPEG", "ffmpeg");
         var command = new ArrayList<>(List.of(ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi",
                 "-i", "anullsrc=r=48000:cl=mono"));
         command.addAll(List.of(tracks));
-        command.addAll(List.of("-t", "0.15", "-c:a", "libopus", "-live", "1", output.toString()));
+        command.addAll(List.of("-t", duration, "-c:a", "libopus", "-live", "1", output.toString()));
         var encoder = new ProcessBuilder(command)
                 .redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try {
@@ -231,6 +233,46 @@ class VoiceTurnPostTests {
                 .isEqualTo("AI_TIMEOUT");
         assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
         verify(validator).validate(any(byte[].class));
+        verify(context).read(any());
+        verify(gateway).request(any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"corrupt, 415, AUDIO_FORMAT_UNSUPPORTED", "mime, 415, AUDIO_FORMAT_UNSUPPORTED", "duration, 400, VALIDATION_FAILED"})
+    void checksProcessingConflictBeforeValidatingAudioForANewKey(String invalidInput, int idleStatus, String idleCode) throws Exception {
+        var busy = fixture(true);
+        var idle = fixture(true);
+        var firstKey = UUID.randomUUID();
+        var first = accepted(post(busy, firstKey, audio), busy, firstKey);
+        var firstDeadline = deadline(busy);
+
+        var invalidAudio = switch (invalidInput) {
+            case "corrupt" -> Arrays.copyOf(audio, audio.length - 4);
+            case "mime" -> audio;
+            case "duration" -> tooLongAudio;
+            default -> throw new IllegalArgumentException(invalidInput);
+        };
+        var invalidMime = "mime".equals(invalidInput);
+        var body = multipart(UUID.randomUUID(), invalidAudio, invalidMime ? "audio/ogg" : "audio/webm", "");
+
+        error(send(busy, body, csrf(busy), true), 409, "TURN_IN_PROGRESS");
+
+        assertThat(count(busy)).isEqualTo(1);
+        assertThat(turnId(busy)).hasToString(first.path("turnId").stringValue());
+        assertThat(deadline(busy)).isEqualTo(firstDeadline);
+        assertThat(state(busy)).isEqualTo("PROCESSING");
+        verify(validator).validate(any(byte[].class));
+        verify(context).read(any());
+        verify(gateway).request(any());
+
+        var rejected = send(idle, body, csrf(idle), true);
+        error(rejected, idleStatus, idleCode);
+        if (idleStatus == 400) {
+            assertThat(JSON.readTree(rejected.body()).path("error").path("fields").path(0).path("field").stringValue())
+                    .isEqualTo("audio");
+        }
+        assertThat(count(idle)).isZero();
+        verify(validator, times(invalidMime ? 1 : 2)).validate(any(byte[].class));
         verify(context).read(any());
         verify(gateway).request(any());
     }
@@ -1222,7 +1264,7 @@ class VoiceTurnPostTests {
 
     @Test
     void rejectsWebmWithOpusAndVp8BeforeAcceptance(@TempDir Path directory) throws Exception {
-        var mixed = encodeWebm(directory.resolve("audio-video-fixture.webm"),
+        var mixed = encodeWebm(directory.resolve("audio-video-fixture.webm"), "0.15",
                 "-f", "lavfi", "-i", "color=c=black:s=32x32:r=10", "-map", "0:a", "-map", "1:v", "-c:v", "libvpx");
         var fixture = fixture(true);
         var key = UUID.randomUUID();

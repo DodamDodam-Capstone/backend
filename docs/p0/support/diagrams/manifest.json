@@ -55,13 +55,13 @@
       "id": "api-integrated-voice-async",
       "title": "13.8. 음성 발화 접수와 동기·비동기 결과",
       "file": "api/09-diagrams.md",
-      "sha256": "886378fe03e3468d0e5738390b0945dfefa1777275979bd091497252a2cb1851"
+      "sha256": "0832bdb5101114ca5e2e571a9d12433c1aee5e16782e2a287abc14632f691d51"
     },
     {
       "id": "api-integrated-idempotency-recovery",
       "title": "13.9. 발화 중복 키와 응답 유실 복구",
       "file": "api/09-diagrams.md",
-      "sha256": "7d1c863aa06430ac356d27ad7c1e29116de176f3a1ac3f4fae946db454e6395c"
+      "sha256": "96e460d551522aa71c6f71193f6747cfed2ea21dfee48a0cd40f8ae96770e848"
     },
     {
       "id": "api-integrated-end-recovery",
@@ -181,7 +181,7 @@
       "id": "req-part2-voice-flow",
       "title": "음성 접수·AI·실패",
       "file": "requirements/P0_Part2.md",
-      "sha256": "d2cc5a3f68ab636a12460931e8b697adbef9a625c409204f5362da40df53726c"
+      "sha256": "315a64df53390f8a415206c0d164bf74061a2c8d1210b77294f5a1b8a9ce9f5e"
     },
     {
       "id": "req-part2-ai-record-contract",

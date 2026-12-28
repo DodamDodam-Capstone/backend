@@ -31,7 +31,7 @@
 |409 CONVERSATION_ENDED | 해당 종료 대화의 내용 복원·같은 시작 키 재사용 불가. 서비스 시간 안 새 키로 새 대화 가능 |
 |409 CONVERSATION_CLOSING | 입력·본문·음성 차단, 새 시작 대기. 기존 적격 연결은 동일 end 재확인, 새 로그인은 Home 재조회 |
 |202 EndPendingReceipt | Retry-After≥1 후 동일 end를 재확인. 완료200 뒤 홈으로 이동, 본문 복원 없음 |
-|409 TURN_IN_PROGRESS | 새 발화 키 접수와 기존 PROCESSING 충돌. 이미 접수된 키 유지 |
+|409 TURN_IN_PROGRESS | 전송·구조·접근 검사 후 새 키가 기존 PROCESSING과 충돌하면 오디오 파트 MIME·디코딩·길이 검사 전에 반환한다. 기존 발화 ID·요청 키·기한을 유지한다. |
 |409 IDEMPOTENCY_CONFLICT | 같은 키에 다른 파일. 기존 요청 복구 또는 새 녹음에 새 키 |
 |409 PIN_ALREADY_SET / PIN_NOT_SET / CHILD_LIMIT_REACHED / ACCOUNT_ALREADY_EXISTS | 실제 계정 상태에 맞는 설정·로그인·목록 흐름 사용 |
 |409 PASSWORD_RESET_NOT_AVAILABLE | 기존 비밀번호가 있는 계정에서만 재설정 가능. 토큰 미소비·기존 만료 유지 |
