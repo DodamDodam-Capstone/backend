@@ -135,14 +135,20 @@ public class TurnAcceptanceService {
         }
     }
 
-    /** 현재 로그인과 소유 아이를 기존 순서로 잠그고 대화가 응답 가능한지 확인한다. */
+    /** 발화 접수 전에 소유 대화를 잠그고 현재 상태와 이용시간을 판정한다. */
     private StoredConversation lockAcceptingConversation(AuthenticatedSession session, UUID childId, UUID conversationId) {
+        var conversation = lockOwnedConversation(session, childId, conversationId);
+        requireAccepting(conversation, conversations.currentTime());
+        return conversation;
+    }
+
+    /** 로그인 문맥, 소유 아이, 대화 순서로 잠그고 대기 이후 로그인 문맥을 다시 확인한다. */
+    private StoredConversation lockOwnedConversation(AuthenticatedSession session, UUID childId, UUID conversationId) {
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
         children.requireChildAccessForUpdate(session.accountId(), childId);
         var conversation = conversations.findForUpdate(childId, conversationId).orElseThrow(ChildException::notFound);
         // 하위 잠금 대기 중 만료된 로그인은 시간·상태 오류보다 먼저 거부한다.
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-        requireAccepting(conversation, conversations.currentTime());
         return conversation;
     }
 
@@ -180,7 +186,10 @@ public class TurnAcceptanceService {
     @Transactional
     public TurnView verifyResponse(AuthenticatedSession session, String sessionId, UUID childId, UUID conversationId,
                                    UUID turnId) {
-        var conversation = lockAcceptingConversation(session, childId, conversationId);
+        var conversation = lockOwnedConversation(session, childId, conversationId);
+        // 대화 잠금 이후 첫 상태 판정 전에 실제 저장 세션을 검증한다.
+        authentication.requireCurrentStoredSession(sessionId, session);
+        requireAccepting(conversation, conversations.currentTime());
         var stored = turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound);
         boolean linked = conversations.hasLinkForUpdate(session.securityContextId(), conversationId);
         authentication.requireCurrentStoredSession(sessionId, session);

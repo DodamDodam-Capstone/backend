@@ -770,16 +770,22 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"unlink", "close", "deleteSession"})
+    @ValueSource(strings = {"unlink", "close", "deleteSession", "closeAndDeleteSession"})
     void accessLossAfterCommitReplacesAcceptedBody(String change) throws Exception {
         var fixture = fixture(true);
         doAnswer(invocation -> {
             switch (change) {
                 case "unlink" -> jdbc.update("DELETE FROM conversation_session_links WHERE conversation_id = ?", fixture.conversationId());
-                case "close" -> jdbc.update("""
-                        UPDATE conversations SET status = 'CLOSING', end_reason = 'MANUAL', end_requested_at = started_at
-                        WHERE id = ?
-                        """, fixture.conversationId());
+                case "close", "closeAndDeleteSession" -> {
+                    jdbc.update("""
+                            UPDATE conversations SET status = 'CLOSING', end_reason = 'MANUAL', end_requested_at = started_at
+                            WHERE id = ?
+                            """, fixture.conversationId());
+                    // 같은 응답 대기 구간에 업무 문맥은 남기고 JDBC 세션만 삭제한다.
+                    if (change.equals("closeAndDeleteSession")) {
+                        sessions.deleteById(fixture.sessionId());
+                    }
+                }
                 case "deleteSession" -> sessions.deleteById(fixture.sessionId());
                 default -> throw new AssertionError(change);
             }
@@ -790,7 +796,7 @@ class VoiceTurnPostTests {
         switch (change) {
             case "unlink" -> error(response, 403, "CHILD_SESSION_REQUIRED");
             case "close" -> error(response, 409, "CONVERSATION_CLOSING");
-            case "deleteSession" -> error(response, 401, "AUTHENTICATION_REQUIRED");
+            case "deleteSession", "closeAndDeleteSession" -> error(response, 401, "AUTHENTICATION_REQUIRED");
             default -> throw new AssertionError(change);
         }
         assertThat(response.body()).doesNotContain("statusUrl", turnId(fixture).toString());
