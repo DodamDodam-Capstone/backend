@@ -4,12 +4,16 @@ import com.dodamdodam.backend.TestcontainersConfiguration;
 import com.dodamdodam.backend.auth.application.AuthRateLimitService;
 import com.dodamdodam.backend.auth.exception.AuthRateLimitException;
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
+import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.auth.session.TransactionalStoredSessionLookup;
 import com.dodamdodam.backend.conversation.application.AiTurnContextService;
 import com.dodamdodam.backend.conversation.application.AiTurnGateway;
+import com.dodamdodam.backend.conversation.application.AllowedTextPolicy;
+import com.dodamdodam.backend.conversation.application.TurnAcceptanceService;
 import com.dodamdodam.backend.conversation.application.TurnResultService;
 import com.dodamdodam.backend.conversation.application.VoiceTurnSubmissionService;
+import com.dodamdodam.backend.conversation.domain.TextVisibility;
 import com.dodamdodam.backend.conversation.dto.AiTurnRequest;
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
@@ -136,12 +140,14 @@ class VoiceTurnPostTests {
     @LocalServerPort private int port;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JdbcIndexedSessionRepository sessions;
+    @Autowired private TurnAcceptanceService acceptance;
     @Autowired private TurnResultService results;
     @Autowired private VoiceTurnSubmissionService submissions;
     @Autowired private PlatformTransactionManager transactions;
     @Autowired private MultipartRequestProbe multipartRequests;
     @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
     @MockitoSpyBean private AuthRateLimitService rateLimits;
+    @MockitoSpyBean private AuthenticatedSessionService authentication;
     @MockitoSpyBean private SessionSecurityRepository sessionSecurity;
     @MockitoSpyBean private ConversationRepository conversations;
     @MockitoSpyBean private ConversationTurnRepository turns;
@@ -1110,6 +1116,82 @@ class VoiceTurnPostTests {
         verify(gateway).request(any());
     }
 
+    @ParameterizedTest
+    @CsvSource({"CLOSING, 202, 409, CONVERSATION_CLOSING, false", "ENDED, 200, 409, CONVERSATION_ENDED, false",
+            "CLOSING, 202, 401, AUTHENTICATION_REQUIRED, true"})
+    void rechecksTurnAfterCookieRenewalLookup(String closedStatus, int endStatus, int expectedStatus, String expectedCode,
+                                            boolean deleteSession) throws Exception {
+        var fixture = fixture(true);
+        var contextId = jdbc.queryForObject("SELECT id FROM session_security WHERE account_id = ?", UUID.class, fixture.accountId());
+        var key = UUID.randomUUID();
+        var turn = acceptance.accept(new AuthenticatedSession(fixture.accountId(), contextId),
+                fixture.childId(), fixture.conversationId(), key, audio);
+        var turnId = turn.turn().turnId();
+        var privateText = "응답 경합 검증용 발화";
+        if ("ENDED".equals(closedStatus)) {
+            var allowedText = new AllowedTextPolicy().select(TextVisibility.VISIBLE, true, true, privateText);
+            results.succeed(turn.completionPermit().orElseThrow(), allowedText, null);
+        }
+
+        var endSession = linkedSession(fixture);
+        var endCsrf = csrf(endSession);
+        var csrf = csrf(fixture);
+        Session persistent = sessions.findById(fixture.sessionId());
+        persistent.setMaxInactiveInterval(Duration.ofSeconds(-1));
+        var body = multipart(key, audio, "audio/webm", "");
+        var normal = send(fixture, body, csrf, true);
+        assertThat(normal.statusCode()).isEqualTo(endStatus);
+        assertThat(normal.body()).contains(turnId.toString());
+        if (endStatus == 200) {
+            assertThat(normal.body()).contains(privateText);
+        }
+        assertThat(normal.headers().allValues("Set-Cookie")).anyMatch(value -> value.startsWith("JSESSIONID=")
+                && value.contains("Max-Age=31536000"));
+
+        var renewalLookup = new CountDownLatch(1);
+        var releaseRenewal = new CountDownLatch(1);
+        var renewalLookups = new AtomicInteger();
+        doAnswer(invocation -> {
+            var stored = invocation.callRealMethod();
+            // 응답 검증 Tx의 조회와 구분해 쿠키 갱신 조회 결과를 돌려주기 직전에 일시 정지한다.
+            if (!TransactionSynchronizationManager.isActualTransactionActive()) {
+                renewalLookups.incrementAndGet();
+                renewalLookup.countDown();
+                awaitStage(releaseRenewal);
+            }
+            return stored;
+        }).when(AopTestUtils.<AuthenticatedSessionService>getUltimateTargetObject(authentication))
+                .requireCurrentStoredSession(fixture.sessionId(), new AuthenticatedSession(fixture.accountId(), contextId));
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = worker.submit(() -> send(fixture, body, csrf, true));
+            try {
+                awaitStage(renewalLookup);
+                var endPath = "/api/v1/children/%s/conversations/%s/end".formatted(fixture.childId(), fixture.conversationId());
+                var ended = send(HttpRequest.newBuilder(uri(endPath)).timeout(Duration.ofSeconds(5))
+                        .header("Cookie", endSession.cookie() + "; XSRF-TOKEN=" + endCsrf).header("X-XSRF-TOKEN", endCsrf)
+                        .POST(HttpRequest.BodyPublishers.noBody()));
+                assertThat(ended.statusCode()).as(ended.body()).isEqualTo(endStatus);
+                assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?", String.class, fixture.conversationId()))
+                        .isEqualTo(closedStatus);
+                if (deleteSession) {
+                    sessions.deleteById(fixture.sessionId());
+                }
+            }
+            finally {
+                releaseRenewal.countDown();
+            }
+            var blocked = pending.get(5, TimeUnit.SECONDS);
+            error(blocked, expectedStatus, expectedCode);
+            assertThat(JSON.readTree(blocked.body()).propertyNames()).containsExactly("error");
+            assertThat(blocked.body()).doesNotContain(turnId.toString(), privateText);
+            assertThat(blocked.headers().allValues("Set-Cookie")).noneMatch(value -> value.startsWith("JSESSIONID="));
+        }
+        assertThat(renewalLookups.get()).isEqualTo(1);
+        assertThat(count(fixture)).isEqualTo(1);
+        verifyNoInteractions(context, gateway);
+    }
+
     @Test
     void rejectsMissingCsrfOwnershipAndUnlinkedSessionBeforeDecoding() throws Exception {
         var fixture = fixture(false);
@@ -1351,6 +1433,18 @@ class VoiceTurnPostTests {
             jdbc.update("INSERT INTO conversation_session_links (session_security_id, conversation_id, bound_at) VALUES (?, ?, ?)",
                     securityContext, conversation, NOW.minusMinutes(5));
         }
+        return sessionFixture(account, securityContext, child, conversation);
+    }
+
+    private Fixture linkedSession(Fixture fixture) {
+        var securityContext = UUID.randomUUID();
+        jdbc.update("INSERT INTO session_security (id, account_id, session_version) VALUES (?, ?, 0)", securityContext, fixture.accountId());
+        jdbc.update("INSERT INTO conversation_session_links (session_security_id, conversation_id, bound_at) VALUES (?, ?, ?)",
+                securityContext, fixture.conversationId(), NOW.minusMinutes(5));
+        return sessionFixture(fixture.accountId(), securityContext, fixture.childId(), fixture.conversationId());
+    }
+
+    private Fixture sessionFixture(UUID account, UUID securityContext, UUID child, UUID conversation) {
         Session session = sessions.createSession();
         var security = SecurityContextHolder.createEmptyContext();
         security.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(account.toString(), null,

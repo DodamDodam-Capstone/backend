@@ -3,6 +3,7 @@ package com.dodamdodam.backend.conversation.api;
 import com.dodamdodam.backend.auth.session.AuthStateUnavailableException;
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
 import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
+import com.dodamdodam.backend.auth.session.SessionCookieRenewalFilter;
 import com.dodamdodam.backend.auth.session.SessionCookieRenewalFilter.InvalidSessionException;
 import com.dodamdodam.backend.child.api.ChildExceptionHandler;
 import com.dodamdodam.backend.child.exception.ChildException;
@@ -187,17 +188,12 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
             if (cached.getStatus() == HttpServletResponse.SC_OK
                     || ((ending || submitting) && cached.getStatus() == HttpServletResponse.SC_ACCEPTED)) {
                 try {
-                    verifySuccess(request, cached, ending, submitting);
-                }
-                catch (AuthenticationException invalid) {
-                    throw new InvalidSessionException();
-                }
-                catch (AuthStateUnavailableException unavailable) {
-                    throw unavailable;
+                    if (verifyOrDeferSuccess(request, cached, ending, submitting)) {
+                        return;
+                    }
                 }
                 catch (RuntimeException rejection) {
-                    clearSuccess(cached);
-                    writeError(cached, rejection);
+                    rejectSuccess(cached, rejection);
                 }
             }
             cached.copyBodyToResponse();
@@ -214,9 +210,9 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
         }
     }
 
-    /** 요청 캐시와 저장 세션이 모두 유효할 때만 별도 트랜잭션으로 연결과 대화 상태를 확인한다. */
-    private void verifySuccess(HttpServletRequest request, ContentCachingResponseWrapper cached, boolean ending, boolean submitting)
-            throws IOException {
+    /** 현재 요청의 문맥을 확인하고 발화 응답의 최종 판정과 전송은 쿠키 갱신 뒤로 보류한다. */
+    private boolean verifyOrDeferSuccess(HttpServletRequest request, ContentCachingResponseWrapper cached,
+                                        boolean ending, boolean submitting) throws IOException {
         if (!(request.getAttribute(RESPONSE_ACCESS) instanceof ResponseAccess expected)) {
             throw new IllegalStateException("대화 응답의 검증 정보가 없습니다.");
         }
@@ -230,9 +226,12 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
             if (!(request.getAttribute(TURN_ACCESS) instanceof TurnAccess accepted)) {
                 throw new IllegalStateException("발화 응답의 검증 정보가 없습니다.");
             }
-            var latest = turns.verifyResponse(current, sessionId, expected.childId(), expected.conversationId(), accepted.turnId());
-            replaceTurnReceipt(cached, expected, accepted, latest);
-            return;
+            if (SessionCookieRenewalFilter.deferUntilRenewed(cached,
+                    response -> writeTurnAfterRenewal(response, expected, accepted, sessionId))) {
+                return true;
+            }
+            verifyTurnReceipt(cached, expected, accepted, sessionId);
+            return false;
         }
         authentication.requireCurrentStoredSession(sessionId, current);
         if (ending) {
@@ -241,6 +240,47 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
         } else {
             resumes.verifyResumeResponse(current, expected.childId(), expected.conversationId(), sessionId);
         }
+        return false;
+    }
+
+    /** 쿠키 갱신이 끝난 응답에 최신 발화 결과를 만들고 업무 Tx가 종료된 뒤 본문을 전송한다. */
+    private void writeTurnAfterRenewal(HttpServletResponse response, ResponseAccess expected, TurnAccess accepted,
+                                       String sessionId) throws IOException {
+        var cached = new ContentCachingResponseWrapper(response);
+        try {
+            try {
+                verifyTurnReceipt(cached, expected, accepted, sessionId);
+            }
+            catch (RuntimeException rejection) {
+                rejectSuccess(cached, rejection);
+            }
+            cached.copyBodyToResponse();
+        }
+        catch (IOException | RuntimeException failure) {
+            if (!response.isCommitted()) {
+                clearSuccess(cached);
+            }
+            throw failure;
+        }
+    }
+
+    /** 기존 잠금과 저장 세션 검사 순서로 접근·시간·상태·연결을 재검증한다. */
+    private void verifyTurnReceipt(ContentCachingResponseWrapper cached, ResponseAccess expected, TurnAccess accepted,
+                                   String sessionId) throws IOException {
+        var latest = turns.verifyResponse(expected.session(), sessionId, expected.childId(), expected.conversationId(), accepted.turnId());
+        replaceTurnReceipt(cached, expected, accepted, latest);
+    }
+
+    /** 거부된 성공 응답을 제거하고 인증 오류는 외곽 필터의 기존 401·503 처리로 넘긴다. */
+    private void rejectSuccess(ContentCachingResponseWrapper cached, RuntimeException rejection) throws IOException {
+        if (rejection instanceof AuthenticationException) {
+            throw new InvalidSessionException();
+        }
+        if (rejection instanceof AuthStateUnavailableException unavailable) {
+            throw unavailable;
+        }
+        clearSuccess(cached);
+        writeError(cached, rejection);
     }
 
     /** 전송 직전까지 발화가 완료될 수 있어 최신 결과로 상태·재시도 헤더·본문을 함께 교체한다. */

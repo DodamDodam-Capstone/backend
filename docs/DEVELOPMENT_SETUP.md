@@ -795,7 +795,7 @@ order 값부터 진행하며, `H`는 `Ordered.HIGHEST_PRECEDENCE`(`Integer.MIN_V
 | Spring Session `SessionRepositoryFilter` | `H + 50` | 요청의 HttpSession을 JDBC 세션으로 연결하고 응답 커밋 시 native 세션을 저장합니다. |
 | Spring Security 위임 필터 (`springSecurityFilterChain`) | `-100` | [SecurityConfig](../src/main/java/com/dodamdodam/backend/global/config/SecurityConfig.java)의 보안 필터 체인을 실행합니다. |
 | [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 보안 체인이 다음 서블릿 필터를 호출하는 동안 인증 문맥을 유지한 채 대화 시작 성공 응답을 전송 전에 재검사합니다. |
-| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문을 확인합니다. 발화 POST는 MVC 진입부터 서블릿 파트 정리까지 업로드 슬롯으로 보호합니다. 이어하기·종료·발화 응답을 전송하기 전에 접근 권한을 다시 검사합니다. |
+| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문과 응답 접근 권한을 확인합니다. 발화 POST는 MVC 진입부터 서블릿 파트 정리까지 업로드 슬롯으로 보호하고, 쿠키 갱신 뒤 최종 접근 판정과 전송을 수행합니다. |
 | [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Security 위임 필터 order + 2, 기본 `-98` | Home 성공 본문을 보류하고 별도 업무 Tx로 인증·현재 상태를 재검사해 최신 Home으로 교체합니다. |
 
 `H + 50`과 `-100`은 현재 Spring Session 4.1.1·Spring Boot 4.1.2의 기본값을 사용합니다.
@@ -807,6 +807,7 @@ order 값부터 진행하며, `H`는 `Ordered.HIGHEST_PRECEDENCE`(`Integer.MIN_V
 ```text
 Spring Session native 저장
 → SessionCookieRenewalFilter의 저장 상태 재조회·쿠키 갱신
+→ 보관된 발화 POST 성공 응답의 대화·접근 권한 최종 검사
 → AuthStateErrorFilter의 로그인 최종 검증(로그인 요청일 때)
 → AuthStateErrorFilter의 보호자 권한 재조회(검사 성공 표식이 있는 400 미만 응답)
 → AuthStateErrorFilter의 이메일 발급 상태·PIN 문맥 재조회(발급 표식이 있는 400 미만 응답)
@@ -832,6 +833,14 @@ Part 1·다른 Part 2 경로·400 이상 응답에는 적용하지 않습니다.
 인증 무효/확인 장애는 기존 외곽 필터의 401/503 처리로 넘깁니다. 이미 전송한 바이트를 회수하거나
 DB 판정과 네트워크 전송을 하나의 원자적 작업으로 보장하는 기능은 아닙니다.
 현재 시작 API의 동기 MVC 응답에 적용하며, 후속 스트리밍/비동기 API는 별도 계약 검증이 필요합니다.
+
+**음성 발화 POST 응답의 최종 검사**
+
+`ConversationActionResponseFilter`는 보안 체인이 인증 문맥을 유지하는 동안 요청의 로그인 문맥을 확인하고 성공 본문을 보관합니다.
+Spring Session이 필터 반환 시 JDBC 세션을 저장하고 `SessionCookieRenewalFilter`가 저장 세션을 조회한 뒤,
+`TurnAcceptanceService.verifyResponse()`가 기존 대화 잠금으로 저장 세션·소유권·이용시간·대화 상태·연결을 판정합니다.
+이 판정은 종료 요청의 대화 상태 전이와 같은 잠금을 사용합니다. 검증 트랜잭션이 끝난 뒤 외곽 응답에 최종 JSON을 써서
+응답 전송 중 DB 잠금을 해제한 상태를 유지합니다. 검증에 실패하면 기존 오류 형식을 사용하고 성공 본문과 인증 갱신 쿠키를 제거합니다.
 
 **아이 Home GET의 응답 재검사**
 
@@ -1080,9 +1089,13 @@ flowchart TB
     subgraph RESPONSE["응답: 안쪽에서 바깥쪽, 실제 전송 전"]
         SAVE["1 Spring Session native 저장·쿠키 기록"]
         RENEW["2 SessionCookieRenewalFilter<br/>저장 상태 재검사 → 유효한 인증 쿠키 365일 갱신<br/>로그아웃 Max-Age=0 우선"]
+        TURN_VERIFY["발화 POST 응답<br/>대화·접근 권한 최종 검사 후 업무 Tx 종료"]
         VERIFY["3 AuthStateErrorFilter<br/>로그인 최종 검증 · guardian/이메일 응답 재검사"]
         WIRE["4 HTTP 응답 전송"]
-        SAVE --> RENEW --> VERIFY --> WIRE
+        SAVE --> RENEW
+        RENEW -->|보관된 발화 성공 응답| TURN_VERIFY --> VERIFY
+        RENEW -->|그 외| VERIFY
+        VERIFY --> WIRE
     end
     RENEW -. 실제 저장 재조회 .-> NATIVE
     RENEW -. 재검증 .-> AUTH
