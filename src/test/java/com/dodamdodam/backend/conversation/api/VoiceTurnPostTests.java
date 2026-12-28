@@ -250,13 +250,25 @@ class VoiceTurnPostTests {
         verifyNoInteractions(validator, turns, context, gateway);
     }
 
-    @Test
-    void acceptsExactlyTenMebibytesAtTheMultipartAndDecoderBoundary() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void checksTenMebibyteFileLimitAtTheMultipartAndDecoderBoundary(boolean chunked) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
+        var csrf = csrf(fixture);
+        var overLimit = multipart(key, new byte[VoiceAudioValidator.MAX_BYTES + 1], "audio/webm", "");
+        var atLimit = multipart(key, paddedAudio(VoiceAudioValidator.MAX_BYTES), "audio/webm", "");
 
-        accepted(post(fixture, key, paddedAudio(VoiceAudioValidator.MAX_BYTES)), fixture, key);
+        error(sendVoiceUpload(fixture, overLimit, csrf, chunked), 413, "AUDIO_TOO_LARGE");
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
 
+        accepted(sendVoiceUpload(fixture, atLimit, csrf, chunked), fixture, key);
+
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
         assertThat(state(fixture)).isEqualTo("PROCESSING");
         verify(gateway).request(any());
     }
@@ -1090,6 +1102,93 @@ class VoiceTurnPostTests {
     }
 
     @Test
+    void deletesPartsBeforeReleasingSlotWhenSpringRejectsPartHeader() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var csrf = csrf(fixture);
+        var body = multipart(key.toString(), audio, "audio/webm", "", "; broken");
+        var filesAtRelease = new CompletableFuture<Long>();
+        doAnswer(invocation -> {
+            long fileCount;
+            // 요청 회수 전에 실제 슬롯을 반환하는 순간의 폴더를 기록한다.
+            try (var files = Files.list(uploadRoot.resolve("multipart"))) {
+                fileCount = files.count();
+            }
+            finally {
+                invocation.callRealMethod();
+            }
+            filesAtRelease.complete(fileCount);
+            return null;
+        }).when(uploads).release();
+
+        assertBodyValidationError(send(fixture, body, csrf, true));
+        assertThat(filesAtRelease.get(5, TimeUnit.SECONDS)).isZero();
+        verify(uploads).release();
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+        assertUploadFilesCleaned();
+
+        accepted(post(fixture, key, audio), fixture, key);
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {48, 49})
+    void rejectsBothFiftyAndFiftyOnePartsAsInvalidStructure(int extraPartCount) throws Exception {
+        var fixture = fixture(true);
+        var extra = new StringBuilder();
+        for (int index = 0; index < extraPartCount; index++) {
+            extra.append("--").append(BOUNDARY).append("\r\nContent-Disposition: form-data; name=\"extra")
+                    .append(index).append("\"\r\n\r\nx\r\n");
+        }
+        var body = multipart(UUID.randomUUID(), audio, "audio/webm", extra.toString());
+
+        assertBodyValidationError(send(fixture, body, csrf(fixture), true));
+
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, 0", "false, 1", "true, 0", "true, 1"})
+    void checksElevenMebibyteRequestLimitWithEveryPartUnderFileLimit(boolean chunked, int excessBytes) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        int requestSize = 11 * 1024 * 1024 + excessBytes;
+        var audioBytes = new byte[VoiceAudioValidator.MAX_BYTES - 1];
+        var extraHeader = "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\n";
+        // 종료 경계 뒤의 선택적 CRLF를 빼서 파서가 읽는 경계까지의 크기를 맞춘다.
+        int trailingCrlfLength = "\r\n".length();
+        int overhead = multipart(key, new byte[0], "audio/webm", extraHeader + "\r\n").length - trailingCrlfLength;
+        var extra = extraHeader + "x".repeat(requestSize - audioBytes.length - overhead) + "\r\n";
+        var complete = multipart(key, audioBytes, "audio/webm", extra);
+        var body = Arrays.copyOf(complete, complete.length - trailingCrlfLength);
+        assertThat(body).hasSize(requestSize);
+
+        var response = sendVoiceUpload(fixture, body, csrf(fixture), chunked);
+
+        if (excessBytes == 0) {
+            // 세 번째 파트로 전체 크기를 맞췄으므로 한도 이내에서는 구조 오류가 반환된다.
+            assertBodyValidationError(response);
+        }
+        else {
+            error(response, 413, "AUDIO_TOO_LARGE");
+        }
+        if (chunked || excessBytes == 0) {
+            verify(uploads, timeout(5000)).release();
+        }
+        else {
+            verifyNoInteractions(uploads);
+        }
+        assertUploadFilesCleaned();
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+    }
+
+    @Test
     @ExtendWith(OutputCaptureExtension.class)
     void multipartStorageFailureReturns500AndSameUploadSucceedsAfterRestoration(CapturedOutput output) throws Exception {
         var fixture = fixture(true);
@@ -1262,6 +1361,11 @@ class VoiceTurnPostTests {
         return HTTP.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
+    private HttpResponse<String> sendVoiceUpload(Fixture fixture, byte[] body, String csrf, boolean chunked) throws Exception {
+        return send(multipartRequest(fixture.path(), "POST", body, chunked)
+                .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + csrf).header("X-XSRF-TOKEN", csrf));
+    }
+
     private void assertSaturated(Fixture fixture, UUID key, String csrf, AtomicInteger parts) throws Exception {
         var response = send(fixture, multipart(key, audio, "audio/webm", ""), csrf, true);
         assertThat(response.statusCode()).isEqualTo(500);
@@ -1324,9 +1428,14 @@ class VoiceTurnPostTests {
     }
 
     private byte[] multipart(String key, byte[] bytes, String mediaType, String extra) {
+        return multipart(key, bytes, mediaType, extra, "");
+    }
+
+    private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String audioDispositionSuffix) {
         var output = new ByteArrayOutputStream();
         output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"clientRequestId\"\r\n\r\n"
-                + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"test.webm\"\r\n"
+                + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"test.webm\""
+                + audioDispositionSuffix + "\r\n"
                 + "Content-Type: " + mediaType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
         output.writeBytes(bytes);
         output.writeBytes(("\r\n" + extra + "--" + BOUNDARY + "--\r\n").getBytes(StandardCharsets.UTF_8));
@@ -1347,6 +1456,13 @@ class VoiceTurnPostTests {
     private void error(HttpResponse<String> response, int status, String code) {
         assertThat(response.statusCode()).as(response.body()).isEqualTo(status);
         assertThat(JSON.readTree(response.body()).path("error").path("code").stringValue()).isEqualTo(code);
+    }
+
+    private void assertBodyValidationError(HttpResponse<String> response) {
+        error(response, 400, "VALIDATION_FAILED");
+        var fields = JSON.readTree(response.body()).path("error").path("fields");
+        assertThat(fields.size()).isEqualTo(1);
+        assertThat(fields.path(0).path("field").stringValue()).isEqualTo("body");
     }
 
     private UUID turnId(Fixture fixture) {

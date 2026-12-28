@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.tomcat.util.http.fileupload.impl.FileCountLimitExceededException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -98,17 +99,27 @@ class VoiceTurnController {
         }
     }
 
-    /** 서블릿 파서를 한 번 사용하며 입력 오류와 확인된 임시 저장 장애를 구분한다. */
+    /** 지연 파싱 실패로 남은 파트를 정리한 뒤 구조·크기·임시 저장 오류를 구분한다. */
     private Collection<Part> readParts(HttpServletRequest request) {
         try {
             var multipart = WebUtils.getNativeRequest(request, MultipartHttpServletRequest.class);
             if (multipart != null) {
-                // 지연 파싱의 용량 예외를 MVC의 표준 multipart 예외로 받는다.
-                multipart.getMultiFileMap();
+                try {
+                    multipart.getMultiFileMap();
+                }
+                catch (MultipartException failure) {
+                    // Spring이 헤더 파싱을 끝내지 못하면 MVC의 파트 정리가 생략된다.
+                    deleteCachedPartsAfterParseFailure(request);
+                    throw failure;
+                }
             }
             return request.getParts();
         }
         catch (MaxUploadSizeExceededException failure) {
+            // Spring은 Tomcat의 파트 개수 제한도 같은 용량 예외로 감싼다.
+            if (failure.contains(FileCountLimitExceededException.class)) {
+                throw ConversationException.validation("body");
+            }
             throw ConversationException.audioTooLarge();
         }
         catch (MultipartException | IOException | ServletException failure) {
@@ -116,6 +127,27 @@ class VoiceTurnController {
                 throw new VoiceValidationException(TEMP_STORAGE_FAILED);
             }
             throw ConversationException.validation("body");
+        }
+    }
+
+    /** 지연 파싱을 시도한 요청에서만 Tomcat의 캐시된 파트를 슬롯 반환 전에 정리한다. */
+    private void deleteCachedPartsAfterParseFailure(HttpServletRequest request) {
+        Collection<Part> parts;
+        try {
+            parts = request.getParts();
+        }
+        catch (IOException | ServletException | RuntimeException failure) {
+            // 서블릿 파서도 실패했다면 캐시된 예외가 다시 전달되며 최초 오류를 유지한다.
+            return;
+        }
+        for (var part : parts) {
+            try {
+                part.delete();
+            }
+            catch (IOException | RuntimeException failure) {
+                // 한 파트의 실패에도 나머지를 정리하며 경로나 원본을 기록하지 않는다.
+                LOG.warn("파싱에 실패한 음성 요청의 임시 파트를 삭제하지 못했습니다.");
+            }
         }
     }
 
