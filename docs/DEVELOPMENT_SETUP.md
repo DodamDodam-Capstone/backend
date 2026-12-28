@@ -905,6 +905,8 @@ UTF-8만 허용합니다. Content-Type 없는 0바이트 요청은 로그아웃�
 [Part2ContentTypeGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilter.java)는
 전역 요청량 필터 뒤, Part 1 필터 앞에 등록하며 대화 시작과 음성 발화 제출 POST의 최상위 Content-Type을 확인합니다.
 대화 시작은 `application/json`과 생략 또는 UTF-8인 charset을 허용하고, 음성 발화 제출은 `multipart/form-data`를 허용합니다.
+발화 POST 외의 multipart 요청은 OAuth와 MVC가 파라미터·파트를 읽기 전에 `415 UNSUPPORTED_MEDIA_TYPE`으로 거부합니다.
+이 검사로 서블릿의 공유 임시 공간에는 업로드 슬롯을 확보한 발화 요청만 multipart 원본을 저장할 수 있습니다.
 Content-Type 누락·미지원·문법 오류에는 CSRF·로그인보다 먼저 공통 형식의 415를 반환합니다.
 오류 코드는 대화 시작 `UNSUPPORTED_MEDIA_TYPE`, 음성 발화 제출 `AUDIO_FORMAT_UNSUPPORTED`입니다.
 음성 발화 제출의 `Content-Length`가 `spring.servlet.multipart.max-request-size`를 초과하면
@@ -1007,7 +1009,7 @@ flowchart TB
         INITIAL["1 DisableEncodeUrlFilter<br/>2 WebAsyncManagerIntegrationFilter<br/>3 SecurityContextHolderFilter<br/>4 HeaderWriterFilter"]
         CORS["5 CorsFilter"]
         RATE["6 GlobalApiRateLimitFilter<br/>API/OAuth IP 예산 별도 커밋 · 429/503"]
-        PART2["7 Part2ContentTypeGuardFilter<br/>대화 시작·음성 제출 형식 415 · 음성 요청 길이 413 · 본문 미소비"]
+        PART2["7 Part2ContentTypeGuardFilter<br/>형식·비음성 multipart 415 · 음성 요청 길이 413 · 본문 미소비"]
         GUARD["8 Part1JsonRequestGuardFilter<br/>로그아웃·자녀·이메일·로그인 크기 413 · 형식 415<br/>UTF-8 본문 보관 · 로그아웃 EMPTY_BODY"]
         CSRF["9 CsrfFilter<br/>실패 403 CSRF_INVALID"]
         OAUTH["10 OAuth2AuthorizationRequestRedirectFilter<br/>11 OAuth2LoginAuthenticationFilter"]

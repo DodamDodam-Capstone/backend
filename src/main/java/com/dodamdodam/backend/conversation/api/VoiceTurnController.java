@@ -7,16 +7,25 @@ import com.dodamdodam.backend.conversation.dto.StartConversationRequest;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import com.dodamdodam.backend.conversation.infrastructure.VoiceAudioValidator;
+import jakarta.servlet.MultipartConfigElement;
+import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.Part;
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemException;
+import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.InsufficientAuthenticationException;
@@ -28,6 +37,9 @@ import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.MultipartHttpServletRequest;
 import org.springframework.web.util.WebUtils;
 
+import static com.dodamdodam.backend.conversation.exception.VoiceValidationException.Reason.INPUT_READ_FAILED;
+import static com.dodamdodam.backend.conversation.exception.VoiceValidationException.Reason.TEMP_STORAGE_FAILED;
+
 /** 아이의 multipart 발화 요청을 기존 접수 흐름에 전달한다. */
 @RestController
 class VoiceTurnController {
@@ -37,12 +49,16 @@ class VoiceTurnController {
     private final AuthenticatedSessionService authentication;
     private final VoiceAudioValidator voice;
     private final VoiceTurnSubmissionService submissions;
+    private final String multipartLocation;
 
-    /** 로그인·음성 검증·접수 서비스를 연결한다. */
-    VoiceTurnController(AuthenticatedSessionService authentication, VoiceAudioValidator voice, VoiceTurnSubmissionService submissions) {
+    /** 로그인·음성 접수를 연결하고 서블릿의 실제 multipart 저장 위치 설정을 받는다. */
+    VoiceTurnController(AuthenticatedSessionService authentication, VoiceAudioValidator voice, VoiceTurnSubmissionService submissions,
+                        ObjectProvider<MultipartConfigElement> multipartConfig) {
         this.authentication = authentication;
         this.voice = voice;
         this.submissions = submissions;
+        var config = multipartConfig.getIfAvailable();
+        this.multipartLocation = config == null ? "" : config.getLocation();
     }
 
     /** 전송 헤더 검사를 통과한 요청에서 로그인 확인 뒤 원본 음성을 읽고 접수한다. */
@@ -58,14 +74,14 @@ class VoiceTurnController {
         var child = StartConversationRequest.parseChildId(childId);
         var conversation = StartConversationRequest.parseUuid(conversationId, "conversationId");
 
-        var parts = readParts(request);
-        var keyPart = requirePart(parts, "clientRequestId", false);
-        var audioPart = requirePart(parts, "audio", true);
-        if (parts.size() != 2) {
-            throw ConversationException.validation("body");
-        }
-        var key = readKey(keyPart);
         try {
+            var parts = readParts(request);
+            var keyPart = requirePart(parts, "clientRequestId", false);
+            var audioPart = requirePart(parts, "audio", true);
+            if (parts.size() != 2) {
+                throw ConversationException.validation("body");
+            }
+            var key = readKey(keyPart);
             var audio = readAudio(audioPart);
             var result = submissions.submit(session, sessionId, child, conversation, key, audio, () -> {
                 if (!hasMediaType(audioPart.getContentType(), WEBM_AUDIO)) {
@@ -82,7 +98,7 @@ class VoiceTurnController {
         }
     }
 
-    /** 서블릿 파서를 한 번 사용해 파트 제한과 요청 종료 시 파일 정리를 적용한다. */
+    /** 서블릿 파서를 한 번 사용하며 입력 오류와 확인된 임시 저장 장애를 구분한다. */
     private Collection<Part> readParts(HttpServletRequest request) {
         try {
             var multipart = WebUtils.getNativeRequest(request, MultipartHttpServletRequest.class);
@@ -96,8 +112,33 @@ class VoiceTurnController {
             throw ConversationException.audioTooLarge();
         }
         catch (MultipartException | IOException | ServletException failure) {
+            if (multipartStorageFailed(request, failure)) {
+                throw new VoiceValidationException(TEMP_STORAGE_FAILED);
+            }
             throw ConversationException.validation("body");
         }
+    }
+
+    /** 파서의 원인과 서블릿이 실제로 사용하는 디렉터리의 상태로 저장소 장애를 확인한다. */
+    private boolean multipartStorageFailed(HttpServletRequest request, Exception failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof FileSystemException || cause instanceof FileNotFoundException) {
+                return true;
+            }
+            // Tomcat에서 파일 쓰기가 실패하면 일반 IOException도 올 수 있어 실제 파일 출력 프레임을 확인한다.
+            if (cause instanceof IOException && Arrays.stream(cause.getStackTrace())
+                    .anyMatch(frame -> FileOutputStream.class.getName().equals(frame.getClassName()))) {
+                return true;
+            }
+        }
+        var directory = new File(multipartLocation);
+        if (!directory.isAbsolute()) {
+            if (!(request.getServletContext().getAttribute(ServletContext.TEMPDIR) instanceof File containerTemp)) {
+                return false;
+            }
+            directory = multipartLocation.isEmpty() ? containerTemp : new File(containerTemp, multipartLocation);
+        }
+        return !directory.isDirectory() || !Files.isWritable(directory.toPath());
     }
 
     /** 파트 이름의 중복과 텍스트·파일 종류의 혼용을 거부한다. */
@@ -109,23 +150,29 @@ class VoiceTurnController {
         return matches.getFirst();
     }
 
-    /** 클라이언트 키는 완전한 UUID 문자열만 읽는다. */
+    /** 파싱을 마친 로컬 파트에서 완전한 UUID를 읽고 읽기 실패는 저장소 장애로 처리한다. */
     private UUID readKey(Part part) {
         try (var input = part.getInputStream()) {
             return StartConversationRequest.parseUuid(new String(input.readNBytes(37), StandardCharsets.US_ASCII), "clientRequestId");
         }
         catch (IOException failure) {
-            throw ConversationException.validation("clientRequestId");
+            throw new VoiceValidationException(TEMP_STORAGE_FAILED);
         }
     }
 
-    /** 원본 음성만 읽고 멱등 키의 해시 입력과 디코더 입력에 같은 값을 사용한다. */
+    /** 파싱된 로컬 파트에서 해시·디코더용 원본을 읽으며 읽기 실패는 저장소 장애로 처리한다. */
     private byte[] readAudio(Part part) {
         try (var input = part.getInputStream()) {
             return voice.readBounded(input);
         }
         catch (IOException failure) {
-            throw ConversationException.validation("audio");
+            throw new VoiceValidationException(TEMP_STORAGE_FAILED);
+        }
+        catch (VoiceValidationException failure) {
+            if (failure.reason() == INPUT_READ_FAILED) {
+                throw new VoiceValidationException(TEMP_STORAGE_FAILED);
+            }
+            throw failure;
         }
     }
 

@@ -14,6 +14,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
+import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -33,10 +34,11 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
         this.maxVoiceRequestSize = maxVoiceRequestSize;
     }
 
-    /** 대화 시작과 음성 발화 제출 POST에만 적용한다. */
+    /** 대화 시작·발화 POST와 서블릿이 파싱할 수 있는 multipart 요청에 적용한다. */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !START.matches(request) && !TURN.matches(request);
+        return !START.matches(request) && !TURN.matches(request)
+                && !StringUtils.startsWithIgnoreCase(request.getContentType(), "multipart/");
     }
 
     /** CSRF·인증 전에 전송 헤더를 검사하고 본문·구조 검증은 후속 처리에 남긴다. */
@@ -63,7 +65,7 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
-    /** 발화는 multipart/form-data, 시작은 JSON과 생략 또는 UTF-8인 charset을 허용한다. */
+    /** multipart/form-data는 발화 POST에만 허용하며 대화 시작에는 UTF-8 JSON을 허용한다. */
     private boolean supportsContentType(@Nullable String contentType, boolean voiceTurn) {
         if (contentType == null) {
             return false;

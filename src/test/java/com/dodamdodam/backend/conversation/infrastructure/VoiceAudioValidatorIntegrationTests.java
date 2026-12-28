@@ -140,6 +140,10 @@ class VoiceAudioValidatorIntegrationTests {
                 List<String> command = invocation.getArgument(0);
                 Consumer<String> output = invocation.getArgument(2);
                 if (command.contains("-show_entries")) {
+                    var input = Path.of(command.get(command.indexOf("-i") + 1));
+                    assertThat(input.getParent()).isEqualTo(scratch.toAbsolutePath());
+                    assertThat(input).isRegularFile();
+                    assertThat(Files.readAllBytes(input)).isEqualTo(clip);
                     output.accept("codec_name=opus|codec_type=audio");
                 }
                 else {

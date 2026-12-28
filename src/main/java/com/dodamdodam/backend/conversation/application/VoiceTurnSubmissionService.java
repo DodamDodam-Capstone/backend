@@ -10,8 +10,6 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
-import org.springframework.transaction.annotation.Transactional;
 
 /** 최초 접수 커밋 이후의 발화 요청을 연결한다. */
 @Service
@@ -34,8 +32,7 @@ public class VoiceTurnSubmissionService {
         this.conversations = conversations;
     }
 
-    /** 저장 세션 재검사를 포함한 최초 접수 커밋에만 AI 호출을 허용한다. */
-    @Transactional(propagation = Propagation.NEVER)
+    /** 접수 서비스가 기존 트랜잭션을 거부하며 최초 접수 커밋 이후에만 AI를 호출한다. */
     public Acceptance submit(AuthenticatedSession session, String sessionId, UUID childId, UUID conversationId, UUID clientRequestId,
                              byte[] audio, Runnable validateNewAudio) {
         var accepted = acceptance.accept(session, sessionId, childId, conversationId, clientRequestId, audio, validateNewAudio);

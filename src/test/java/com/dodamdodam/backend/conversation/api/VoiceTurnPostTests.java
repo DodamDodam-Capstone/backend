@@ -3,11 +3,13 @@ package com.dodamdodam.backend.conversation.api;
 import com.dodamdodam.backend.TestcontainersConfiguration;
 import com.dodamdodam.backend.auth.application.AuthRateLimitService;
 import com.dodamdodam.backend.auth.exception.AuthRateLimitException;
+import com.dodamdodam.backend.auth.session.AuthenticatedSession;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.auth.session.TransactionalStoredSessionLookup;
 import com.dodamdodam.backend.conversation.application.AiTurnContextService;
 import com.dodamdodam.backend.conversation.application.AiTurnGateway;
 import com.dodamdodam.backend.conversation.application.TurnResultService;
+import com.dodamdodam.backend.conversation.application.VoiceTurnSubmissionService;
 import com.dodamdodam.backend.conversation.dto.AiTurnRequest;
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
@@ -30,7 +32,6 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardWatchEventKinds;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -91,6 +92,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.util.AopTestUtils;
+import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -101,6 +103,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -132,6 +135,7 @@ class VoiceTurnPostTests {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JdbcIndexedSessionRepository sessions;
     @Autowired private TurnResultService results;
+    @Autowired private VoiceTurnSubmissionService submissions;
     @Autowired private PlatformTransactionManager transactions;
     @Autowired private MultipartRequestProbe multipartRequests;
     @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
@@ -187,9 +191,17 @@ class VoiceTurnPostTests {
     void realUploadCommitsBeforeMockAndReplaysBeforeDecoding() throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
+        var gatewayTransactionState = new AtomicReference<List<Boolean>>();
         doAnswer(invocation -> {
+            // 기한 검사에서 실제 JDBC 연결을 획득한 뒤 기존 고정 시각을 반환한다.
+            assertThat(invocation.callRealMethod()).isNotNull();
+            return NOW;
+        }).when(conversations).currentTime();
+        doAnswer(invocation -> {
+            gatewayTransactionState.set(List.of(TransactionSynchronizationManager.isActualTransactionActive(),
+                    TransactionSynchronizationManager.isSynchronizationActive(),
+                    TransactionSynchronizationManager.hasResource(jdbc.getDataSource())));
             AiTurnRequest request = invocation.getArgument(0);
-            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             assertThat(request.metadata().child().nickname()).isEqualTo("별이");
             assertThat(request.metadata().conversationId()).isEqualTo(fixture.conversationId());
             assertThat(request.metadata().requestId()).isNotEqualTo(key);
@@ -200,6 +212,8 @@ class VoiceTurnPostTests {
         }).when(gateway).request(any());
 
         var first = accepted(post(fixture, key, audio), fixture, key);
+        assertThat(gatewayTransactionState.get()).as("게이트웨이 진입 시 실제 트랜잭션, 동기화, JDBC 연결")
+                .containsExactly(false, false, false);
         doReturn(NOW.plusSeconds(4)).when(conversations).currentTime();
         var retry = send(fixture, multipart(key, audio, "application/octet-stream", ""), csrf(fixture), true);
         assertThat(accepted(retry, fixture, key)).isEqualTo(first);
@@ -218,6 +232,21 @@ class VoiceTurnPostTests {
         verify(validator).validate(any(byte[].class));
         verify(context).read(any());
         verify(gateway).request(any());
+    }
+
+    @Test
+    void rejectsSubmissionInsideExistingTransactionBeforeAcceptanceOrDispatch() {
+        var fixture = fixture(true);
+        var contextId = jdbc.queryForObject("SELECT id FROM session_security WHERE account_id = ?", UUID.class, fixture.accountId());
+        var session = new AuthenticatedSession(fixture.accountId(), contextId);
+        var transaction = new TransactionTemplate(transactions);
+
+        assertThatThrownBy(() -> transaction.execute(_ -> submissions.submit(session, fixture.sessionId(), fixture.childId(),
+                fixture.conversationId(), UUID.randomUUID(), audio, () -> validator.validate(audio))))
+                .isInstanceOf(IllegalTransactionStateException.class);
+
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, turns, context, gateway);
     }
 
     @Test
@@ -580,6 +609,32 @@ class VoiceTurnPostTests {
         assertThat(count(fixture)).isZero();
     }
 
+    @ParameterizedTest
+    @CsvSource({"GET, /oauth2/authorization/google", "GET, /login/oauth2/code/google",
+            "GET, /api/v1/children/%s/conversations", "HEAD, /api/v1/children/%s/conversations"})
+    void rejectsMultipartBeforeOAuthOrGuardianCanReadParameters(String method, String pathTemplate) throws Exception {
+        var fixture = fixture(true);
+        var path = pathTemplate.formatted(fixture.childId());
+        var accesses = multipartRequests.watch(path);
+        var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+        var request = HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(10))
+                .header("Cookie", fixture.cookie())
+                .header("Content-Type", "multipart/form-data; boundary=" + BOUNDARY)
+                .method(method, HttpRequest.BodyPublishers.ofByteArray(body)).build();
+
+        var response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+        if ("HEAD".equals(method)) {
+            assertThat(response.statusCode()).isEqualTo(415);
+        }
+        else {
+            error(response, 415, "UNSUPPORTED_MEDIA_TYPE");
+        }
+
+        assertThat(accesses.get()).isZero();
+        assertUploadFilesCleaned();
+        verifyNoInteractions(uploads, validator, context, gateway);
+    }
+
     @Test
     void returnsSlotsAndDeletesFilesAfterSuccessReplayAndInputFailures() throws Exception {
         var fixture = fixture(true);
@@ -587,14 +642,10 @@ class VoiceTurnPostTests {
         var token = csrf(fixture);
         var extra = "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nvalue\r\n";
 
-        var decoder = uploadRoot.resolve("decoder");
-        try (var events = decoder.getFileSystem().newWatchService()) {
-            decoder.register(events, StandardWatchEventKinds.ENTRY_CREATE);
-            accepted(post(fixture, key, audio), fixture, key);
-            assertThat(events.poll(5, TimeUnit.SECONDS)).isNotNull();
-        }
+        accepted(post(fixture, key, audio), fixture, key);
         assertUploadFilesCleaned();
         accepted(post(fixture, key, audio), fixture, key);
+        verify(validator).validate(audio);
         assertUploadFilesCleaned();
         error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/webm", extra), token, true), 400, "VALIDATION_FAILED");
         assertUploadFilesCleaned();
@@ -956,14 +1007,51 @@ class VoiceTurnPostTests {
         var fixture = fixture(true);
         var csrf = csrf(fixture);
         var extra = "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nextra\r\n";
+        var complete = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+        int closingBoundaryLength = ("--" + BOUNDARY + "--\r\n").length();
+        error(send(fixture, Arrays.copyOf(complete, complete.length - closingBoundaryLength), csrf, true), 400, "VALIDATION_FAILED");
+        error(send(fixture, complete, csrf, true, MediaType.MULTIPART_FORM_DATA_VALUE), 400, "VALIDATION_FAILED");
+        error(send(fixture, multipart("not-a-uuid", audio, "audio/webm", ""), csrf, true), 400, "VALIDATION_FAILED");
         error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/webm", extra), csrf, true), 400, "VALIDATION_FAILED");
         error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/ogg", ""), csrf, true), 415, "AUDIO_FORMAT_UNSUPPORTED");
         error(post(fixture, UUID.randomUUID(), new byte[] {0, 1, 2}), 415, "AUDIO_FORMAT_UNSUPPORTED");
         error(post(fixture, UUID.randomUUID(), new byte[VoiceAudioValidator.MAX_BYTES + 1]), 413, "AUDIO_TOO_LARGE");
         assertUploadFilesCleaned();
-        verify(uploads, timeout(5000).times(4)).release();
+        verify(uploads, timeout(5000).times(7)).release();
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(context, gateway);
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void multipartStorageFailureReturns500AndSameUploadSucceedsAfterRestoration(CapturedOutput output) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var body = multipart(key, audio, "audio/webm", "");
+        var directory = uploadRoot.resolve("multipart");
+        var backup = uploadRoot.resolve("multipart-backup");
+        Files.move(directory, backup);
+        try {
+            Files.createFile(directory);
+            var response = send(fixture, body, token, true);
+            error(response, 500, "INTERNAL_ERROR");
+            assertThat(response.body()).doesNotContain(directory.toString(), "test.webm", "TEMP_STORAGE_FAILED");
+            assertThat(output.getAll()).doesNotContain(directory.toString(), "test.webm");
+            assertThat(count(fixture)).isZero();
+            assertThat(backup).isEmptyDirectory();
+            assertThat(uploadRoot.resolve("decoder")).isEmptyDirectory();
+            verify(uploads, timeout(5000)).release();
+            verifyNoInteractions(validator, context, gateway);
+        }
+        finally {
+            Files.deleteIfExists(directory);
+            Files.move(backup, directory);
+        }
+
+        accepted(send(fixture, body, token, true), fixture, key);
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
     }
 
     @Test
@@ -1152,6 +1240,10 @@ class VoiceTurnPostTests {
     }
 
     private byte[] multipart(UUID key, byte[] bytes, String mediaType, String extra) {
+        return multipart(key.toString(), bytes, mediaType, extra);
+    }
+
+    private byte[] multipart(String key, byte[] bytes, String mediaType, String extra) {
         var output = new ByteArrayOutputStream();
         output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"clientRequestId\"\r\n\r\n"
                 + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"test.webm\"\r\n"
@@ -1218,7 +1310,7 @@ class VoiceTurnPostTests {
             Filter observer = (request, response, chain) -> {
                 var http = (HttpServletRequest) request;
                 var accesses = probe.watched.get(http.getRequestURI());
-                if (accesses == null || !"POST".equals(http.getMethod())) {
+                if (accesses == null) {
                     chain.doFilter(request, response);
                     return;
                 }
