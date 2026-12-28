@@ -47,6 +47,35 @@ class VoiceAudioValidatorIntegrationTests {
         assertThat(scratch).isEmptyDirectory();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void startupCheckRejectsUsingOneToolForBothExecutables(boolean useFfmpeg) {
+        // 두 도구 모두 -version은 성공하므로 각각의 역할을 버전 출력으로 확인해야 한다.
+        var executable = useFfmpeg ? FFMPEG : FFPROBE;
+        var misconfigured = new VoiceAudioValidator(new VoiceValidationProperties(
+                executable, executable, scratch, Duration.ofSeconds(5), 2));
+
+        assertThatThrownBy(misconfigured::verifyEnvironment)
+                .isInstanceOfSatisfying(VoiceValidationException.class, error -> {
+                    assertThat(error.reason()).isEqualTo(PROCESS_UNAVAILABLE);
+                    assertThat(error).hasMessage("음성 검증 실패: PROCESS_UNAVAILABLE").hasNoCause();
+                });
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    @Test
+    void startupCheckRejectsMissingExecutable() {
+        var unavailable = new VoiceAudioValidator(new VoiceValidationProperties(
+                FFMPEG, scratch.resolve("missing-ffprobe").toString(), scratch, Duration.ofSeconds(5), 2));
+
+        assertThatThrownBy(unavailable::verifyEnvironment)
+                .isInstanceOfSatisfying(VoiceValidationException.class, error -> {
+                    assertThat(error.reason()).isEqualTo(PROCESS_UNAVAILABLE);
+                    assertThat(error).hasMessageNotContaining("missing-ffprobe").hasNoCause();
+                });
+        assertThat(scratch).isEmptyDirectory();
+    }
+
     @Test
     void acceptsRealOpusAtExactDurationWithoutDurationMetadata() throws Exception {
         byte[] bytes = audio("webm", "libopus", 1_440_000, true);

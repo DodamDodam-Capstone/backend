@@ -79,6 +79,11 @@ class VoiceProcessRunnerTests {
         assertThat(lines).containsExactly("public-result");
     }
 
+    @Test
+    void checksFirstLineWithoutApplyingLineLimitToBuildDetails() {
+        assertThat(runner.runCheckingFirstLine(child("version"), deadline(5), "test-tool version 1"::equals)).isTrue();
+    }
+
     private long deadline(int seconds) {
         return System.nanoTime() + Duration.ofSeconds(seconds).toNanos();
     }
@@ -106,6 +111,10 @@ class VoiceProcessRunnerTests {
                     Thread.sleep(30_000);
                 }
                 case "flood" -> System.out.print("sample-private-data".repeat(100_000));
+                case "version" -> {
+                    System.out.println("test-tool version 1");
+                    System.out.println("build options ".repeat(100));
+                }
                 case "stderr" -> {
                     System.err.print("sample-private-data".repeat(100_000));
                     System.out.println("public-result");

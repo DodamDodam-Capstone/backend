@@ -165,7 +165,8 @@ Windows에서는 [FFmpeg 다운로드 안내](https://ffmpeg.org/download.html)�
 macOS에서는 `brew install ffmpeg`를 사용할 수 있습니다.
 `ffmpeg -version`과 `ffprobe -version`으로 설치를 확인합니다.
 CI와 Docker 런타임은 배포판의 FFmpeg 패키지를 설치합니다.
-애플리케이션은 시작할 때 두 명령 실행과 임시 파일 생성·삭제를 확인합니다.
+애플리케이션은 시작할 때 각 명령의 버전 출력 첫 줄에서 `ffmpeg`와 `ffprobe`를 확인하고 임시 파일을 생성·삭제합니다.
+실행 파일이 없거나 지정한 경로가 다른 도구를 실행하면 `PROCESS_UNAVAILABLE`로 기동이 실패합니다.
 
 | 설정 | 기본값 | 용도 |
 | --- | --- | --- |

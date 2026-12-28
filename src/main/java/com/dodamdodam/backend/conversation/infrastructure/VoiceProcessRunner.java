@@ -12,7 +12,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /** 미디어 도구의 출력을 제한하고 기한 또는 취소 시 프로세스를 회수한다. */
 final class VoiceProcessRunner {
@@ -22,9 +24,20 @@ final class VoiceProcessRunner {
 
     /** 고정 인자로 실행하며 stdout 소비자가 없으면 전체 출력을 제한된 크기로 읽어 버린다. */
     boolean run(List<String> command, long deadline, Consumer<String> stdout) {
+        return run(command, deadline, stdout, false);
+    }
+
+    /** 첫 줄로 도구를 확인하고 이후 빌드 정보는 기존 총출력 한도 안에서 버린다. */
+    boolean runCheckingFirstLine(List<String> command, long deadline, Predicate<String> matches) {
+        var matched = new AtomicBoolean();
+        return run(command, deadline, line -> matched.set(matches.test(line)), true) && matched.get();
+    }
+
+    /** 전체 스트림을 기한 안에 소비하고 종료 상태와 stderr를 확인한다. */
+    private boolean run(List<String> command, long deadline, Consumer<String> stdout, boolean firstLineOnly) {
         Process process = start(command, deadline);
-        var output = new FutureTask<>(() -> readOutput(process.getInputStream(), stdout));
-        var errors = new FutureTask<>(() -> readOutput(process.getErrorStream(), null));
+        var output = new FutureTask<>(() -> readOutput(process.getInputStream(), stdout, firstLineOnly));
+        var errors = new FutureTask<>(() -> readOutput(process.getErrorStream(), null, false));
         try {
             process.getOutputStream().close();
             Thread.startVirtualThread(output);
@@ -81,7 +94,7 @@ final class VoiceProcessRunner {
     }
 
     /** stdout의 짧은 레코드만 전달하며 stderr 원문은 보관하지 않는다. */
-    private boolean readOutput(InputStream stream, Consumer<String> consumer) throws IOException {
+    private boolean readOutput(InputStream stream, Consumer<String> consumer, boolean firstLineOnly) throws IOException {
         try (var input = new BufferedInputStream(stream)) {
             byte[] line = consumer == null ? null : new byte[MAX_LINE];
             int length = 0;
@@ -96,6 +109,9 @@ final class VoiceProcessRunner {
                 if (value == '\n') {
                     consumer.accept(new String(line, 0, length, StandardCharsets.US_ASCII).strip());
                     length = 0;
+                    if (firstLineOnly) {
+                        line = null;
+                    }
                 } else {
                     if (length == line.length) {
                         throw new VoiceValidationException(PROCESS_OUTPUT_LIMIT);

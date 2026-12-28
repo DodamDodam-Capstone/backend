@@ -32,17 +32,22 @@ public class VoiceAudioValidator {
         slots = new Semaphore(properties.maxConcurrent());
     }
 
-    /** 미디어 도구와 임시 저장 경로가 준비됐는지 기동 시 확인한다. */
+    /** 지정한 각 경로의 미디어 도구와 임시 저장 경로를 기동 시 확인한다. */
     @PostConstruct
     void verifyEnvironment() {
-        for (String executable : List.of(properties.ffprobe(), properties.ffmpeg())) {
-            if (!processes.run(List.of(executable, "-v", "error", "-version"),
-                    System.nanoTime() + Duration.ofSeconds(5).toNanos(), null)) {
-                throw new VoiceValidationException(PROCESS_UNAVAILABLE);
-            }
-        }
+        requireTool(properties.ffprobe(), "ffprobe");
+        requireTool(properties.ffmpeg(), "ffmpeg");
         try (var file = createTempFile()) {
             // 실제 임시 파일 생성·삭제로 실행 계정의 권한을 확인한다.
+        }
+    }
+
+    /** 실행 파일명과 관계없이 버전 출력의 첫 줄로 기대한 도구인지 확인한다. */
+    private void requireTool(String executable, String tool) {
+        var bannerPrefix = tool + " version ";
+        if (!processes.runCheckingFirstLine(List.of(executable, "-v", "error", "-version"),
+                System.nanoTime() + Duration.ofSeconds(5).toNanos(), line -> line.startsWith(bannerPrefix))) {
+            throw new VoiceValidationException(PROCESS_UNAVAILABLE);
         }
     }
 
