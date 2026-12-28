@@ -907,6 +907,8 @@ UTF-8만 허용합니다. Content-Type 없는 0바이트 요청은 로그아웃�
 대화 시작은 `application/json`과 생략 또는 UTF-8인 charset을 허용하고, 음성 발화 제출은 `multipart/form-data`를 허용합니다.
 Content-Type 누락·미지원·문법 오류에는 CSRF·로그인보다 먼저 공통 형식의 415를 반환합니다.
 오류 코드는 대화 시작 `UNSUPPORTED_MEDIA_TYPE`, 음성 발화 제출 `AUDIO_FORMAT_UNSUPPORTED`입니다.
+음성 발화 제출의 `Content-Length`가 `spring.servlet.multipart.max-request-size`를 초과하면
+본문을 읽지 않고 CSRF 검사 전에 `413 AUDIO_TOO_LARGE`를 반환합니다. 길이를 알 수 없는 요청은 이후 multipart 파서에서 검사합니다.
 JSON 구조 검증과 multipart 파싱·음성 파일 읽기는 CSRF·로그인 이후에 수행합니다.
 [ConversationMediaTypeExceptionHandler](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationMediaTypeExceptionHandler.java)는
 대화 시작 컨트롤러에서 발생한 MVC 미지원 미디어 타입 예외도 415로 변환하며,
@@ -914,7 +916,7 @@ JSON 구조 검증과 multipart 파싱·음성 파일 읽기는 CSRF·로그인 
 관련 검사 순서는 다음과 같습니다.
 
 ```text
-CORS → 전역 API_IP 예약 → Part 2 Content-Type → Part 1 전송 크기·Content-Type → CSRF → 조건부 업무 세션 인증 → 본문·업무 검증
+CORS → 전역 API_IP 예약 → Part 2 Content-Type·음성 요청 길이 → Part 1 전송 크기·Content-Type → CSRF → 조건부 업무 세션 인증 → 본문·업무 검증
 ```
 
 CORS가 요청을 종료하거나 앞 단계가 거부하면 뒤 단계는 실행되지 않습니다.
@@ -952,7 +954,7 @@ PIN 이메일·문맥/generation/현재 PIN 버전이 바뀌었으면 해당 발
 `conversation.api.ConversationCreationContractTests`는 PostgreSQL에서 시작 요청의 415 우선순위와
 정상 201/200·입력 400·인증 401·CSRF 403·소유권 404를 확인합니다.
 `conversation.api.ConversationMediaTypeExceptionHandlerTests`는 필터 밖 MVC 예외의 415와 처리 범위를 확인합니다.
-`conversation.api.VoiceTurnPostTests`는 전역 429 → 음성 POST 형식 415 → CSRF 403 순서와 인증 이후 multipart 파싱을 확인합니다.
+`conversation.api.VoiceTurnPostTests`는 전역 429 → 음성 POST 형식 415·전체 요청 길이 413 → CSRF 403 순서와 인증 이후 multipart 파싱을 확인합니다.
 `home.api.ChildHomeControllerTests`는 Home 필터의 단일 등록·Security 상대 순서와 기본 HTTP 계약을,
 `home.api.ChildHomeResponseFilterTests`는 writer/output stream/flushBuffer·길이 교체·오류/다른 경로 격리를 확인합니다.
 `home.api.ChildHomeContractTests`는 실제 PostgreSQL·Spring Session JDBC·HTTP에서 응답 준비 후 자정·종료·
@@ -1005,7 +1007,7 @@ flowchart TB
         INITIAL["1 DisableEncodeUrlFilter<br/>2 WebAsyncManagerIntegrationFilter<br/>3 SecurityContextHolderFilter<br/>4 HeaderWriterFilter"]
         CORS["5 CorsFilter"]
         RATE["6 GlobalApiRateLimitFilter<br/>API/OAuth IP 예산 별도 커밋 · 429/503"]
-        PART2["7 Part2ContentTypeGuardFilter<br/>대화 시작·음성 제출 형식 415 · 본문 미소비"]
+        PART2["7 Part2ContentTypeGuardFilter<br/>대화 시작·음성 제출 형식 415 · 음성 요청 길이 413 · 본문 미소비"]
         GUARD["8 Part1JsonRequestGuardFilter<br/>로그아웃·자녀·이메일·로그인 크기 413 · 형식 415<br/>UTF-8 본문 보관 · 로그아웃 EMPTY_BODY"]
         CSRF["9 CsrfFilter<br/>실패 403 CSRF_INVALID"]
         OAUTH["10 OAuth2AuthorizationRequestRedirectFilter<br/>11 OAuth2LoginAuthenticationFilter"]

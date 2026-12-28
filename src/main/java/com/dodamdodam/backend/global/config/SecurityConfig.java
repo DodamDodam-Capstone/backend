@@ -10,9 +10,11 @@ import com.dodamdodam.backend.auth.session.LoginSessionAuthenticationStrategy;
 import com.dodamdodam.backend.global.web.Part1JsonRequestGuardFilter;
 import com.dodamdodam.backend.global.web.Part2ContentTypeGuardFilter;
 import com.dodamdodam.backend.global.auth.CsrfAccessDeniedHandler;
+import jakarta.servlet.MultipartConfigElement;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.LinkedHashMap;
 import java.util.List;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.security.authorization.AuthorizationDecision;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.server.Cookie.SameSite;
@@ -60,10 +62,13 @@ public class SecurityConfig {
             CsrfTokenRequestHandler csrfRequestHandler,
             JsonMapper jsonMapper,
             AuthRateLimitService rateLimits,
-            EmailVerificationKeys verificationKeys
+            EmailVerificationKeys verificationKeys,
+            ObjectProvider<MultipartConfigElement> multipartConfig
     ) throws Exception {
         var accessDeniedHandlers = new LinkedHashMap<Class<? extends AccessDeniedException>, AccessDeniedHandler>();
         accessDeniedHandlers.put(CsrfException.class, csrfAccessDeniedHandler);
+        var multipart = multipartConfig.getIfAvailable();
+        long maxVoiceRequestSize = multipart == null ? -1 : multipart.getMaxRequestSize();
 
         http
                 .authorizeHttpRequests(authorize -> authorize
@@ -97,9 +102,9 @@ public class SecurityConfig {
                 )
                 .sessionManagement(session -> session.sessionAuthenticationStrategy(loginSessionAuthenticationStrategy))
                 .securityContext(context -> context.securityContextRepository(securityContextRepository))
-                // 전역 요청량을 예약한 뒤 전송 형식을 검사하고 Part 2 본문 파싱은 인증 뒤에 수행한다.
+                // 전역 요청량을 예약한 뒤 전송 헤더를 검사하고 Part 2 본문 파싱은 인증 뒤에 수행한다.
                 .addFilterBefore(new Part1JsonRequestGuardFilter(jsonMapper), CsrfFilter.class)
-                .addFilterBefore(new Part2ContentTypeGuardFilter(jsonMapper), Part1JsonRequestGuardFilter.class)
+                .addFilterBefore(new Part2ContentTypeGuardFilter(jsonMapper, maxVoiceRequestSize), Part1JsonRequestGuardFilter.class)
                 .addFilterBefore(new GlobalApiRateLimitFilter(rateLimits, verificationKeys, jsonMapper), Part2ContentTypeGuardFilter.class)
                 .requestCache(cache -> cache.disable())
                 .exceptionHandling(exceptions -> exceptions

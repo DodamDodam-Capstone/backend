@@ -138,20 +138,29 @@ public class TurnAcceptanceService {
     /** 소유 대화 잠금 대기 뒤 저장 세션을 확인하고 현재 상태와 이용시간을 판정한다. */
     private StoredConversation lockAcceptingConversation(AuthenticatedSession session, @Nullable String sessionId,
                                                         UUID childId, UUID conversationId) {
-        var conversation = lockOwnedConversation(session, childId, conversationId);
-        requireStoredSessionIfHttp(session, sessionId);
+        var conversation = lockOwnedConversation(session, sessionId, childId, conversationId);
         requireAccepting(conversation, conversations.currentTime());
         return conversation;
     }
 
-    /** 로그인 문맥, 소유 아이, 대화 순서로 잠그고 대기 이후 로그인 문맥을 다시 확인한다. */
-    private StoredConversation lockOwnedConversation(AuthenticatedSession session, UUID childId, UUID conversationId) {
+    /** 로그인 문맥, 소유 아이, 대화 순서로 잠그고 조회 결과를 사용하기 전에 저장 세션을 확인한다. */
+    private StoredConversation lockOwnedConversation(AuthenticatedSession session, @Nullable String sessionId,
+                                                     UUID childId, UUID conversationId) {
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-        children.requireChildAccessForUpdate(session.accountId(), childId);
-        var conversation = conversations.findForUpdate(childId, conversationId).orElseThrow(ChildException::notFound);
-        // 하위 잠금 대기 중 만료된 로그인은 시간·상태 오류보다 먼저 거부한다.
+        try {
+            children.requireChildAccessForUpdate(session.accountId(), childId);
+        }
+        catch (ChildException failure) {
+            // 자녀가 없거나 미소유여도 잠금 대기 중 사라진 저장 세션을 먼저 판정한다.
+            if ("RESOURCE_NOT_FOUND".equals(failure.code())) {
+                requireStoredSessionIfHttp(session, sessionId);
+            }
+            throw failure;
+        }
+        var conversation = conversations.findForUpdate(childId, conversationId);
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-        return conversation;
+        requireStoredSessionIfHttp(session, sessionId);
+        return conversation.orElseThrow(ChildException::notFound);
     }
 
     /** 기존 요청과 신규 충돌을 같은 규칙으로 확인하며 접근이 유효한 뒤에만 판정한다. */
@@ -188,9 +197,7 @@ public class TurnAcceptanceService {
     @Transactional
     public TurnView verifyResponse(AuthenticatedSession session, String sessionId, UUID childId, UUID conversationId,
                                    UUID turnId) {
-        var conversation = lockOwnedConversation(session, childId, conversationId);
-        // 대화 잠금 이후 첫 상태 판정 전에 실제 저장 세션을 검증한다.
-        authentication.requireCurrentStoredSession(sessionId, session);
+        var conversation = lockOwnedConversation(session, sessionId, childId, conversationId);
         requireAccepting(conversation, conversations.currentTime());
         var stored = turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound);
         boolean linked = conversations.hasLinkForUpdate(session.securityContextId(), conversationId);

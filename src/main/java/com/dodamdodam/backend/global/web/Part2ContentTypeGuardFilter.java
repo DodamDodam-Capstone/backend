@@ -25,10 +25,12 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
     private static final RequestMatcher TURN = PathPatternRequestMatcher.withDefaults()
             .matcher(HttpMethod.POST, "/api/v1/children/{childId}/conversations/{conversationId}/turns");
     private final JsonMapper jsonMapper;
+    private final long maxVoiceRequestSize;
 
-    /** Security 체인에서만 등록하며 공통 오류 직렬화기를 재사용한다. */
-    public Part2ContentTypeGuardFilter(JsonMapper jsonMapper) {
+    /** Security 체인에서 서블릿의 multipart 전체 한도를 바이트 단위로 받으며 음수는 한도 없음이다. */
+    public Part2ContentTypeGuardFilter(JsonMapper jsonMapper, long maxVoiceRequestSize) {
         this.jsonMapper = jsonMapper;
+        this.maxVoiceRequestSize = maxVoiceRequestSize;
     }
 
     /** 대화 시작과 음성 발화 제출 POST에만 적용한다. */
@@ -37,7 +39,7 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
         return !START.matches(request) && !TURN.matches(request);
     }
 
-    /** CSRF·인증 전에 형식을 거부하고 본문·구조 검증은 후속 처리에 남긴다. */
+    /** CSRF·인증 전에 전송 헤더를 검사하고 본문·구조 검증은 후속 처리에 남긴다. */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
@@ -50,6 +52,11 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
                 ApiErrorResponses.write(jsonMapper, response, 415,
                         "UNSUPPORTED_MEDIA_TYPE", "지원하지 않는 Content-Type입니다.");
             }
+            return;
+        }
+        if (voiceTurn && maxVoiceRequestSize >= 0 && request.getContentLengthLong() > maxVoiceRequestSize) {
+            var error = ConversationException.audioTooLarge();
+            ApiErrorResponses.write(jsonMapper, response, 413, error.code(), error.getMessage());
             return;
         }
         // JSON과 multipart 본문은 CSRF와 로그인 검사를 통과한 뒤 처리한다.

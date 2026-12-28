@@ -18,7 +18,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class Part2ContentTypeGuardFilterTests {
 
     private static final String START = "/api/v1/children/33333333-3333-4333-8333-333333333333/conversations";
-    private final Part2ContentTypeGuardFilter guard = new Part2ContentTypeGuardFilter(JsonMapper.builder().build());
+    private final Part2ContentTypeGuardFilter guard = new Part2ContentTypeGuardFilter(JsonMapper.builder().build(), 11 * 1024 * 1024);
 
     @ParameterizedTest
     @NullSource

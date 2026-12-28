@@ -3,6 +3,7 @@ package com.dodamdodam.backend.conversation.api;
 import com.dodamdodam.backend.TestcontainersConfiguration;
 import com.dodamdodam.backend.auth.application.AuthRateLimitService;
 import com.dodamdodam.backend.auth.exception.AuthRateLimitException;
+import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.auth.session.TransactionalStoredSessionLookup;
 import com.dodamdodam.backend.conversation.application.AiTurnContextService;
 import com.dodamdodam.backend.conversation.application.AiTurnGateway;
@@ -41,6 +42,7 @@ import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -134,6 +136,7 @@ class VoiceTurnPostTests {
     @Autowired private MultipartRequestProbe multipartRequests;
     @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
     @MockitoSpyBean private AuthRateLimitService rateLimits;
+    @MockitoSpyBean private SessionSecurityRepository sessionSecurity;
     @MockitoSpyBean private ConversationRepository conversations;
     @MockitoSpyBean private ConversationTurnRepository turns;
     @MockitoSpyBean private VoiceAudioValidator validator;
@@ -721,6 +724,52 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void checksJdbcSessionBeforeReturningNotFoundAfterWaitingForAccountLock(boolean missingChild) throws Exception {
+        var fixture = fixture(true);
+        var missing = new Fixture(fixture.accountId(), missingChild ? UUID.randomUUID() : fixture.childId(),
+                missingChild ? fixture.conversationId() : UUID.randomUUID(), fixture.sessionId(), fixture.cookie());
+        var token = csrf(fixture);
+        var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+        error(send(missing, body, token, true), 404, "RESOURCE_NOT_FOUND");
+
+        var waiting = new CompletableFuture<Integer>();
+        doAnswer(invocation -> {
+            waiting.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+            return invocation.callRealMethod();
+        }).when(AopTestUtils.<SessionSecurityRepository>getUltimateTargetObject(sessionSecurity))
+                .requireCurrentContextForUpdate(any(), any());
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = new TransactionTemplate(transactions).execute(_ -> {
+                jdbc.queryForList("SELECT id FROM accounts WHERE id = ? FOR UPDATE", fixture.accountId());
+                int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                var attempt = worker.submit(() -> send(missing, body, token, true));
+                awaitAccountLockAndDeleteSession(waiting, blocker, fixture);
+                return attempt;
+            });
+            error(pending.get(5, TimeUnit.SECONDS), 401, "AUTHENTICATION_REQUIRED");
+        }
+
+        assertOnlyJdbcSessionDeleted(fixture);
+        assertThat(count(fixture)).isZero();
+        verify(validator, never()).validate(any(byte[].class));
+        verifyNoInteractions(context, gateway);
+    }
+
+    private void awaitAccountLockAndDeleteSession(CompletableFuture<Integer> waiting, int blocker, Fixture fixture) {
+        try {
+            assertDatabaseWaiters(List.of(waiting.orTimeout(5, TimeUnit.SECONDS).join()), blocker);
+            // 계정 잠금을 유지한 상태에서 JDBC 세션만 폐기한다.
+            sessions.deleteById(fixture.sessionId());
+        }
+        catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("계정 잠금 대기가 중단되었습니다.", failure);
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"false, false", "false, true", "true, false", "true, true"})
     void checksJdbcSessionBeforeServiceHoursAfterWaitingForAcceptanceLock(boolean waitForLink, boolean expireSession)
             throws Exception {
@@ -931,6 +980,19 @@ class VoiceTurnPostTests {
         verifyNoInteractions(context, gateway);
         verify(uploads, timeout(5000)).release();
         assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 403, CSRF_INVALID", "1, 413, AUDIO_TOO_LARGE"})
+    void checksDeclaredMultipartRequestSizeBeforeCsrf(int extraBytes, int status, String code) throws Exception {
+        var fixture = fixture(true);
+        var parts = multipartRequests.watch(fixture.path());
+        var token = csrf(fixture);
+        int length = 11 * 1024 * 1024 + extraBytes;
+        error(send(fixture, new byte[length], token, false), status, code);
+
+        assertThat(parts.get()).isZero();
+        verifyNoInteractions(uploads, validator, context, gateway);
     }
 
     @ParameterizedTest
