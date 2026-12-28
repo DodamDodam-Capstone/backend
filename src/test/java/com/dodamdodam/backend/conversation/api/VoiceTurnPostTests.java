@@ -1,6 +1,8 @@
 package com.dodamdodam.backend.conversation.api;
 
 import com.dodamdodam.backend.TestcontainersConfiguration;
+import com.dodamdodam.backend.auth.application.AuthRateLimitService;
+import com.dodamdodam.backend.auth.exception.AuthRateLimitException;
 import com.dodamdodam.backend.auth.session.TransactionalStoredSessionLookup;
 import com.dodamdodam.backend.conversation.application.AiTurnContextService;
 import com.dodamdodam.backend.conversation.application.AiTurnGateway;
@@ -130,6 +132,7 @@ class VoiceTurnPostTests {
     @Autowired private PlatformTransactionManager transactions;
     @Autowired private MultipartRequestProbe multipartRequests;
     @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
+    @MockitoSpyBean private AuthRateLimitService rateLimits;
     @MockitoSpyBean private ConversationRepository conversations;
     @MockitoSpyBean private ConversationTurnRepository turns;
     @MockitoSpyBean private VoiceAudioValidator validator;
@@ -557,6 +560,23 @@ class VoiceTurnPostTests {
     }
 
     @Test
+    void globalRateLimitPrecedesContentTypeAndCsrf() throws Exception {
+        var fixture = fixture(true);
+        var token = csrf(fixture);
+        var parts = multipartRequests.watch(fixture.path());
+        // 전역 예산이 소진된 요청에는 형식 검사보다 429와 재시도 안내를 먼저 반환한다.
+        doThrow(new AuthRateLimitException(30)).when(rateLimits).reserve(any());
+
+        var response = send(fixture, "{}".getBytes(StandardCharsets.UTF_8), token, false, MediaType.APPLICATION_JSON_VALUE);
+
+        error(response, 429, "RATE_LIMITED");
+        assertThat(response.headers().firstValue("Retry-After")).contains("30");
+        assertThat(parts.get()).isZero();
+        verifyNoInteractions(uploads, validator, context, gateway);
+        assertThat(count(fixture)).isZero();
+    }
+
+    @Test
     void returnsSlotsAndDeletesFilesAfterSuccessReplayAndInputFailures() throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
@@ -853,11 +873,22 @@ class VoiceTurnPostTests {
     void rejectsNonAudioTurnSubmission(String field) throws Exception {
         var fixture = fixture(true);
         var token = csrf(fixture);
-        var body = "{\"clientRequestId\":\"%s\",\"%s\":\"값\"}".formatted(UUID.randomUUID(), field);
-        error(send(fixture, body.getBytes(StandardCharsets.UTF_8), token, true, MediaType.APPLICATION_JSON_VALUE),
-                415, "AUDIO_FORMAT_UNSUPPORTED");
+        var parts = multipartRequests.watch(fixture.path());
+        var body = "{\"clientRequestId\":\"%s\",\"%s\":\"값\"}".formatted(UUID.randomUUID(), field)
+                .getBytes(StandardCharsets.UTF_8);
+        error(send(fixture, body, token, true, MediaType.APPLICATION_JSON_VALUE), 415, "AUDIO_FORMAT_UNSUPPORTED");
+
+        // 요청 형식과 CSRF 오류가 겹치면 형식을 먼저 판정한다.
+        var response = send(fixture, body, token, false, MediaType.APPLICATION_JSON_VALUE);
+        error(response, 415, "AUDIO_FORMAT_UNSUPPORTED");
+        var detail = JSON.readTree(response.body()).path("error");
+        assertThat(detail.propertyNames()).containsExactlyInAnyOrder("code", "message", "requestId", "fields");
+        assertThat(detail.path("requestId").stringValue()).isEqualTo(response.headers().firstValue("X-Request-ID").orElseThrow());
+        assertThat(detail.path("fields").isArray()).isTrue();
+        assertThat(detail.path("fields").size()).isZero();
+        assertThat(parts.get()).isZero();
         assertThat(count(fixture)).isZero();
-        verifyNoInteractions(context, gateway);
+        verifyNoInteractions(uploads, validator, context, gateway);
     }
 
     @ParameterizedTest

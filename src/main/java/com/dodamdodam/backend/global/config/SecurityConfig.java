@@ -8,7 +8,7 @@ import com.dodamdodam.backend.auth.session.AuthStateErrorHandler;
 import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.LoginSessionAuthenticationStrategy;
 import com.dodamdodam.backend.global.web.Part1JsonRequestGuardFilter;
-import com.dodamdodam.backend.global.web.Part2JsonRequestGuardFilter;
+import com.dodamdodam.backend.global.web.Part2ContentTypeGuardFilter;
 import com.dodamdodam.backend.global.auth.CsrfAccessDeniedHandler;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.LinkedHashMap;
@@ -97,10 +97,10 @@ public class SecurityConfig {
                 )
                 .sessionManagement(session -> session.sessionAuthenticationStrategy(loginSessionAuthenticationStrategy))
                 .securityContext(context -> context.securityContextRepository(securityContextRepository))
-                // 전송 크기·형식만 CSRF보다 먼저 검사하고 JSON 구조 검증은 MVC에 남긴다.
+                // 전역 요청량을 예약한 뒤 전송 형식을 검사하고 Part 2 본문 파싱은 인증 뒤에 수행한다.
                 .addFilterBefore(new Part1JsonRequestGuardFilter(jsonMapper), CsrfFilter.class)
-                .addFilterBefore(new Part2JsonRequestGuardFilter(jsonMapper), Part1JsonRequestGuardFilter.class)
-                .addFilterBefore(new GlobalApiRateLimitFilter(rateLimits, verificationKeys, jsonMapper), Part2JsonRequestGuardFilter.class)
+                .addFilterBefore(new Part2ContentTypeGuardFilter(jsonMapper), Part1JsonRequestGuardFilter.class)
+                .addFilterBefore(new GlobalApiRateLimitFilter(rateLimits, verificationKeys, jsonMapper), Part2ContentTypeGuardFilter.class)
                 .requestCache(cache -> cache.disable())
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint(authStateErrorHandler)

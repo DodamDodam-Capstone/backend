@@ -15,10 +15,10 @@ import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-class Part2JsonRequestGuardFilterTests {
+class Part2ContentTypeGuardFilterTests {
 
     private static final String START = "/api/v1/children/33333333-3333-4333-8333-333333333333/conversations";
-    private final Part2JsonRequestGuardFilter guard = new Part2JsonRequestGuardFilter(JsonMapper.builder().build());
+    private final Part2ContentTypeGuardFilter guard = new Part2ContentTypeGuardFilter(JsonMapper.builder().build());
 
     @ParameterizedTest
     @NullSource
@@ -69,7 +69,7 @@ class Part2JsonRequestGuardFilterTests {
             "POST,/api/v1/children", "POST,/api/v1/auth/logout", "POST,/api/v1/auth/login",
             "POST,/api/v1/children/child/conversations/conversation/resume",
             "POST,/api/v1/children/child/conversations/conversation/end",
-            "POST,/api/v1/children/child/conversations/conversation/turns"})
+            "GET,/api/v1/children/child/conversations/conversation/turns"})
     void leavesPart1AndOtherPart2RoutesUntouched(String method, String path) throws Exception {
         var request = request(method, path, "original-body");
         request.setContentType("text/plain");

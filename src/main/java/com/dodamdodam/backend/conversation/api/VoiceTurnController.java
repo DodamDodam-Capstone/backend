@@ -45,7 +45,7 @@ class VoiceTurnController {
         this.submissions = submissions;
     }
 
-    /** 서버 로그인 세션과 원본 음성을 접수에 전달하고 응답 전 재검사할 정보를 기록한다. */
+    /** 전송 헤더 검사를 통과한 요청에서 로그인 확인 뒤 원본 음성을 읽고 접수한다. */
     @PostMapping(ConversationActionResponseFilter.TURN_PATH)
     ResponseEntity<Map<String, Accepted>> submit(HttpServletRequest request, @PathVariable String childId,
                                                   @PathVariable String conversationId) {
@@ -57,9 +57,6 @@ class VoiceTurnController {
         var sessionId = servletSession.getId();
         var child = StartConversationRequest.parseChildId(childId);
         var conversation = StartConversationRequest.parseUuid(conversationId, "conversationId");
-        if (!hasMediaType(request.getContentType(), MediaType.MULTIPART_FORM_DATA)) {
-            throw ConversationException.audioUnsupported();
-        }
 
         var parts = readParts(request);
         var keyPart = requirePart(parts, "clientRequestId", false);

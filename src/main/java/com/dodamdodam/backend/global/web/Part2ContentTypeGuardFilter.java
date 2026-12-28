@@ -1,5 +1,6 @@
 package com.dodamdodam.backend.global.web;
 
+import com.dodamdodam.backend.conversation.exception.ConversationException;
 import com.dodamdodam.backend.global.error.ApiErrorResponses;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -17,44 +18,55 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.json.JsonMapper;
 
 @NullMarked
-public class Part2JsonRequestGuardFilter extends OncePerRequestFilter {
+public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
 
     private static final RequestMatcher START = PathPatternRequestMatcher.withDefaults()
             .matcher(HttpMethod.POST, "/api/v1/children/{childId}/conversations");
+    private static final RequestMatcher TURN = PathPatternRequestMatcher.withDefaults()
+            .matcher(HttpMethod.POST, "/api/v1/children/{childId}/conversations/{conversationId}/turns");
     private final JsonMapper jsonMapper;
 
     /** Security 체인에서만 등록하며 공통 오류 직렬화기를 재사용한다. */
-    public Part2JsonRequestGuardFilter(JsonMapper jsonMapper) {
+    public Part2ContentTypeGuardFilter(JsonMapper jsonMapper) {
         this.jsonMapper = jsonMapper;
     }
 
-    /** 현재 구현된 Part 2 JSON 본문 경로인 대화 시작에만 적용한다. */
+    /** 대화 시작과 음성 발화 제출 POST에만 적용한다. */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !START.matches(request);
+        return !START.matches(request) && !TURN.matches(request);
     }
 
     /** CSRF·인증 전에 형식을 거부하고 본문·구조 검증은 후속 처리에 남긴다. */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        if (!supportsContentType(request.getContentType())) {
-            ApiErrorResponses.write(jsonMapper, response, 415,
-                    "UNSUPPORTED_MEDIA_TYPE", "지원하지 않는 Content-Type입니다.");
+        boolean voiceTurn = TURN.matches(request);
+        if (!supportsContentType(request.getContentType(), voiceTurn)) {
+            if (voiceTurn) {
+                var error = ConversationException.audioUnsupported();
+                ApiErrorResponses.write(jsonMapper, response, 415, error.code(), error.getMessage());
+            } else {
+                ApiErrorResponses.write(jsonMapper, response, 415,
+                        "UNSUPPORTED_MEDIA_TYPE", "지원하지 않는 Content-Type입니다.");
+            }
             return;
         }
-        // Part 2 크기 정책은 미정이므로 스트림을 읽거나 Part 1 제한을 적용하지 않는다.
+        // JSON과 multipart 본문은 CSRF와 로그인 검사를 통과한 뒤 처리한다.
         filterChain.doFilter(request, response);
     }
 
-    /** 명세의 application/json과 생략 또는 UTF-8인 charset만 허용한다. */
-    private boolean supportsContentType(@Nullable String contentType) {
+    /** 발화는 multipart/form-data, 시작은 JSON과 생략 또는 UTF-8인 charset을 허용한다. */
+    private boolean supportsContentType(@Nullable String contentType, boolean voiceTurn) {
         if (contentType == null) {
             return false;
         }
         try {
             var type = MediaType.parseMediaType(contentType);
-            return type.getType().equals("application") && type.getSubtype().equals("json")
+            if (voiceTurn) {
+                return type.equalsTypeAndSubtype(MediaType.MULTIPART_FORM_DATA);
+            }
+            return type.equalsTypeAndSubtype(MediaType.APPLICATION_JSON)
                     && (type.getCharset() == null || StandardCharsets.UTF_8.equals(type.getCharset()));
         }
         catch (IllegalArgumentException invalid) {

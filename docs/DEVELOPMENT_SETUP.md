@@ -901,13 +901,12 @@ UTF-8만 허용합니다. Content-Type 없는 0바이트 요청은 로그아웃�
 로그인 Controller는 엄격한 UTF-8 디코딩 후 JSON을 파싱해 잘못된 인코딩의 조용한 대체·자동 감지와 요청 인자 DEBUG 노출을 막습니다.
 기존 세션 전략과 외곽 필터를 재사용하며 필터 순서는 변경하지 않습니다.
 
-[Part2JsonRequestGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part2JsonRequestGuardFilter.java)는
-Part 1 필터 바로 앞에 한 번 등록하며 `POST /api/v1/children/{childId}/conversations`에만 적용합니다.
-`application/json`과 생략 또는 UTF-8인 charset만 허용하며, Content-Type 누락·미지원·문법 오류는
-CSRF·로그인보다 먼저 공통 오류 형식의 415 `UNSUPPORTED_MEDIA_TYPE`으로 반환합니다.
-본문은 소비·복사·파싱하지 않으며 미확정인 Part 2 크기 제한이나 Part 1의 16 KiB 제한을 적용하지 않습니다.
-정상 형식의 JSON 구조 검증은 CSRF·로그인 이후 기존 MVC·DTO에서 수행합니다.
-Part 1 경로와 resume/end·음성 등 다른 Part 2 경로는 이 필터의 대상이 아닙니다.
+[Part2ContentTypeGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilter.java)는
+전역 요청량 필터 뒤, Part 1 필터 앞에 등록하며 대화 시작과 음성 발화 제출 POST의 최상위 Content-Type을 확인합니다.
+대화 시작은 `application/json`과 생략 또는 UTF-8인 charset을 허용하고, 음성 발화 제출은 `multipart/form-data`를 허용합니다.
+Content-Type 누락·미지원·문법 오류에는 CSRF·로그인보다 먼저 공통 형식의 415를 반환합니다.
+오류 코드는 대화 시작 `UNSUPPORTED_MEDIA_TYPE`, 음성 발화 제출 `AUDIO_FORMAT_UNSUPPORTED`입니다.
+JSON 구조 검증과 multipart 파싱·음성 파일 읽기는 CSRF·로그인 이후에 수행합니다.
 [ConversationMediaTypeExceptionHandler](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationMediaTypeExceptionHandler.java)는
 대화 시작 컨트롤러에서 발생한 MVC 미지원 미디어 타입 예외도 415로 변환하며,
 다른 컨트롤러와 공통 예외 처리기의 동작은 변경하지 않습니다.
@@ -948,10 +947,11 @@ PIN 이메일·문맥/generation/현재 PIN 버전이 바뀌었으면 해당 발
 로그아웃 만료, 오류 우선순위를 확인하고 필요한 동작 사례를 보완합니다.
 `Part1JsonRequestGuardTests`는 크기 경계·UTF-8 재읽기·Content-Length 누락/허위와 제한 읽기를,
 `LogoutContractTests`는 기존 로그아웃 계약과 자녀 경로의 413/415 → CSRF 순서를 확인합니다.
-`global.web.Part2JsonRequestGuardFilterTests`는 형식·UTF-8·미소비·경로 격리를,
+`global.web.Part2ContentTypeGuardFilterTests`는 대화 시작 형식·UTF-8·본문 미소비·경로 격리를,
 `conversation.api.ConversationCreationContractTests`는 PostgreSQL에서 시작 요청의 415 우선순위와
 정상 201/200·입력 400·인증 401·CSRF 403·소유권 404를 확인합니다.
 `conversation.api.ConversationMediaTypeExceptionHandlerTests`는 필터 밖 MVC 예외의 415와 처리 범위를 확인합니다.
+`conversation.api.VoiceTurnPostTests`는 전역 429 → 음성 POST 형식 415 → CSRF 403 순서와 인증 이후 multipart 파싱을 확인합니다.
 `home.api.ChildHomeControllerTests`는 Home 필터의 단일 등록·Security 상대 순서와 기본 HTTP 계약을,
 `home.api.ChildHomeResponseFilterTests`는 writer/output stream/flushBuffer·길이 교체·오류/다른 경로 격리를 확인합니다.
 `home.api.ChildHomeContractTests`는 실제 PostgreSQL·Spring Session JDBC·HTTP에서 응답 준비 후 자정·종료·
@@ -1004,7 +1004,7 @@ flowchart TB
         INITIAL["1 DisableEncodeUrlFilter<br/>2 WebAsyncManagerIntegrationFilter<br/>3 SecurityContextHolderFilter<br/>4 HeaderWriterFilter"]
         CORS["5 CorsFilter"]
         RATE["6 GlobalApiRateLimitFilter<br/>API/OAuth IP 예산 별도 커밋 · 429/503"]
-        PART2["7 Part2JsonRequestGuardFilter<br/>대화 시작 형식 415 · 본문 미소비"]
+        PART2["7 Part2ContentTypeGuardFilter<br/>대화 시작·음성 제출 형식 415 · 본문 미소비"]
         GUARD["8 Part1JsonRequestGuardFilter<br/>로그아웃·자녀·이메일·로그인 크기 413 · 형식 415<br/>UTF-8 본문 보관 · 로그아웃 EMPTY_BODY"]
         CSRF["9 CsrfFilter<br/>실패 403 CSRF_INVALID"]
         OAUTH["10 OAuth2AuthorizationRequestRedirectFilter<br/>11 OAuth2LoginAuthenticationFilter"]

@@ -106,7 +106,7 @@ ACTIVE 충돌에만 `activeConversationId`가 추가된다. requestId는 서버 
 
 전송 형식 → CSRF → 로그인 → 구조 → 소유권 → 업무 판정 순서를 재사용한다.
 비로그인 401, CSRF 누락/불일치 403, 미존재/타인 아이 404, 잘못된 JSON·UUID·추가 필드 400이다.
-[Part2JsonRequestGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part2JsonRequestGuardFilter.java)는 시작 POST에만 JSON·생략/UTF-8 charset을 허용하며 미지원/누락 형식은 415로 거부한다.
+[Part2ContentTypeGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilter.java)는 시작 POST에서 JSON·생략/UTF-8 charset을 허용하며 미지원/누락 형식은 415로 거부한다.
 시작 컨트롤러의 MVC 미디어 타입 예외도 [전용 처리기](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationMediaTypeExceptionHandler.java)가 415로 처리한다.
 Part 1의 크기 제한을 Part 2에 적용하지 않는다. 미확정 413 및 공통 429의 상태는 §7에 구분한다.
 
@@ -302,7 +302,7 @@ SCRUM-88의 내부 저장 구현 완료와 원격 PR의 CI·리뷰·병합/Jira 
 코드 HEAD `10e0053`에서 2026-11-11 아래 관련 테스트를 실행했다. JDK 25 및 기존 PostgreSQL `postgres:18.6-alpine` Testcontainers 구성을 사용했다.
 
 ```powershell
-.\gradlew.bat test --tests 'com.dodamdodam.backend.conversation.*' --tests '*Part2JsonRequestGuardFilterTests' --tests '*Part1JsonRequestGuardTests' --tests '*CsrfLifecycleContractTests' --tests '*SecurityConfigTests' --tests '*CommonApiErrorContractTests' --tests '*LogoutContractTests' --tests '*ChildRegistrationContractTests' --no-daemon --no-build-cache --console=plain
+.\gradlew.bat test --tests 'com.dodamdodam.backend.conversation.*' --tests '*Part2ContentTypeGuardFilterTests' --tests '*Part1JsonRequestGuardTests' --tests '*CsrfLifecycleContractTests' --tests '*SecurityConfigTests' --tests '*CommonApiErrorContractTests' --tests '*LogoutContractTests' --tests '*ChildRegistrationContractTests' --no-daemon --no-build-cache --console=plain
 ```
 
 **BUILD SUCCESSFUL: 17 suites / 572 tests / failures 0 / errors 0 / skipped 0**.
@@ -321,7 +321,7 @@ SCRUM-88의 내부 저장 구현 완료와 원격 PR의 CI·리뷰·병합/Jira 
 | [StartConversationDtoTests](../src/test/java/com/dodamdodam/backend/conversation/dto/StartConversationDtoTests.java) | 47 | UUID·필수/추가 필드·공개 JSON 필드/정밀도 |
 | [ConversationServiceHoursTests](../src/test/java/com/dodamdodam/backend/conversation/domain/ConversationServiceHoursTests.java) | 14 | KST 08:00 포함·자정 제외·날짜 경계 |
 | [ConversationClosurePropertiesTests](../src/test/java/com/dodamdodam/backend/conversation/infrastructure/ConversationClosurePropertiesTests.java) | 8 | 기본값 없는 설정·양수/정밀도 |
-| [Part2JsonRequestGuardFilterTests](../src/test/java/com/dodamdodam/backend/global/web/Part2JsonRequestGuardFilterTests.java) | 23 | JSON/UTF-8·415·본문 미소비·경로 격리·Part 1 크기 제한 미전용 |
+| [Part2ContentTypeGuardFilterTests](../src/test/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilterTests.java) | 23 | JSON/UTF-8·415·본문 미소비·경로 격리·Part 1 크기 제한 미전용 |
 | [ConversationMediaTypeExceptionHandlerTests](../src/test/java/com/dodamdodam/backend/conversation/api/ConversationMediaTypeExceptionHandlerTests.java) | 4 | MVC 미디어 타입 415·다른 컨트롤러 처리 보존 |
 | 관련 기존 보안/자녀 테스트 6 suites | 132 | Part1JsonRequestGuard 33, CsrfLifecycle 7, SecurityConfig 13, CommonApiErrorContract 14, Logout 33, ChildRegistrationContract 32 |
 
