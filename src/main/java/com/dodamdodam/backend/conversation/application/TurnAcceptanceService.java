@@ -84,7 +84,7 @@ public class TurnAcceptanceService {
         var hash = audioHash(Objects.requireNonNull(originalAudio, "원본 음성 바이트가 필요합니다."));
         if (validateNewAudio != null) {
             var previous = Objects.requireNonNull(transaction.execute(_ -> {
-                var conversation = lockAcceptingConversation(session, childId, conversationId);
+                var conversation = lockAcceptingConversation(session, sessionId, childId, conversationId);
                 return findExistingOrCheckNew(session, sessionId, conversation, clientRequestId, hash);
             }));
             if (previous.isPresent()) {
@@ -106,7 +106,7 @@ public class TurnAcceptanceService {
     /** 상위 잠금과 기존 키 검사 뒤 신규 HTTP 접수의 저장 세션을 다시 검증한다. */
     private AcceptanceDecision acceptInTransaction(AuthenticatedSession session, @Nullable String sessionId, UUID childId,
                                                    UUID conversationId, UUID clientRequestId, String hash) {
-        var conversation = lockAcceptingConversation(session, childId, conversationId);
+        var conversation = lockAcceptingConversation(session, sessionId, childId, conversationId);
         var existing = findExistingOrCheckNew(session, sessionId, conversation, clientRequestId, hash);
         if (existing.isPresent()) {
             return new AcceptanceDecision(existing.orElseThrow(), false);
@@ -128,16 +128,18 @@ public class TurnAcceptanceService {
         return new AcceptanceDecision(stored, true);
     }
 
-    /** HTTP 요청의 충돌 응답 또는 INSERT 전에 현재 저장 세션과 기대 문맥을 대조한다. */
+    /** HTTP 접수의 업무 판정과 INSERT 전에 현재 저장 세션과 기대 문맥을 대조한다. */
     private void requireStoredSessionIfHttp(AuthenticatedSession session, @Nullable String sessionId) {
         if (sessionId != null) {
             authentication.requireCurrentStoredSession(sessionId, session);
         }
     }
 
-    /** 발화 접수 전에 소유 대화를 잠그고 현재 상태와 이용시간을 판정한다. */
-    private StoredConversation lockAcceptingConversation(AuthenticatedSession session, UUID childId, UUID conversationId) {
+    /** 소유 대화 잠금 대기 뒤 저장 세션을 확인하고 현재 상태와 이용시간을 판정한다. */
+    private StoredConversation lockAcceptingConversation(AuthenticatedSession session, @Nullable String sessionId,
+                                                        UUID childId, UUID conversationId) {
         var conversation = lockOwnedConversation(session, childId, conversationId);
+        requireStoredSessionIfHttp(session, sessionId);
         requireAccepting(conversation, conversations.currentTime());
         return conversation;
     }
@@ -161,6 +163,8 @@ public class TurnAcceptanceService {
         boolean processing = existing.isEmpty() && turns.hasProcessingForUpdate(conversationId);
         boolean linked = conversations.hasLinkForUpdate(session.securityContextId(), conversationId);
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
+        // 발화·연결 잠금 대기 중 만료된 저장 세션은 이용시간과 업무 상태보다 먼저 판정한다.
+        requireStoredSessionIfHttp(session, sessionId);
         var checkedAt = conversations.currentTime();
         requireAccepting(conversation, checkedAt);
         if (!linked) {
@@ -169,13 +173,11 @@ public class TurnAcceptanceService {
         if (existing.isPresent()) {
             var stored = existing.orElseThrow();
             if (!stored.requestHash().equals(hash)) {
-                requireStoredSessionIfHttp(session, sessionId);
                 throw ConversationException.idempotencyConflict();
             }
             return existing;
         }
         if (processing) {
-            requireStoredSessionIfHttp(session, sessionId);
             throw ConversationException.turnInProgress();
         }
 

@@ -32,6 +32,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -717,6 +718,70 @@ class VoiceTurnPostTests {
         verify(validator, times(afterDecode ? 2 : 1)).validate(any(byte[].class));
         verify(context).read(any());
         verify(gateway).request(any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void checksJdbcSessionBeforeServiceHoursAfterWaitingForAcceptanceLock(boolean waitForLink, boolean expireSession)
+            throws Exception {
+        var fixture = fixture(true);
+        var clock = new AtomicReference<>(NOW);
+        var waitingForLock = new CountDownLatch(1);
+        var lockHeld = new CountDownLatch(1);
+        var releaseLock = new CountDownLatch(1);
+        var waiter = new AtomicInteger();
+        var blocker = new AtomicInteger();
+        var token = csrf(fixture);
+        var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+        doAnswer(_ -> clock.get()).when(conversations).currentTime();
+        doAnswer(invocation -> {
+            waiter.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+            waitingForLock.countDown();
+            return invocation.callRealMethod();
+        }).when(AopTestUtils.<ConversationRepository>getUltimateTargetObject(conversations)).findForUpdate(any(), any());
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                var lock = worker.submit(() -> new TransactionTemplate(transactions).executeWithoutResult(_ -> {
+                    var lockQuery = waitForLink
+                            ? "SELECT session_security_id FROM conversation_session_links WHERE conversation_id = ? FOR UPDATE"
+                            : "SELECT id FROM conversations WHERE id = ? FOR UPDATE";
+                    jdbc.queryForList(lockQuery, fixture.conversationId());
+                    blocker.set(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    lockHeld.countDown();
+                    awaitStage(releaseLock);
+                }));
+                awaitStage(lockHeld);
+                var pending = worker.submit(() -> send(fixture, body, token, true));
+                awaitStage(waitingForLock);
+                assertDatabaseWaiters(List.of(waiter.get()), blocker.get());
+                // 업무 문맥을 유지한 채 자정에 도달하고, 만료 사례에서만 JDBC 세션의 유휴 시간을 초과시킨다.
+                clock.set(OffsetDateTime.parse("2026-10-04T00:00:00+09:00"));
+                if (expireSession) {
+                    long accessedAt = Instant.now().minusSeconds(60).toEpochMilli();
+                    assertThat(jdbc.update("""
+                            UPDATE SPRING_SESSION SET MAX_INACTIVE_INTERVAL = 1, LAST_ACCESS_TIME = ?, EXPIRY_TIME = ?
+                            WHERE SESSION_ID = ?
+                            """, accessedAt, accessedAt + 1_000, fixture.sessionId())).isEqualTo(1);
+                }
+                releaseLock.countDown();
+                lock.get(5, TimeUnit.SECONDS);
+                var response = pending.get(5, TimeUnit.SECONDS);
+                if (expireSession) {
+                    error(response, 401, "AUTHENTICATION_REQUIRED");
+                }
+                else {
+                    error(response, 403, "SERVICE_HOURS_CLOSED");
+                }
+            }
+            finally {
+                releaseLock.countDown();
+            }
+        }
+
+        assertThat(count(fixture)).isZero();
+        verify(validator, never()).validate(any(byte[].class));
+        verifyNoInteractions(context, gateway);
     }
 
     @Test
