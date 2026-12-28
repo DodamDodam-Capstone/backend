@@ -48,7 +48,7 @@ import tools.jackson.databind.json.JsonMapper;
 @EnableConfigurationProperties(AppSecurityProperties.class)
 public class SecurityConfig {
 
-    /** 공통 인증·CSRF와 Part 1·2 전송 검사를 순서대로 연결한다. */
+    /** 전역 요청량과 Part 1·2 전송 검사를 CSRF·인증 전에 순서대로 연결한다. */
     @Bean
     SecurityFilterChain applicationSecurityFilterChain(
             HttpSecurity http,
@@ -102,10 +102,10 @@ public class SecurityConfig {
                 )
                 .sessionManagement(session -> session.sessionAuthenticationStrategy(loginSessionAuthenticationStrategy))
                 .securityContext(context -> context.securityContextRepository(securityContextRepository))
-                // 전역 요청량을 예약한 뒤 전송 헤더를 검사하고 Part 2 본문 파싱은 인증 뒤에 수행한다.
-                .addFilterBefore(new Part1JsonRequestGuardFilter(jsonMapper), CsrfFilter.class)
-                .addFilterBefore(new Part2ContentTypeGuardFilter(jsonMapper, maxVoiceRequestSize), Part1JsonRequestGuardFilter.class)
-                .addFilterBefore(new GlobalApiRateLimitFilter(rateLimits, verificationKeys, jsonMapper), Part2ContentTypeGuardFilter.class)
+                // 전역 요청량 다음에 Part 1 본문 한도를 먼저 적용하고 Part 2의 헤더 검사를 실행한다.
+                .addFilterBefore(new Part2ContentTypeGuardFilter(jsonMapper, maxVoiceRequestSize), CsrfFilter.class)
+                .addFilterBefore(new Part1JsonRequestGuardFilter(jsonMapper), Part2ContentTypeGuardFilter.class)
+                .addFilterBefore(new GlobalApiRateLimitFilter(rateLimits, verificationKeys, jsonMapper), Part1JsonRequestGuardFilter.class)
                 .requestCache(cache -> cache.disable())
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint(authStateErrorHandler)

@@ -9,6 +9,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.mock.web.MockFilterChain;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import tools.jackson.databind.json.JsonMapper;
@@ -18,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class Part2ContentTypeGuardFilterTests {
 
     private static final String START = "/api/v1/children/33333333-3333-4333-8333-333333333333/conversations";
+    private static final String CONVERSATION = START + "/44444444-4444-4444-8444-444444444444";
     private final Part2ContentTypeGuardFilter guard = new Part2ContentTypeGuardFilter(JsonMapper.builder().build(), 11 * 1024 * 1024);
 
     @ParameterizedTest
@@ -78,6 +80,34 @@ class Part2ContentTypeGuardFilterTests {
             assertThat(forwarded).isSameAs(request);
             assertThat(forwarded.getInputStream().readAllBytes()).isEqualTo("original-body".getBytes(StandardCharsets.UTF_8));
         });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"resume", "end"})
+    void leavesMultipartBodyForExactConversationActionPosts(String action) throws Exception {
+        var request = request("POST", CONVERSATION + "/" + action, "original-body");
+        request.setContentType("multipart/form-data; boundary=test");
+        var chain = new MockFilterChain();
+
+        guard.doFilter(request, new MockHttpServletResponse(), chain);
+
+        assertThat(chain.getRequest()).isSameAs(request);
+        assertThat(request.getInputStream().readAllBytes()).isEqualTo("original-body".getBytes(StandardCharsets.UTF_8));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"GET,resume", "HEAD,end", "POST,resume/other", "POST,end/other"})
+    void rejectsMultipartOutsideExactConversationActionPosts(String method, String action) throws Exception {
+        var request = request(method, CONVERSATION + "/" + action, "original-body");
+        request.setContentType("multipart/form-data; boundary=test");
+        var response = new MockHttpServletResponse();
+
+        guard.doFilter(request, response, (forwarded, forwardedResponse) -> {
+            throw new AssertionError("미지원 multipart 요청은 후속 필터에 도달하면 안 됩니다.");
+        });
+
+        assertThat(response.getStatus()).isEqualTo(415);
+        assertThat(JsonPath.<String>read(response.getContentAsString(), "$.error.code")).isEqualTo("UNSUPPORTED_MEDIA_TYPE");
     }
 
     private MockHttpServletRequest request(String method, String path, String body) {

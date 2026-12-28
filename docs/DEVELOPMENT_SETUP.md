@@ -903,10 +903,13 @@ UTF-8만 허용합니다. Content-Type 없는 0바이트 요청은 로그아웃�
 기존 세션 전략과 외곽 필터를 재사용하며 필터 순서는 변경하지 않습니다.
 
 [Part2ContentTypeGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilter.java)는
-전역 요청량 필터 뒤, Part 1 필터 앞에 등록하며 대화 시작과 음성 발화 제출 POST의 최상위 Content-Type을 확인합니다.
+전역 요청량과 Part 1 전송 검사 뒤에 등록하며 대화 시작과 음성 발화 제출 POST의 최상위 Content-Type을 확인합니다.
 대화 시작은 `application/json`과 생략 또는 UTF-8인 charset을 허용하고, 음성 발화 제출은 `multipart/form-data`를 허용합니다.
-발화 POST 외의 multipart 요청은 OAuth와 MVC가 파라미터·파트를 읽기 전에 `415 UNSUPPORTED_MEDIA_TYPE`으로 거부합니다.
-이 검사로 서블릿의 공유 임시 공간에는 업로드 슬롯을 확보한 발화 요청만 multipart 원본을 저장할 수 있습니다.
+Part 1 전송 검사 대상 POST는 실제 본문을 제한 읽기하여 16,384바이트 초과를 먼저 `413 REQUEST_TOO_LARGE`로 거부합니다.
+정확한 대화 이어하기·종료 POST의 본문은 CSRF·로그인 뒤 기존 빈 본문 검사에서 확인합니다.
+이 경로의 비어 있지 않은 본문은 multipart 파싱 없이 `400 VALIDATION_FAILED`로 거부합니다.
+그 외 미지원 multipart 요청은 OAuth와 MVC가 파라미터·파트를 읽기 전에 `415 UNSUPPORTED_MEDIA_TYPE`으로 거부합니다.
+공유 임시 공간에는 업로드 슬롯을 확보한 발화 요청만 multipart 원본을 저장할 수 있습니다.
 Content-Type 누락·미지원·문법 오류에는 CSRF·로그인보다 먼저 공통 형식의 415를 반환합니다.
 오류 코드는 대화 시작 `UNSUPPORTED_MEDIA_TYPE`, 음성 발화 제출 `AUDIO_FORMAT_UNSUPPORTED`입니다.
 음성 발화 제출의 `Content-Length`가 `spring.servlet.multipart.max-request-size`를 초과하면
@@ -918,13 +921,13 @@ JSON 구조 검증과 multipart 파싱·음성 파일 읽기는 CSRF·로그인 
 관련 검사 순서는 다음과 같습니다.
 
 ```text
-CORS → 전역 API_IP 예약 → Part 2 Content-Type·음성 요청 길이 → Part 1 전송 크기·Content-Type → CSRF → 조건부 업무 세션 인증 → 본문·업무 검증
+CORS → 전역 API_IP 예약 → Part 1 전송 크기·Content-Type → Part 2 Content-Type·음성 요청 길이 → CSRF → 조건부 업무 세션 인증 → 본문·업무 검증
 ```
 
 CORS가 요청을 종료하거나 앞 단계가 거부하면 뒤 단계는 실행되지 않습니다.
 
 [GlobalApiRateLimitFilter](../src/main/java/com/dodamdodam/backend/global/web/GlobalApiRateLimitFilter.java)는
-Security 내부에서 Part 2 전송 필터 바로 앞에 한 번 등록합니다. `/api/v1/**`, `/oauth2/**`,
+Security 내부에서 Part 1 전송 필터 바로 앞에 한 번 등록합니다. `/api/v1/**`, `/oauth2/**`,
 `/login/oauth2/**`의 조회·polling·재시도도 같은 IP 예산300회/60초에 포함하며 초과 시429를
 전송 검사보다 먼저 반환합니다. health/static은 제외합니다. 정상 preflight는 CORS에서 종료됩니다.
 서블릿 request wrapper를 벗긴 연결 주소를 사용하므로 임의의 `Forwarded`/`X-Forwarded-For`로
@@ -1009,13 +1012,13 @@ flowchart TB
         INITIAL["1 DisableEncodeUrlFilter<br/>2 WebAsyncManagerIntegrationFilter<br/>3 SecurityContextHolderFilter<br/>4 HeaderWriterFilter"]
         CORS["5 CorsFilter"]
         RATE["6 GlobalApiRateLimitFilter<br/>API/OAuth IP 예산 별도 커밋 · 429/503"]
-        PART2["7 Part2ContentTypeGuardFilter<br/>형식·비음성 multipart 415 · 음성 요청 길이 413 · 본문 미소비"]
-        GUARD["8 Part1JsonRequestGuardFilter<br/>로그아웃·자녀·이메일·로그인 크기 413 · 형식 415<br/>UTF-8 본문 보관 · 로그아웃 EMPTY_BODY"]
+        GUARD["7 Part1JsonRequestGuardFilter<br/>로그아웃·자녀·이메일·로그인 크기 413 · 형식 415<br/>UTF-8 본문 보관 · 로그아웃 EMPTY_BODY"]
+        PART2["8 Part2ContentTypeGuardFilter<br/>형식·미지원 multipart 415 · 음성 요청 길이 413<br/>이어하기·종료 POST는 인증 뒤 빈 본문 확인"]
         CSRF["9 CsrfFilter<br/>실패 403 CSRF_INVALID"]
         OAUTH["10 OAuth2AuthorizationRequestRedirectFilter<br/>11 OAuth2LoginAuthenticationFilter"]
         INTERMEDIATE["12 SecurityContextHolderAwareRequestFilter<br/>13 AnonymousAuthenticationFilter<br/>14 SessionManagementFilter<br/>15 ExceptionTranslationFilter"]
         AUTHZ["16 AuthorizationFilter<br/>공개 경로 허용 / 보호 경로 공통 인증 검사"]
-        INITIAL --> CORS --> RATE --> PART2 --> GUARD --> CSRF --> OAUTH --> INTERMEDIATE --> AUTHZ
+        INITIAL --> CORS --> RATE --> GUARD --> PART2 --> CSRF --> OAUTH --> INTERMEDIATE --> AUTHZ
     end
     CLIENT --> HEADERS
     PROXY --> INITIAL

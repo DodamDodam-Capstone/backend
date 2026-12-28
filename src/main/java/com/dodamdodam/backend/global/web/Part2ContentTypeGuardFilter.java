@@ -25,6 +25,8 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
             .matcher(HttpMethod.POST, "/api/v1/children/{childId}/conversations");
     private static final RequestMatcher TURN = PathPatternRequestMatcher.withDefaults()
             .matcher(HttpMethod.POST, "/api/v1/children/{childId}/conversations/{conversationId}/turns");
+    private static final RequestMatcher EMPTY_BODY_ACTION = PathPatternRequestMatcher.withDefaults()
+            .matcher(HttpMethod.POST, "/api/v1/children/{childId}/conversations/{conversationId}/{action:resume|end}");
     private final JsonMapper jsonMapper;
     private final long maxVoiceRequestSize;
 
@@ -34,11 +36,12 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
         this.maxVoiceRequestSize = maxVoiceRequestSize;
     }
 
-    /** 대화 시작·발화 POST와 서블릿이 파싱할 수 있는 multipart 요청에 적용한다. */
+    /** 대화 시작·발화와 미지원 multipart를 검사하며 이어하기·종료 POST의 본문 판정은 인증 뒤에 맡긴다. */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         return !START.matches(request) && !TURN.matches(request)
-                && !StringUtils.startsWithIgnoreCase(request.getContentType(), "multipart/");
+                && (!StringUtils.startsWithIgnoreCase(request.getContentType(), "multipart/")
+                        || EMPTY_BODY_ACTION.matches(request));
     }
 
     /** CSRF·인증 전에 전송 헤더를 검사하고 본문·구조 검증은 후속 처리에 남긴다. */

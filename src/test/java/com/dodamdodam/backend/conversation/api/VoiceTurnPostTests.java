@@ -21,6 +21,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.Part;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
@@ -610,19 +611,70 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
-    @CsvSource({"GET, /oauth2/authorization/google", "GET, /login/oauth2/code/google",
-            "GET, /api/v1/children/%s/conversations", "HEAD, /api/v1/children/%s/conversations"})
-    void rejectsMultipartBeforeOAuthOrGuardianCanReadParameters(String method, String pathTemplate) throws Exception {
+    @ValueSource(booleans = {false, true})
+    void part1MultipartChecksEntireBodySizeBeforeRejectingContentType(boolean chunked) throws Exception {
+        var path = "/api/v1/children";
+        var accesses = multipartRequests.watch(path);
+        var key = UUID.randomUUID();
+        int overhead = multipart(key, new byte[0], "audio/webm", "").length;
+        var atLimit = multipart(key, new byte[16_384 - overhead], "audio/webm", "");
+        var overLimit = multipart(key, new byte[16_385 - overhead], "audio/webm", "");
+
+        error(send(multipartRequest(path, "POST", atLimit, chunked)), 415, "UNSUPPORTED_MEDIA_TYPE");
+        error(send(multipartRequest(path, "POST", overLimit, chunked)), 413, "REQUEST_TOO_LARGE");
+
+        doThrow(new AuthRateLimitException(30)).when(rateLimits).reserve(any());
+        var limited = send(multipartRequest(path, "POST", overLimit, chunked));
+        error(limited, 429, "RATE_LIMITED");
+        assertThat(limited.headers().firstValue("Retry-After")).contains("30");
+
+        assertThat(accesses.get()).isZero();
+        assertUploadFilesCleaned();
+        verifyNoInteractions(uploads, validator, context, gateway);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"resume, false", "resume, true", "end, false", "end, true"})
+    void conversationActionChecksCsrfAndLoginBeforeRejectingMultipartBody(String action, boolean chunked) throws Exception {
+        var fixture = fixture(true);
+        var path = "/api/v1/children/%s/conversations/%s/%s".formatted(fixture.childId(), fixture.conversationId(), action);
+        var accesses = multipartRequests.watch(path);
+        var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+        var token = csrf(fixture);
+        var csrfCookie = "XSRF-TOKEN=" + token;
+        var authenticatedCookies = fixture.cookie() + "; " + csrfCookie;
+
+        error(send(multipartRequest(path, "POST", body, chunked).header("Cookie", authenticatedCookies)), 403, "CSRF_INVALID");
+        error(send(multipartRequest(path, "POST", body, chunked).header("Cookie", csrfCookie).header("X-XSRF-TOKEN", token)),
+                401, "AUTHENTICATION_REQUIRED");
+        var rejected = send(multipartRequest(path, "POST", body, chunked)
+                .header("Cookie", authenticatedCookies).header("X-XSRF-TOKEN", token));
+        error(rejected, 400, "VALIDATION_FAILED");
+        var fields = JSON.readTree(rejected.body()).path("error").path("fields");
+        assertThat(fields.size()).isEqualTo(1);
+        assertThat(fields.path(0).path("field").stringValue()).isEqualTo("body");
+        assertThat(accesses.get()).isZero();
+
+        var empty = send(HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(25))
+                .header("Cookie", authenticatedCookies).header("X-XSRF-TOKEN", token)
+                .POST(HttpRequest.BodyPublishers.noBody()));
+        assertThat(empty.statusCode()).as(empty.body()).isEqualTo(200);
+        assertThat(accesses.get()).isZero();
+        assertUploadFilesCleaned();
+        verifyNoInteractions(uploads, validator, context, gateway);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"GET, /oauth2/authorization/google, false", "GET, /oauth2/authorization/google, true",
+            "GET, /login/oauth2/code/google, false", "GET, /login/oauth2/code/google, true",
+            "GET, /api/v1/children/%s/conversations, false", "GET, /api/v1/children/%s/conversations, true",
+            "HEAD, /api/v1/children/%s/conversations, false", "HEAD, /api/v1/children/%s/conversations, true"})
+    void rejectsMultipartBeforeOAuthOrGuardianCanReadParameters(String method, String pathTemplate, boolean chunked) throws Exception {
         var fixture = fixture(true);
         var path = pathTemplate.formatted(fixture.childId());
         var accesses = multipartRequests.watch(path);
         var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
-        var request = HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(10))
-                .header("Cookie", fixture.cookie())
-                .header("Content-Type", "multipart/form-data; boundary=" + BOUNDARY)
-                .method(method, HttpRequest.BodyPublishers.ofByteArray(body)).build();
-
-        var response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+        var response = send(multipartRequest(path, method, body, chunked).header("Cookie", fixture.cookie()));
         if ("HEAD".equals(method)) {
             assertThat(response.statusCode()).isEqualTo(415);
         }
@@ -633,6 +685,21 @@ class VoiceTurnPostTests {
         assertThat(accesses.get()).isZero();
         assertUploadFilesCleaned();
         verifyNoInteractions(uploads, validator, context, gateway);
+    }
+
+    @Test
+    void acceptsChunkedVoicePostWithCsrfAndSession() throws Exception {
+        var fixture = fixture(true);
+        var token = csrf(fixture);
+        var key = UUID.randomUUID();
+        var body = multipart(key, audio, "audio/webm", "");
+
+        accepted(send(multipartRequest(fixture.path(), "POST", body, true)
+                .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + token).header("X-XSRF-TOKEN", token)), fixture, key);
+
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
     }
 
     @Test
@@ -1180,6 +1247,19 @@ class VoiceTurnPostTests {
             call.header("X-XSRF-TOKEN", csrf);
         }
         return HTTP.send(call.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpRequest.Builder multipartRequest(String path, String method, byte[] body, boolean chunked) {
+        // 길이를 모르는 publisher는 HTTP/1.1에서 chunked 전송으로 이어진다.
+        var publisher = chunked ? HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(body))
+                : HttpRequest.BodyPublishers.ofByteArray(body);
+        assertThat(publisher.contentLength()).isEqualTo(chunked ? -1L : body.length);
+        return HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(25))
+                .header("Content-Type", "multipart/form-data; boundary=" + BOUNDARY).method(method, publisher);
+    }
+
+    private HttpResponse<String> send(HttpRequest.Builder request) throws Exception {
+        return HTTP.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private void assertSaturated(Fixture fixture, UUID key, String csrf, AtomicInteger parts) throws Exception {
