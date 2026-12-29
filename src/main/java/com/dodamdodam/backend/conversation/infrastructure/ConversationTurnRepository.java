@@ -8,6 +8,9 @@ import com.dodamdodam.backend.conversation.exception.ConversationException;
 import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.List;
+import org.springframework.core.convert.ConversionException;
+import org.springframework.jdbc.core.DataClassRowMapper;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -31,6 +34,8 @@ public class ConversationTurnRepository {
                     row.getString("error_code")), row.getString("request_hash"),
             row.getObject("processing_deadline_at", OffsetDateTime.class));
 
+    private static final RowMapper<TurnView> TURN_ROW = DataClassRowMapper.newInstance(TurnView.class);
+
     private final JdbcTemplate jdbc;
 
     /** V6 발화 테이블을 기존 업무 트랜잭션에서만 사용한다. */
@@ -46,6 +51,24 @@ public class ConversationTurnRepository {
                     STORED_ROW, conversationId, clientRequestId).stream().findFirst();
         }
         catch (DataAccessException failure) {
+            throw new ConversationException(failure);
+        }
+    }
+
+    /** 대화 잠금과 접근 검증을 마친 뒤 허용된 전체 발화를 순번대로 복원한다. */
+    public List<TurnView> listResumeTurns(UUID conversationId) {
+        try {
+            return jdbc.query("""
+                SELECT id AS turn_id, sequence, status,
+                       child_text, child_text_visibility,
+                       reply_text, reply_text_visibility,
+                       created_at, completed_at, error_code
+                FROM conversation_turns
+                WHERE conversation_id = ?
+                ORDER BY sequence ASC
+                """, TURN_ROW, conversationId);
+        }
+        catch (DataAccessException | ConversionException failure) {
             throw new ConversationException(failure);
         }
     }

@@ -23,7 +23,7 @@
 | birthDate | 예 | type="string"; format="date" 유효 YYYY-MM-DD·KST 오늘 이하, 최저 연령 추가 없음. B-04.1 D06 입력 기준 확정. |
 | gender | 예 | type="string"; enum=["MALE", "FEMALE"] MALE/FEMALE 2종만 허용, 미지정값 없음. B-04.1 D06 입력 기준 확정. |
 | interests | 아니오 | type="array"; maxItems=10; default=[]; 정규화 후 type="array"; maxItems=10 자유 입력0\~10개·각 trim 후1\~30 Unicode 코드포인트·동일값 중복 거부·순서 보존. 요청 생략 시[]·text[] 유지. B-04.2 D06 입력 기준 확정. |
-| characterId | 예 | type="string"; minLength=1; maxLength=64; pattern="^[A-Za-z0-9_-]+(?![\\s\\S])" 영문·숫자·_·-로1\~64자, 지원 목록에 없는 ID400 VALIDATION_FAILED. B-04.3 D06 입력 기준 확정. 실제 목록/기본값/폐기 ID/카탈로그 소유·AI 대응은 J-04 미결, dodam은 예시. |
+| characterId | 예 | type="string"; minLength=1; maxLength=64; pattern="^[A-Za-z0-9_-]+(?![\\s\\S])" 영문·숫자·_·-로 1\~64자(B-04.3 D06). v0.4.0 P0에서는 dodam-girl만 허용한다. 미지원 값은 characterId 필드 오류로 400 VALIDATION_FAILED를 반환한다. 기본값·폐기 ID·카탈로그 소유·AI 대응은 J-04에서 다룬다. |
 | nickname | 예 | type="string"; minLength=1; pattern="\\S"; 정규화 후 type="string"; minLength=1; maxLength=20 trim 후1\~20 Unicode 코드포인트. 아이 화면·인사·AI 호칭용 애칭, null/빈 문자열 거부. 유일성/실명 인증 없음. 20자는 통합 기술 기준. |
 
 normal 요청 예시:
@@ -38,7 +38,7 @@ normal 요청 예시:
     "공룡",
     "그림"
   ],
-  "characterId": "dodam",
+  "characterId": "dodam-girl",
   "nickname": "도담이"
 }
 ```
@@ -82,7 +82,7 @@ DB 읽기: `children, session_security, accounts`; 쓰기: ``. 공통 제한 예
           "공룡",
           "그림"
         ],
-        "characterId": "dodam",
+        "characterId": "dodam-girl",
         "createdAt": "2026-09-30T10:00:00+09:00",
         "nickname": "도담이"
       }
@@ -139,7 +139,7 @@ DB 읽기: `accounts, session_security`; 쓰기: `children`. 공통 제한 예�
       "공룡",
       "그림"
     ],
-    "characterId": "dodam",
+    "characterId": "dodam-girl",
     "createdAt": "2026-09-30T10:00:00+09:00",
     "nickname": "도담이"
   }

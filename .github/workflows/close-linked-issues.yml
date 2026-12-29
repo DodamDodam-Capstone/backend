@@ -1,7 +1,8 @@
 name: Close Linked Issues
 
 on:
-  pull_request_target:
+  pull_request:
+    branches: [development]
     types: [closed]
 
 permissions:
@@ -16,7 +17,7 @@ jobs:
   close-linked-issues:
     if: >-
       github.event.pull_request.merged == true &&
-      github.event.pull_request.base.ref == 'development'
+      github.event.pull_request.head.repo.id == github.event.repository.id
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

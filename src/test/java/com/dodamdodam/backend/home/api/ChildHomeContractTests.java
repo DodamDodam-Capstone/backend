@@ -18,6 +18,7 @@ import com.dodamdodam.backend.home.dto.ChildHome;
 import com.dodamdodam.backend.home.application.ChildHomeService;
 import com.jayway.jsonpath.JsonPath;
 import jakarta.servlet.http.Cookie;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -47,6 +48,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullSource;
@@ -55,6 +57,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.MethodParameter;
@@ -151,10 +155,14 @@ class ChildHomeContractTests {
         client.close();
     }
 
+    /** 문서가 있는 아이도 기존 Home 공개 계약과 로그에 원문을 추가하지 않는다. */
     @Test
-    void returnsTheExactHomeContractWithoutCreatingConversationTurnOrLinkRows() throws Exception {
+    @ExtendWith(OutputCaptureExtension.class)
+    void returnsTheExactHomeContractWithoutCreatingConversationTurnOrLinkRows(CapturedOutput output) throws Exception {
         var browser = authenticated();
         var child = child(browser.accountId(), JOINED);
+        var document = "[synthetic-home-personalization] 별 관찰 놀이를 좋아한다.";
+        jdbc.update("UPDATE children SET personalization_document = ? WHERE id = ?", document, child);
         var before = businessRows();
         assertThat(sessions.findById(browser.sessionId())).isNotNull();
 
@@ -178,6 +186,9 @@ class ChildHomeContractTests {
                 .containsEntry("reason", null).containsEntry("nextOpensAt", null);
         assertMenus(response, true);
         assertThat(response.body()).doesNotContain(browser.contextId().toString(), "2020-05-12");
+        assertThat(response.body()).doesNotContain(document, "personalizationDocument", "personalization_document");
+        assertError(home(authenticated(), child), 404, "RESOURCE_NOT_FOUND");
+        assertThat(output.getAll()).doesNotContain(document);
         assertThat(businessRows()).isEqualTo(before);
     }
 
@@ -558,6 +569,64 @@ class ChildHomeContractTests {
         assertThat(time("SELECT processing_deadline_at FROM conversation_turns WHERE id = ?", pending.turn().turnId()))
                 .isEqualTo(pending.processingDeadlineAt().toInstant());
         assertThat(link(browser, conversation)).isEqualTo(originalLink);
+    }
+
+    /** 최초 조회 이후의 자녀·세션 삭제와 정상 HEAD에서 실제 전송 바이트를 확인한다. */
+    @ParameterizedTest
+    @CsvSource({"UNCHANGED,200", "CHILD_DELETED,404", "SESSION_DELETED,401"})
+    void realHeadReturnsNoBodyAfterTheFinalRecheck(String change, int status) throws Exception {
+        var browser = authenticated();
+        var child = child(browser.accountId(), JOINED);
+        var pause = responseGate.pauseNext();
+        try (var socket = new Socket("localhost", port)) {
+            socket.setSoTimeout((int) Duration.ofSeconds(20).toMillis());
+            var request = "HEAD /api/v1/children/" + child + "/home HTTP/1.1\r\n"
+                    + "Host: localhost:" + port + "\r\n"
+                    + "Cookie: " + browser.cookie().getName() + "=" + browser.cookie().getValue() + "\r\n"
+                    + "X-Request-ID: client-controlled\r\n"
+                    + "Connection: close\r\n\r\n";
+            try {
+                socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+                assertThat(pause.ready.await(10, TimeUnit.SECONDS)).as("초기 Home Tx 커밋 후 응답 대기").isTrue();
+                if (change.equals("CHILD_DELETED")) {
+                    assertThat(jdbc.update("DELETE FROM children WHERE id = ?", child)).isEqualTo(1);
+                } else if (change.equals("SESSION_DELETED")) {
+                    sessions.deleteById(browser.sessionId());
+                }
+            } finally {
+                pause.resume.countDown();
+            }
+
+            // HEAD 본문을 해석하지 않는 HTTP 클라이언트 대신 연결이 닫힐 때까지 읽는다.
+            var response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+            var message = response.split("\r\n\r\n", 2);
+            assertThat(message.length).isEqualTo(2);
+            assertThat(message[0].lines().findFirst().orElseThrow()).startsWith("HTTP/1.1 " + status + " ");
+            assertThat(message[1]).as("실제 HEAD 응답 본문").isEmpty();
+            var headers = message[0].lines().skip(1).toList();
+            assertThat(headers).contains("Cache-Control: no-store", "Vary: Origin", "X-Content-Type-Options: nosniff");
+            assertThat(headers).anyMatch(line -> line.matches("(?i)x-request-id: [a-f0-9-]{36}"));
+            if (status != 401) {
+                assertThat(headers).anyMatch(line -> line.matches("(?i)content-length: [1-9][0-9]*"));
+            }
+            if (status >= 400) {
+                assertThat(headers.stream().noneMatch(line -> line.startsWith("Set-Cookie: JSESSIONID=")
+                        && !line.contains("Max-Age=0"))).as("실패한 HEAD의 세션 갱신 쿠키").isTrue();
+            }
+        }
+    }
+
+    /** 최초 조회가 성공한 GET도 자녀 삭제 후에는 공통 404 JSON만 전송한다. */
+    @Test
+    void getReturnsTheExistingNotFoundErrorWhenTheChildIsDeletedAfterLookup() throws Exception {
+        var browser = authenticated();
+        var child = child(browser.accountId(), JOINED);
+
+        var response = racedHome(browser, child,
+                () -> assertThat(jdbc.update("DELETE FROM children WHERE id = ?", child)).isEqualTo(1));
+
+        assertError(response, 404, "RESOURCE_NOT_FOUND");
+        assertNoRenewalCookie(response);
     }
 
     @ParameterizedTest

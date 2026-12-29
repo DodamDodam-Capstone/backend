@@ -379,12 +379,21 @@ class ChildRegistrationConcurrencyTests {
                     .filter(value -> value.startsWith("JSESSIONID=")).map(MockCookie::parse)
                     .anyMatch(cookie -> cookie.getMaxAge() > 0)).isFalse();
             assertChildCount(1);
-            // POST를 재실행하지 않는다. 실제 복구용 목록 API는 SCRUM-81에서 제공한다.
             assertApiError(client.send(request(PATH, csrf).GET().build(), HttpResponse.BodyHandlers.ofString()),
                     401, "AUTHENTICATION_REQUIRED");
             if (revocation.equals("LOGOUT")) {
                 assertThat(nativeSessions.findById(current.sessionId()) == null).isTrue();
             }
+
+            // 등록을 재시도하지 않고 같은 계정의 새 로그인으로 이미 커밋된 아이를 확인한다.
+            var fresh = httpSession(sessions.createLoginContext(current.context().accountId(), null));
+            var read = HttpRequest.newBuilder(URI.create("http://localhost:" + port + PATH))
+                    .header("Cookie", "JSESSIONID=" + fresh.cookie().getValue()).GET().build();
+            var recovered = client.send(read, HttpResponse.BodyHandlers.ofString());
+            assertThat(recovered.statusCode()).isEqualTo(200);
+            assertThat(JsonPath.<List<String>>read(recovered.body(), "$.data.items[*].childId"))
+                    .containsExactly(childId.toString());
+            assertChildCount(1);
         }
     }
 
@@ -432,7 +441,10 @@ class ChildRegistrationConcurrencyTests {
     }
 
     private HttpFixture httpSession() {
-        var current = session();
+        return httpSession(session());
+    }
+
+    private HttpFixture httpSession(AuthenticatedSession current) {
         Session stored = nativeSessions.createSession();
         stored.setMaxInactiveInterval(Duration.ofSeconds(-1));
         var security = SecurityContextHolder.createEmptyContext();

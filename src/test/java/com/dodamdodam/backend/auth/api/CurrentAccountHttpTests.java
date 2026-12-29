@@ -3,6 +3,7 @@ package com.dodamdodam.backend.auth.api;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.dodamdodam.backend.TestcontainersConfiguration;
+import com.dodamdodam.backend.child.api.ChildController;
 import com.jayway.jsonpath.JsonPath;
 import jakarta.servlet.http.Cookie;
 import java.net.HttpCookie;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -51,6 +53,7 @@ import org.springframework.session.Session;
 import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.session.web.http.CookieSerializer;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
 
@@ -63,6 +66,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
 class CurrentAccountHttpTests {
 
     private static final String PATH = "/api/v1/auth/me";
+    private static final String CHILDREN = "/api/v1/children";
     private static final String ORIGIN = "http://localhost:5173";
     private final HttpClient client = HttpClient.newHttpClient();
     @LocalServerPort private int port;
@@ -86,6 +90,7 @@ class CurrentAccountHttpTests {
     void beforeChildReturnsAllFiveFieldsAndExplicitNullsWithoutCsrf() throws Exception {
         var fixture = authenticated(false, false);
 
+        assertThat(childIds(fixture)).isEmpty();
         var response = get(fixture);
         var data = assertAccount(response, fixture);
 
@@ -104,16 +109,15 @@ class CurrentAccountHttpTests {
         var fixture = authenticated(true, false);
         authenticated(true, true);
 
-        var data = assertAccount(get(fixture), fixture);
+        var data = assertRegisteredProfile(fixture);
 
-        assertThat(data).containsEntry("childId", fixture.childId().toString()).containsEntry("hasPin", false)
-                .containsEntry("guardianUnlockedUntil", null);
+        assertThat(data).containsEntry("hasPin", false).containsEntry("guardianUnlockedUntil", null);
     }
 
     @Test
     void pinSetAndLockedIsSuccessfulAccountState() throws Exception {
         var fixture = authenticated(true, true);
-        var data = assertAccount(get(fixture), fixture);
+        var data = assertRegisteredProfile(fixture);
 
         assertThat(data).containsEntry("hasPin", true).containsEntry("guardianUnlockedUntil", null);
     }
@@ -126,7 +130,7 @@ class CurrentAccountHttpTests {
                 .format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssXXX"));
 
         for (int request = 0; request < 2; request++) {
-            var data = assertAccount(get(fixture), fixture);
+            var data = assertRegisteredProfile(fixture);
             assertThat(data).containsEntry("hasPin", true).containsEntry("guardianUnlockedUntil", expected);
         }
         assertThat(jdbc.queryForObject("SELECT guardian_unlocked_until FROM session_security WHERE id = ?",
@@ -146,8 +150,32 @@ class CurrentAccountHttpTests {
             default -> throw new AssertionError(change);
         }
 
-        assertThat(assertAccount(get(fixture), fixture)).containsEntry("hasPin", !change.equals("NO_PIN"))
+        assertThat(assertRegisteredProfile(fixture)).containsEntry("hasPin", !change.equals("NO_PIN"))
                 .containsEntry("guardianUnlockedUntil", null);
+    }
+
+    @Test
+    void grantStaysInItsOriginalContext() throws Exception {
+        var original = authenticated(true, true);
+        var until = grant(original);
+        var another = login(original.accountId(), original.email(), original.childId());
+
+        assertThat(assertRegisteredProfile(another)).containsEntry("hasPin", true)
+                .containsEntry("guardianUnlockedUntil", null);
+        assertThat(assertRegisteredProfile(original).get("guardianUnlockedUntil")).isNotNull();
+        assertThat(jdbc.queryForObject("SELECT guardian_unlocked_until FROM session_security WHERE id = ?",
+                OffsetDateTime.class, original.contextId())).isEqualTo(until);
+    }
+
+    @Test
+    void registrationBetweenReadsRequiresFreshAccountState() throws Exception {
+        var fixture = authenticated(false, false);
+        assertThat(assertAccount(get(fixture), fixture)).containsEntry("childId", null);
+
+        // 다른 탭에서 등록이 확정되면 같은 세션으로 다시 읽은 두 응답에 반영된다.
+        var childId = insertChild(fixture.accountId()).toString();
+        assertThat(childIds(fixture)).containsExactly(childId);
+        assertThat(assertAccount(get(fixture), fixture)).containsEntry("childId", childId);
     }
 
     @Test
@@ -205,6 +233,17 @@ class CurrentAccountHttpTests {
     }
 
     @Test
+    void frameworkResponseLoggingDoesNotExposeChildProfile(CapturedOutput output) throws Exception {
+        var fixture = authenticated(true, false);
+
+        var response = get(CHILDREN, fixture);
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains(fixture.childId().toString(), "도담이");
+        assertThat(output.getAll()).doesNotContain(fixture.childId().toString(), "도담이");
+    }
+
+    @Test
     void frameworkResponseLoggingDoesNotExposeAccountEmail(CapturedOutput output) throws Exception {
         var fixture = authenticated(false, false);
         String email = "u@example.invalid";
@@ -218,8 +257,8 @@ class CurrentAccountHttpTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"REVOKED", "DELETED_NATIVE"})
-    void authenticationLostAfterControllerDoesNotExposeSuccessOrRenewalCookie(String change) throws Exception {
+    @CsvSource({PATH + ",REVOKED", PATH + ",DELETED_NATIVE", CHILDREN + ",REVOKED", CHILDREN + ",DELETED_NATIVE"})
+    void authenticationLostAfterControllerDoesNotExposeSuccessOrRenewalCookie(String path, String change) throws Exception {
         var fixture = authenticated(true, true);
         grant(fixture);
         hook.action.set(() -> {
@@ -231,44 +270,52 @@ class CurrentAccountHttpTests {
             }
         });
 
-        var response = get(fixture);
-
+        var response = get(path, fixture);
         assertError(response, 401, "AUTHENTICATION_REQUIRED");
-        assertThat(response.body()).doesNotContain(fixture.email(), fixture.childId().toString());
+        assertThat(response.body()).doesNotContain(fixture.email(), fixture.childId().toString(), "도담이");
     }
 
-    @Test
-    void authenticationStorageFailureBeforeResponseReturns503() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {PATH, CHILDREN})
+    void authenticationStorageFailureBeforeResponseReturns503(String path) throws Exception {
         var fixture = authenticated(true, true);
         hook.action.set(() -> jdbc.execute("ALTER TABLE session_security RENAME TO unavailable_response_security"));
         try {
-            assertError(get(fixture), 503, "AUTH_STATE_UNAVAILABLE");
+            var response = get(path, fixture);
+            assertError(response, 503, "AUTH_STATE_UNAVAILABLE");
+            assertThat(response.body()).doesNotContain(fixture.email(), fixture.childId().toString(), "도담이");
         }
         finally {
             jdbc.execute("ALTER TABLE unavailable_response_security RENAME TO session_security");
         }
     }
 
-    /** 쿠키 직렬화까지 운영과 같은 JDBC 세션으로 구성한다. */
     private Fixture authenticated(boolean child, boolean pin) {
         var accountId = UUID.randomUUID();
-        var contextId = UUID.randomUUID();
         var email = accountId + "@example.invalid";
         jdbc.update("INSERT INTO accounts (id, email) VALUES (?, ?)", accountId, email);
+        if (pin) {
+            jdbc.update("INSERT INTO guardian_pins (account_id, pin_hash) VALUES (?, 'synthetic-hash')", accountId);
+        }
+        return login(accountId, email, child ? insertChild(accountId) : null);
+    }
+
+    private UUID insertChild(UUID accountId) {
+        var childId = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO children (id, account_id, name, nickname, birth_date, gender, character_id)
+                VALUES (?, ?, '도담', '도담이', DATE '2020-01-01', 'FEMALE', 'synthetic')
+                """, childId, accountId);
+        return childId;
+    }
+
+    /** 같은 계정의 로그인마다 별도 보안 문맥과 실제 JDBC 세션을 만든다. */
+    private Fixture login(UUID accountId, String email, UUID childId) {
+        var contextId = UUID.randomUUID();
         jdbc.update("""
                 INSERT INTO session_security (id, account_id, session_version, created_at, expires_at)
                 VALUES (?, ?, 0, clock_timestamp() - INTERVAL '1 minute', NULL)
                 """, contextId, accountId);
-        UUID childId = child ? UUID.randomUUID() : null;
-        if (child) {
-            jdbc.update("""
-                    INSERT INTO children (id, account_id, name, nickname, birth_date, gender, character_id)
-                    VALUES (?, ?, '도담', '도담이', DATE '2020-01-01', 'FEMALE', 'synthetic')
-                    """, childId, accountId);
-        }
-        if (pin) {
-            jdbc.update("INSERT INTO guardian_pins (account_id, pin_hash) VALUES (?, 'synthetic-hash')", accountId);
-        }
         Session session = sessions.createSession();
         session.setMaxInactiveInterval(Duration.ofSeconds(-1));
         var context = SecurityContextHolder.createEmptyContext();
@@ -285,11 +332,31 @@ class CurrentAccountHttpTests {
 
     /** CSRF 없이 읽을 수 있는 GET에 현재 세션과 허용 origin만 전달한다. */
     private HttpResponse<String> get(Fixture fixture) throws Exception {
-        var builder = HttpRequest.newBuilder(URI.create("http://localhost:" + port + PATH)).header("Origin", ORIGIN);
+        return get(PATH, fixture);
+    }
+
+    private HttpResponse<String> get(String path, Fixture fixture) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path)).header("Origin", ORIGIN);
         if (fixture != null) {
             builder.header("Cookie", fixture.cookie());
         }
         return client.send(builder.GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    private List<String> childIds(Fixture fixture) throws Exception {
+        var response = get(CHILDREN, fixture);
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertCommonHeaders(response);
+        return JsonPath.read(response.body(), "$.data.items[*].childId");
+    }
+
+    /** 같은 로그인으로 목록과 계정 상태를 연속 조회해 아이의 일치 여부를 확인한다. */
+    private Map<String, Object> assertRegisteredProfile(Fixture fixture) throws Exception {
+        var ids = childIds(fixture);
+        assertThat(ids).containsExactly(fixture.childId().toString());
+        var data = assertAccount(get(fixture), fixture);
+        assertThat(data).containsEntry("childId", ids.getFirst());
+        return data;
     }
 
     /** 현재 PIN 버전과 결합한 실제 DB 기한을 반환해 초 단위 JSON과 비교한다. */
@@ -339,14 +406,14 @@ class CurrentAccountHttpTests {
     private record Fixture(UUID accountId, UUID contextId, UUID childId, String email, String sessionId, String cookie) { }
 
     @TestConfiguration(proxyBeanMethods = false)
-    @RestControllerAdvice(basePackages = "com.dodamdodam.backend.auth.api")
+    @RestControllerAdvice(assignableTypes = {AuthMeController.class, ChildController.class})
     static class BeforeWriteHook implements ResponseBodyAdvice<Object> {
         private final AtomicReference<Runnable> action = new AtomicReference<>();
 
-        /** 현재 계정 Controller의 결과가 만들어진 뒤 실제 직렬화 직전에 경합을 재현한다. */
+        /** 두 조회의 응답이 만들어진 뒤 실제 직렬화 직전에 경합을 재현한다. */
         @Override
         public boolean supports(MethodParameter returnType, Class<? extends HttpMessageConverter<?>> converterType) {
-            return returnType.getContainingClass().getSimpleName().equals("AuthMeController");
+            return returnType.hasMethodAnnotation(GetMapping.class);
         }
 
         /** 오류 응답에는 반복 적용하지 않고 정상 처리 직후 한 번만 변경한다. */

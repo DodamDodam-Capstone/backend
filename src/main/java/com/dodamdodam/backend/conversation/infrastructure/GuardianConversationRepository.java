@@ -44,13 +44,15 @@ public class GuardianConversationRepository {
             return List.of();
         }
         var pattern = keyword == null ? null : literalPattern(keyword);
+        // KST 날짜를 반열린 시각 범위로 바꿔 started_at 인덱스를 활용한다.
+        // 일반 계획에서 날짜 없는 검색까지 좁은 범위로 추정하지 않도록 생략한 경계를 따로 처리한다.
         try {
             return jdbc.query("SELECT " + CONVERSATION_COLUMNS + """
                     FROM conversations c JOIN children ch ON ch.id = c.child_id
                     CROSS JOIN (VALUES (?::text)) AS search(pattern)
                     WHERE ch.account_id = ? AND c.child_id = ? AND c.status = 'ENDED'
-                      AND (?::date IS NULL OR c.service_date >= ?::date)
-                      AND (?::date IS NULL OR c.service_date <= ?::date)
+                      AND (?::date IS NULL OR c.started_at >= (?::date::timestamp AT TIME ZONE 'Asia/Seoul'))
+                      AND (?::date IS NULL OR c.started_at < ((?::date + 1)::timestamp AT TIME ZONE 'Asia/Seoul'))
                       AND (search.pattern IS NULL
                         OR c.title ILIKE search.pattern ESCAPE '!'
                         OR c.topic ILIKE search.pattern ESCAPE '!'

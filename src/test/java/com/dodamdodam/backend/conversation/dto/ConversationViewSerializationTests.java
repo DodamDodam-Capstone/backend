@@ -168,6 +168,29 @@ class ConversationViewSerializationTests {
         });
     }
 
+    @Test
+    void omittedSampleHasNoContentAndFollowsFailedTurn() {
+        contextRunner.run(context -> {
+            var mapper = context.getBean(JsonMapper.class);
+            var failed = sample(mapper, "turn-failed.json");
+            var omitted = new TurnView(UUID.fromString("77777777-7777-4777-8777-777777777777"), 3,
+                    TurnStatus.SUCCEEDED, null, TextVisibility.OMITTED, null, TextVisibility.OMITTED,
+                    OffsetDateTime.parse("2026-10-03T14:09:30+09:00"),
+                    OffsetDateTime.parse("2026-10-03T14:09:33+09:00"), null);
+
+            // 양쪽 모두 비공개여도 텍스트 키는 명시적인 null로 유지한다.
+            var actual = json(mapper, omitted);
+            assertThat(actual).containsOnlyKeys("turnId", "sequence", "status", "childText",
+                    "childTextVisibility", "replyText", "replyTextVisibility", "createdAt", "completedAt", "errorCode")
+                    .containsEntry("childText", null).containsEntry("replyText", null)
+                    .containsEntry("childTextVisibility", "OMITTED").containsEntry("replyTextVisibility", "OMITTED")
+                    .containsEntry("errorCode", null);
+            assertThat(omitted.createdAt()).isAfter(OffsetDateTime.parse((String) failed.get("completedAt")));
+            assertThat(omitted.completedAt()).isAfter(omitted.createdAt());
+            assertThat(actual).isEqualTo(sample(mapper, "turn-omitted.json"));
+        });
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> sample(JsonMapper mapper, String filename) {
         try (var input = ConversationViewSerializationTests.class.getResourceAsStream(

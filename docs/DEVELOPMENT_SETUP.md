@@ -746,6 +746,7 @@ order 값부터 진행하며, `H`는 `Ordered.HIGHEST_PRECEDENCE`(`Integer.MIN_V
 | Spring Session `SessionRepositoryFilter` | `H + 50` | 요청의 HttpSession을 JDBC 세션으로 연결하고 응답 커밋 시 native 세션을 저장합니다. |
 | Spring Security 위임 필터 (`springSecurityFilterChain`) | `-100` | [SecurityConfig](../src/main/java/com/dodamdodam/backend/global/config/SecurityConfig.java)의 보안 필터 체인을 실행합니다. |
 | [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 보안 체인이 다음 서블릿 필터를 호출하는 동안 인증 문맥을 유지한 채 대화 시작 성공 응답을 전송 전에 재검사합니다. |
+| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문을 확인하고 전송 직전 이어하기 200과 종료 200·202의 권한을 다시 검사합니다. 종료 응답은 최신 결과로 교체합니다. |
 | [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Security 위임 필터 order + 2, 기본 `-98` | Home 성공 본문을 보류하고 별도 업무 Tx로 인증·현재 상태를 재검사해 최신 Home으로 교체합니다. |
 
 `H + 50`과 `-100`은 현재 Spring Session 4.1.1·Spring Boot 4.1.2의 기본값을 사용합니다.
@@ -783,31 +784,31 @@ Part 1·다른 Part 2 경로·400 이상 응답에는 적용하지 않습니다.
 DB 판정과 네트워크 전송을 하나의 원자적 작업으로 보장하는 기능은 아닙니다.
 현재 시작 API의 동기 MVC 응답에 적용하며, 후속 스트리밍/비동기 API는 별도 계약 검증이 필요합니다.
 
-**아이 Home GET의 응답 재검사**
+**아이 Home GET·HEAD의 응답 재검사**
 
 `ChildHomeResponseFilter`는 `@Component`와 `Ordered`로 서블릿에 한 번 등록하며,
-`SecurityFilterProperties`의 실제 order + 2를 사용합니다. 요청 진입은 Security → 시작 응답
-필터 → Home 응답 필터 → MVC 순서입니다. 두 응답 필터의 적용 경로는 서로 다르며,
-기존 시작 필터의 order나 Security 내부 체인을 변경하지 않습니다.
+`SecurityFilterProperties`의 실제 order + 2를 사용합니다. 시작 필터와 이어하기·종료 필터는 모두 Security 직후 같은 순서에 등록되며 적용 경로가 겹치지 않습니다.
 
-1. 정확한 `GET /api/v1/children/{childId}/home`만 `ContentCachingResponseWrapper`로 감쌉니다.
-   Controller가 writer/output stream으로 쓰거나 `flushBuffer()`를 호출해도 본문은 캐시에 보류합니다.
+1. 정확한 `/api/v1/children/{childId}/home` 경로의 GET과 HEAD만 `ContentCachingResponseWrapper`로 감쌉니다.
+   Spring MVC는 두 요청을 같은 GET 매핑으로 처리하며, writer/output stream과 `flushBuffer()`를 거쳐도 본문은 캐시에 보류됩니다.
 2. Controller의 최초 조회 Tx가 끝나고 체인이 반환하면 성공 표식을 소비합니다.
    HTTP 200과 서버가 기록한 로그인 문맥·childId 표식이 모두 있을 때만 다시 조회합니다.
-3. `AuthenticatedSessionService`로 현재 인증과 최초 문맥의 일치를 확인하고,
-   `ChildHomeService.getHome`의 서비스 프록시를 호출합니다. 최초 조회와 분리된 쓰기 가능 Tx에서
-   소유권·현재 DB 시각·미종료 대화·기존 연결 및 필요한 조건부 정리를 다시 확인합니다.
+3. `AuthenticatedSessionService`로 요청 세션의 인증을 확인하고 최초 로그인 문맥과 대조합니다.
+   현재 세션 ID로 JDBC 저장 세션을 검증한 뒤 `ChildHomeService.getHome` 서비스 프록시를 호출합니다.
+   최초 조회와 분리된 쓰기 가능 Tx에서 소유권·현재 DB 시각·미종료 대화·기존 연결 및 필요한 조건부 정리를 다시 확인합니다.
 4. 새 `data` envelope를 UTF-8 JSON 바이트로 직렬화한 뒤 이전 캐시를 비우고 본문과
    `Content-Length`를 새 바이트 길이로 교체합니다. 자정 경과·CLOSING·ENDED·연결 소실은
-   최신 availability/activeConversationId를 가진 200으로 반환하며, 이후 `copyBodyToResponse()`로 전달합니다.
+   최신 availability/activeConversationId를 가진 200으로 반환합니다. GET은 `copyBodyToResponse()`로 본문을 전달합니다.
 
 인증 무효 또는 인증 저장소 장애는 보류한 성공 본문·길이·Location·JSESSIONID 갱신 쿠키를
 제거하고 기존 `AuthStateErrorFilter`의 401/503 처리로 넘깁니다. 소유권 소실은 기존 자녀
 오류 처리기의 404, 업무 DB·예상하지 못한 재조회 실패는 기존 대화 오류 처리기의 500 envelope를
 사용합니다. `X-Request-ID`·`no-store`·CORS와 다른 쿠키는 유지하고, 바깥 Spring Session 저장 및
 쿠키 최종 재검사도 유지합니다. 이미 만들어진 오류 응답과 다른 API는 Home 재조회 대상이 아닙니다.
+HEAD는 서블릿 처리 후 캐시의 성공·업무 오류 JSON을 복사하지 않습니다. `Content-Length`를 전달할 때는 최종 JSON 표현의
+바이트 길이 또는 서블릿이 기록한 길이를 사용하며 실제 본문은 0바이트입니다. 외곽 인증 오류도 Tomcat의 HEAD 처리에 따라 본문 없이 전송됩니다.
 표식은 재조회 전에 제거하고 서비스를 직접 호출하므로 재디스패치나 필터 재진입은 없습니다.
-GET에 CSRF 검사를 추가하지 않으며 기존 전역 429 계약도 그대로 적용합니다.
+GET과 HEAD에는 기존 CSRF 정책과 전역 429 계약을 적용합니다.
 
 Home 응답은 동기 MVC의 작은 JSON 전체를 캐싱하는 방식입니다. 스트리밍/비동기 전송으로 확대하거나
 DB 판정과 네트워크 전송이 원자적이라고 가정하지 않습니다. 최초 조회에서 커밋된 조건부 정리는
@@ -837,13 +838,13 @@ Spring Security **내부** 필터는 `HttpSecurity.addFilterBefore/After`의 상
 검사 대상은 `POST /api/v1/auth/signup`, `POST /api/v1/auth/logout`, `POST /api/v1/children`,
 `POST /api/v1/auth/email-verifications`, `POST /api/v1/auth/email-verifications/verify`,
 `POST /api/v1/auth/login`, `POST /api/v1/auth/password-resets`, `POST /api/v1/guardian/pin`,
-`POST /api/v1/guardian/unlock`입니다. 이 경로들은
+`POST /api/v1/guardian/unlock`, `POST /api/v1/guardian/lock`입니다. 이 경로들은
 실제 스트림을 최대 16,385바이트까지 읽어 16,384바이트 초과를 413으로 거부합니다.
 Content-Length 누락·허위 값과 관계없이 실제 바이트를 기준으로 하며, `application/json`과
-UTF-8만 허용합니다. Content-Type 없는 0바이트 요청은 로그아웃에만 허용합니다.
+UTF-8만 허용합니다. 이 중 로그아웃과 보호자 잠금은 Content-Type 없는 0바이트 요청을 허용합니다.
 
 크기·형식 검사를 통과한 본문은 동기 MVC용 request wrapper에 보관해 후속 코드가 다시
-읽을 수 있습니다. 로그아웃은 기존 `EMPTY_BODY` 속성으로 실제 0바이트 여부를 확인합니다.
+읽을 수 있습니다. 로그아웃과 보호자 잠금은 `EMPTY_BODY` 속성으로 실제 0바이트 여부를 확인합니다.
 자녀 JSON은 로그인 검증 이후 [ChildController](../src/main/java/com/dodamdodam/backend/child/api/ChildController.java)에서
 읽고 구조·입력 검증과 등록 서비스를 연결합니다. JSON 읽기 오류는 해당 컨트롤러에서만 400으로,
 자녀 업무 예외는 [ChildExceptionHandler](../src/main/java/com/dodamdodam/backend/child/api/ChildExceptionHandler.java)에서
@@ -905,10 +906,15 @@ PIN 이메일·문맥/generation/현재 PIN 버전이 바뀌었으면 해당 발
 정상 201/200·입력 400·인증 401·CSRF 403·소유권 404를 확인합니다.
 `conversation.api.ConversationMediaTypeExceptionHandlerTests`는 필터 밖 MVC 예외의 415와 처리 범위를 확인합니다.
 `home.api.ChildHomeControllerTests`는 Home 필터의 단일 등록·Security 상대 순서와 기본 HTTP 계약을,
-`home.api.ChildHomeResponseFilterTests`는 writer/output stream/flushBuffer·길이 교체·오류/다른 경로 격리를 확인합니다.
+`home.api.ChildHomeResponseFilterTests`는 writer/output stream/flushBuffer, 오류 전환 시 본문·길이·쿠키 처리와 다른 경로 격리를 확인합니다.
 `home.api.ChildHomeContractTests`는 실제 PostgreSQL·Spring Session JDBC·HTTP에서 응답 준비 후 자정·종료·
 세션 무효화·연결 소실과 DB 잠금 경합·장애·429를 검증합니다. latch/ResponseGate로 순서를 고정하며
-운영 인증·SQL·트랜잭션·상태 전이는 실제 실행합니다. 일반 Home 경로의 업무 판정 시각은
+운영 인증·SQL·트랜잭션·상태 전이는 실제 실행합니다. SCRUM-202 검증은 최초 조회가 끝난 시점에 자녀 또는 JDBC 세션을
+삭제할 수 있도록 같은 ResponseGate를 사용합니다. HEAD는 기존 CORS 허용 메서드 범위에 포함되지 않아 `Origin` 없이 보냅니다.
+실제 HTTP 연결을 닫을 때까지 읽어 정상 HEAD 200, 자녀 삭제 HEAD 404, 세션 삭제 HEAD 401에서 헤더 뒤 본문이 0바이트인지 확인합니다.
+Home 테스트는 `./gradlew test --tests "com.dodamdodam.backend.home.*"`로 실행합니다.
+
+일반 Home 경로의 업무 판정 시각은
 `AuthenticatedSessionService.requireCurrentStoredSessionCheckedAt()`의 반환값이고, 대화 종료 조정기 경로는
 `ConversationRepository.currentTime()`의 반환값을 사용합니다. 경계 테스트의 `now(at)`는 인증 반환값에 사용하는
 `homeClock`과 저장소 `currentTime()` spy의 반환값을 같은 `at`으로 함께 설정합니다.
@@ -922,8 +928,16 @@ DB 서버 시계 자체를 바꾸는 방식은 아니며, 저장소 시각만 �
 동시 등록의 잠금 대기를 확인합니다. 같은 계정은 201/409와 한 행, 다른 계정은 같은 애칭으로도
 독립 등록을 검증하며, 테스트 전용 응답 advice와 latch로 등록 커밋 후 폐기 순서를 고정합니다.
 응답 직전 재검사에서 폐기를 확인하면 자녀 본문·Location 없이 401을 반환하고 세션 쿠키를
-갱신하지 않습니다. 이미 등록이 확정됐을 수 있으므로 POST를 자동 재실행하지 않고,
-재로그인 후 목록으로 확인하는 계약을 SCRUM-81에 인계합니다. 목록 API는 이 작업에 포함하지 않습니다.
+갱신하지 않습니다. 같은 계정으로 다시 로그인한 뒤 등록 POST를 반복하지 않고
+`GET /api/v1/children`에서 이미 커밋된 아이 한 명을 복구하는지 확인합니다.
+
+[SCRUM-81](https://dodamdodam.atlassian.net/browse/SCRUM-81)의 `CurrentAccountHttpTests`는
+실제 JDBC 세션으로 [아이 목록과 계정의 PIN 상태](CURRENT_ACCOUNT.md#프로필-선택과-등록-결과-확인)를 대조합니다.
+두 GET 모두 응답 직전에 세션을 잃으면 401, 인증 상태 확인에 실패하면 503을 반환하며
+아이 정보와 갱신 쿠키를 노출하지 않습니다. 목록의 아이 ID만으로는 접근 권한을 증명할 수 없습니다.
+Part 2의 Home과 대화 시작은 `requireAuthenticatedSession` 뒤 `requireChildAccess`로 소유권을 다시 확인하며
+미소유·미존재 아이는 모두 `404 RESOURCE_NOT_FOUND`로 처리합니다.
+신규 가입부터 홈까지 실기기 검증은 [SCRUM-133](https://dodamdodam.atlassian.net/browse/SCRUM-133)에서 진행합니다.
 
 **전체 Spring 구성과 요청·응답 흐름**
 
@@ -1131,7 +1145,6 @@ Part 2의 자녀→대화→발화/연결/음성 잠금 확장은 같은 절의 
 | --- | --- |
 | [SCRUM-82](https://dodamdodam.atlassian.net/browse/SCRUM-82) | PIN 생성과 일회성 권한 소비. 설정 성공이 자동 unlock을 대신하지 않는다. |
 | [SCRUM-97](https://dodamdodam.atlassian.net/browse/SCRUM-97) | PIN 확인 성공 시 현재 문맥에 DB 시각 기준 최대1800초·실제 문맥 만료 이내의 기한과 최신 PIN 버전을 기록한다. |
-| [SCRUM-98](https://dodamdodam.atlassian.net/browse/SCRUM-98) | 현재 guardian 해제·generation 증가·PIN 목적 권한 폐기. 일반 로그인·대화 연결은 유지한다. |
 | [SCRUM-83](https://dodamdodam.atlassian.net/browse/SCRUM-83) | PIN 변경과 버전 증가로 기존 guardian 무효화·관련 일회성 권한 폐기. 자동 unlock 없음. |
 | SCRUM-86/88/111 등 실제 소비자 | Part 2 모델·migration·API에서 관계 검사와 허용 DTO를 적용하고 각 권한·상태·응답 경합을 연동 검증한다. |
 
@@ -1139,8 +1152,27 @@ Part 2의 자녀→대화→발화/연결/음성 잠금 확장은 같은 절의 
 해당 작업의 정상 권한과 경합은 합성 DB fixture와 테스트 전용 소비자로 검증했다.
 현재 구현된 Part 2의 스키마·시작·응답 보호·종료 조정기와 후속 책임은
 [대화 공통 기반 인계서](CONVERSATION_HANDOFF.md)에서 함께 관리한다.
-PIN 발급부터 후속 Part 2 API까지의 실제 연동 인수, 캐릭터 목록 보류,
-AI wire·운영 OAuth/HTTPS 설정은 각 기존 작업 범위로 유지한다.
+아이 등록 시 지원하는 캐릭터는 [아이 프로필 명세](p0/api/03-children.md#section-4-6)를 따른다.
+PIN 발급부터 후속 Part 2 API까지의 실제 연동 인수와 AI wire·운영 OAuth/HTTPS 설정은 각 기존 작업 범위로 유지한다.
+
+### 보호자 잠금 검증
+
+[SCRUM-98](https://dodamdodam.atlassian.net/browse/SCRUM-98)의
+[아이 화면 전환 절차](CURRENT_ACCOUNT.md#아이-모드로-전환할-때)는 로그인 문맥을 유지합니다.
+`SessionSecurityRepository.lockGuardian`은 계정 → 현재 문맥 → 미사용 PIN 인증 행 순으로 잠그고
+DB 시각으로 문맥을 다시 확인합니다. 한 트랜잭션에서 보호자 기한·확인 당시 PIN 버전을 비우고
+`setup_generation`을 1 증가시키며 이 문맥의 미소비·미폐기 `PIN_SETUP`과 `PIN_RESET`을 폐기합니다.
+기존 PIN, 오답 이력, 차단 기한과 PIN 요청 예산은 유지합니다. 로그아웃은 문맥과 세션까지 폐기합니다.
+
+```sh
+./gradlew --no-daemon test --tests '*SessionCredentialRevocationTests' --tests '*LogoutContractTests' \
+  --tests '*GuardianUnlockHttpTests' --tests '*EmailVerificationHttpTests' --tests '*GuardianAccessConcurrencyTests' \
+  --tests '*GuardianConversationDetailContractTests' --tests '*ConversationResumeContractTests'
+```
+
+기록의 전송 전 재검사에서 잠금을 확인하면 준비한 본문을 버리고 403을 반환합니다.
+대화는 잠금 직후 `resume`을 다시 호출하기 전에 ACTIVE 상태와 두 로그인 문맥의
+`conversation_session_links` 행이 그대로인지 비교합니다. 새 연결을 만들어 통과하는 경우를 걸러냅니다.
 
 ## 11. FastAPI·AI 팀 연동 기준
 

@@ -233,6 +233,58 @@ class GuardianUnlockHttpTests {
                 401, "AUTHENTICATION_REQUIRED");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"NO_PIN", "UNLOCKED", "EXPIRED", "BLOCKED"})
+    void lockDoesNotResetLoginOrPinFailures(String state) throws Exception {
+        boolean hasPin = !state.equals("NO_PIN");
+        var account = account(hasPin);
+        var current = login(account);
+        var other = login(account);
+        if (hasPin) {
+            unlock(other, PIN).andExpect(status().isOk());
+            unlock(current, PIN).andExpect(status().isOk());
+        }
+        if (state.equals("EXPIRED")) {
+            jdbc.update("UPDATE session_security SET guardian_unlocked_until = clock_timestamp() - interval '1 second' "
+                    + "WHERE id = ?", current.id());
+        }
+        if (state.equals("BLOCKED")) {
+            for (int n = 0; n < 4; n++) {
+                assertError(unlock(current, WRONG_PIN), 400, "PIN_INVALID");
+            }
+            assertError(unlock(current, WRONG_PIN), 429, "RATE_LIMITED");
+        }
+        var otherUntil = storedDeadline(other);
+        String pinHistory = """
+                SELECT action, attempt_count, failure_times::text, blocked_until, expires_at
+                FROM auth_rate_limits WHERE action IN ('PIN_FAILURE_ACCOUNT', 'PIN_UNLOCK_ACCOUNT', 'PIN_UNLOCK_IP')
+                ORDER BY action
+                """;
+        var before = jdbc.queryForList(pinHistory);
+
+        mvc.perform(withCsrf(post("/api/v1/guardian/lock")).cookie(current.cookie()))
+                .andExpect(status().isNoContent());
+
+        assertThat(storedDeadline(current)).isNull();
+        assertThat(storedDeadline(other)).isEqualTo(otherUntil);
+        assertThat(jdbc.queryForList(pinHistory)).isEqualTo(before);
+        mvc.perform(get("/api/v1/auth/me").cookie(current.cookie())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.accountId").value(account.toString()))
+                .andExpect(jsonPath("$.data.childId").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.data.hasPin").value(hasPin))
+                .andExpect(jsonPath("$.data.guardianUnlockedUntil").value(org.hamcrest.Matchers.nullValue()));
+        if (hasPin) {
+            assertThat(jdbc.queryForObject("SELECT pin_version FROM guardian_pins WHERE account_id = ?",
+                    Long.class, account)).isEqualTo(3L);
+            if (state.equals("BLOCKED")) {
+                assertError(unlock(current, PIN), 429, "RATE_LIMITED");
+            }
+            else {
+                unlock(current, PIN).andExpect(status().isOk());
+            }
+        }
+    }
+
     private ResultActions unlock(Context session, String body) throws Exception {
         return mvc.perform(withCsrf(post(PATH).contentType("application/json").content(body)).cookie(session.cookie()));
     }

@@ -33,6 +33,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -114,6 +115,7 @@ class GuardianConversationListHttpTests {
     void authenticatesBeforeInputAndChecksOwnershipBeforeGuardianGrant() throws Exception {
         var owner = fixture(false);
         var stranger = fixture(false);
+        assertError(get(PATH.formatted(owner.childId())).param("q", "노을"), 401, "AUTHENTICATION_REQUIRED");
         assertError(get(PATH.formatted("bad-id")).param("page", "x"), 401, "AUTHENTICATION_REQUIRED");
         assertError(get(PATH.formatted("bad-id")).cookie(owner.cookie()), 400, "VALIDATION_FAILED")
                 .andExpect(jsonPath("$.error.fields[0].field").value("childId"));
@@ -152,6 +154,7 @@ class GuardianConversationListHttpTests {
         var owner = fixture(true);
         jdbc.execute("ALTER TABLE " + table + " RENAME TO list_test_unavailable");
         try {
+            assertError(list(owner).param("q", "노을"), 503, "AUTH_STATE_UNAVAILABLE");
             assertError(list(owner), 503, "AUTH_STATE_UNAVAILABLE");
         }
         finally {
@@ -169,6 +172,12 @@ class GuardianConversationListHttpTests {
         UUID withTurns = conversation(owned.childId(), UUID.randomUUID(), date, 11, "ENDED", "PENDING");
         insertTurn(withTurns, 1, "Someone said Dodam  story", "REDACTED", null, "OMITTED");
         insertTurn(withTurns, 2, null, "OMITTED", "Dodam  story reply", "VISIBLE");
+        // 검색용 예시에서도 이전 발화가 완료된 뒤 다음 발화를 접수한다.
+        assertThat(jdbc.queryForObject("""
+                SELECT second_turn.created_at > first_turn.completed_at
+                FROM conversation_turns first_turn JOIN conversation_turns second_turn USING (conversation_id)
+                WHERE first_turn.conversation_id = ? AND first_turn.sequence = 1 AND second_turn.sequence = 2
+                """, Boolean.class, withTurns)).isTrue();
         UUID childTextOnly = conversation(owned.childId(), UUID.randomUUID(), date, 12, "ENDED", "PENDING");
         insertTurn(childTextOnly, 1, "Dodam  story from child", "VISIBLE", "How did you feel?", "VISIBLE");
         UUID replyTextOnly = conversation(owned.childId(), UUID.randomUUID(), date, 9, "ENDED", "PENDING");
@@ -192,6 +201,128 @@ class GuardianConversationListHttpTests {
                 .andExpect(jsonPath("$.data.items[3].conversationId").value(replyTextOnly.toString()))
                 .andExpect(jsonPath("$.data.items[4].conversationId").value(redactedTextOnly.toString()))
                 .andExpect(jsonPath("$.data.hasNext").value(false));
+    }
+
+    @Test
+    void searchesAcrossKstLeapDayWithoutLeakingAdjacentDates() throws Exception {
+        var owner = fixture(true);
+        var leap = LocalDate.of(2028, 2, 29);
+        var previous = readyConversation(owner.childId(), leap.minusDays(1), 23);
+        var morning = readyConversation(owner.childId(), leap, 8);
+        var late = conversation(owner.childId(), UUID.randomUUID(), leap, 23, "ENDED", "PENDING");
+        insertTurn(late, 1, "제목", "REDACTED", null, "OMITTED");
+        var next = readyConversation(owner.childId(), leap.plusDays(1), 8);
+        // 인접 날짜도 같은 단어에 일치한다. 날짜와 검색을 모두 적용한 뒤 페이지를 나눈다.
+        var day = leap.toString();
+        singleItem(list(owner).param("from", day).param("to", day).param("q", "제목").param("size", "1"),
+                late, true);
+        singleItem(list(owner).param("from", day).param("to", day).param("q", "제목").param("size", "1")
+                .param("page", "1"), morning, false);
+        singleItem(list(owner).param("to", "2028-02-28").param("q", "제목"), previous, false);
+        singleItem(list(owner).param("from", "2028-03-01").param("q", "제목"), next, false);
+    }
+
+    @Test
+    void includesLastMicrosecondOfFinalFourDigitYear() throws Exception {
+        var owner = fixture(true);
+        var last = LocalDate.of(9999, 12, 31);
+        var id = conversation(owner.childId(), UUID.randomUUID(), last, 23, "ENDED", "EMPTY");
+        jdbc.update("UPDATE conversations SET started_at=scheduled_end_at - interval '1 microsecond' WHERE id=?", id);
+        singleItem(list(owner).param("from", last.toString()).param("to", last.toString()), id, false);
+        mvc.perform(list(owner).param("to", "9999-12-30"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty());
+    }
+
+    @Test
+    void ordersManualAndMidnightEndsByServiceDate() throws Exception {
+        var owner = fixture(true);
+        var morning = manualRecord(owner.childId(), SERVICE_DATE, 9);
+        var midnight = conversation(owner.childId(), UUID.randomUUID(), SERVICE_DATE, 23, "ENDED", "EMPTY");
+        var tomorrow = manualRecord(owner.childId(), SERVICE_DATE.plusDays(1), 8);
+
+        // 자정에 요청되어 다음 날 끝난 대화도 시작일의 마지막 기록이다.
+        var day = SERVICE_DATE.toString();
+        var nextDay = SERVICE_DATE.plusDays(1).toString();
+        singleItem(list(owner).param("from", day).param("to", day).param("size", "1"), midnight, true)
+                .andExpect(jsonPath("$.data.items[0].endReason").value("MIDNIGHT"))
+                .andExpect(jsonPath("$.data.items[0].endedAt").value("2026-10-04T00:00:01+09:00"));
+        singleItem(list(owner).param("from", day).param("to", day).param("size", "1").param("page", "1"),
+                morning, false).andExpect(jsonPath("$.data.items[0].endReason").value("MANUAL"));
+        singleItem(list(owner).param("from", nextDay).param("to", nextDay), tomorrow, false);
+    }
+
+    private UUID manualRecord(UUID child, LocalDate day, int hour) {
+        var id = conversation(child, UUID.randomUUID(), day, hour, "ENDED", "EMPTY");
+        jdbc.update("""
+                UPDATE conversations SET end_reason='MANUAL', end_requested_at=started_at + interval '1 minute',
+                    ended_at=started_at + interval '1 minute' WHERE id=?
+                """, id);
+        return id;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ACTIVE", "CLOSING"})
+    void filtersKeywordBeforePagingWithoutDuplicates(String state) throws Exception {
+        var owner = fixture(true);
+        var child = owner.childId();
+        var topic = readyConversation(child, SERVICE_DATE, 9);
+        jdbc.update("UPDATE conversations SET topic='노을' WHERE id=?", topic);
+        var turns = conversation(child, UUID.randomUUID(), SERVICE_DATE, 10, "ENDED", "PENDING");
+        insertTurn(turns, 1, "노을 봤어", "REDACTED", null, "OMITTED");
+        insertTurn(turns, 2, null, "OMITTED", "노을 예쁘지", "VISIBLE");
+        readyConversation(child, SERVICE_DATE, 11);
+        var unfinished = conversation(child, UUID.randomUUID(), SERVICE_DATE, 12, state, "NOT_STARTED");
+        insertTurn(unfinished, 1, "노을", "VISIBLE", null, "OMITTED");
+        var foreign = readyConversation(fixture(true).childId(), SERVICE_DATE, 13);
+        jdbc.update("UPDATE conversations SET title='노을' WHERE id=?", foreign);
+
+        singleItem(list(owner).param("q", "노을").param("size", "1"), turns, true);
+        singleItem(list(owner).param("q", "노을").param("size", "1").param("page", "1"), topic, false);
+    }
+
+    @Test
+    void pagesTiedMatchesOncePerConversationAfterTwentyResults() throws Exception {
+        var owner = fixture(true);
+        // 같은 시각의 21개 대화마다 입력과 답변이 모두 일치해도 2쪽에는 가장 작은 ID만 남는다.
+        for (int i = 1; i <= 21; i++) {
+            var id = conversation(owner.childId(), new UUID(0, i), SERVICE_DATE, 9, "ENDED", "PENDING");
+            insertTurn(id, 1, "산책", "VISIBLE", null, "OMITTED");
+            insertTurn(id, 2, null, "OMITTED", "산책", "REDACTED");
+        }
+        mvc.perform(list(owner).param("q", "산책"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(20))
+                .andExpect(jsonPath("$.data.items[0].conversationId").value(new UUID(0, 21).toString()))
+                .andExpect(jsonPath("$.data.items[19].conversationId").value(new UUID(0, 2).toString()))
+                .andExpect(jsonPath("$.data.hasNext").value(true));
+        singleItem(list(owner).param("q", "산책").param("page", "1"), new UUID(0, 1), false);
+    }
+
+    @Test
+    void searchesLiteralKoreanAndEscapedTurnText() throws Exception {
+        var owner = fixture(true);
+        var input = conversation(owner.childId(), UUID.randomUUID(), SERVICE_DATE, 9, "ENDED", "PENDING");
+        var reply = conversation(owner.childId(), UUID.randomUUID(), SERVICE_DATE, 10, "ENDED", "PENDING");
+        insertTurn(input, 1, "별빛길 DoDam  walk abc!", "VISIBLE", null, "OMITTED");
+        insertTurn(reply, 1, null, "OMITTED", "달맞이 %_!", "REDACTED");
+
+        for (var query : List.of("별", "별빛", "별빛길", " dodam  WALK ")) {
+            singleItem(list(owner).queryParam("q", query), input, false);
+        }
+        for (var query : List.of("달", "달맞", "달맞이", "%_!")) {
+            singleItem(list(owner).queryParam("q", query), reply, false);
+        }
+        mvc.perform(list(owner).queryParam("q", "dodam walk"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isEmpty())
+                .andExpect(jsonPath("$.data.hasNext").value(false));
+    }
+
+    private ResultActions singleItem(MockHttpServletRequestBuilder request, UUID expected, boolean hasNext) throws Exception {
+        return mvc.perform(request).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items.length()").value(1))
+                .andExpect(jsonPath("$.data.items[0].conversationId").value(expected.toString()))
+                .andExpect(jsonPath("$.data.hasNext").value(hasNext))
+                .andExpect(jsonPath("$.data.q").doesNotHaveJsonPath());
     }
 
     @Test
@@ -250,10 +381,12 @@ class GuardianConversationListHttpTests {
                     sequence, status, child_text, child_text_visibility, reply_text, reply_text_visibility,
                     created_at, processing_deadline_at, completed_at)
                 SELECT ?, c.id, ?, repeat('a', 64), ?, 'SUCCEEDED', ?, ?, ?, ?,
-                    c.started_at, c.started_at + interval '1 minute', c.started_at + interval '30 seconds'
-                FROM conversations c WHERE c.id = ?
+                    accepted_at, accepted_at + interval '1 minute', accepted_at + interval '1 second'
+                FROM (
+                    SELECT id, started_at + ? * interval '2 seconds' AS accepted_at FROM conversations WHERE id = ?
+                ) c
                 """, UUID.randomUUID(), UUID.randomUUID(), sequence,
-                childText, childVisibility, replyText, replyVisibility, conversationId);
+                childText, childVisibility, replyText, replyVisibility, sequence, conversationId);
     }
 
 

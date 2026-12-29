@@ -10,11 +10,13 @@ import com.dodamdodam.backend.conversation.application.TurnAcceptanceService.Acc
 import com.dodamdodam.backend.conversation.application.TurnAcceptanceService.AcceptedTurn;
 import com.dodamdodam.backend.conversation.domain.TextVisibility;
 import com.dodamdodam.backend.conversation.domain.TurnStatus;
+import com.dodamdodam.backend.conversation.dto.ConversationView;
 import com.dodamdodam.backend.conversation.dto.StartConversationRequest;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationClosureRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnRepository;
+import com.dodamdodam.backend.conversation.infrastructure.GuardianConversationRepository;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -79,6 +81,7 @@ class TurnResultTests {
     private static final String FORBIDDEN = "[test] forbidden original";
     private final AllowedTextPolicy policy = new AllowedTextPolicy();
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private GuardianConversationRepository records;
     @Autowired private TurnAcceptanceService acceptance;
     @Autowired private TurnResultService results;
     @Autowired private ConversationService starts;
@@ -102,6 +105,49 @@ class TurnResultTests {
         jdbc.update("DELETE FROM accounts");
         // 시간 경계만 고정하며 저장·권한·잠금·종료·허용 정책은 실제 구현을 사용한다.
         now(CREATED_AT);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"FAILED,false,true", "SUCCEEDED,true,false", "SUCCEEDED,false,false"})
+    void onlyPermittedTerminalTextCanMatchGuardianSearch(TurnStatus status, boolean allowChild, boolean allowReply) {
+        var f = fixture();
+        requestEnd(f, CREATED_AT.plusSeconds(1));
+        now(CREATED_AT.plusSeconds(2));
+        // 차단한 원문은 저장·검색에서 모두 사라지고 허용된 쪽만 종료 기록에 남아야 한다.
+        var denied = policy.select(TextVisibility.VISIBLE, true, false, FORBIDDEN);
+        var child = allowChild ? visible("허용입력") : denied;
+        var reply = allowReply ? redacted("허용가공문") : denied;
+        var outcome = settle(f, status, child, reply);
+        assertThat(outcome.changed()).isTrue();
+        assertThat(outcome.closure().state().status()).isEqualTo("ENDED");
+        assertThat(turnRow(f)).containsEntry("child_text", allowChild ? "허용입력" : null)
+                .containsEntry("reply_text", allowReply ? "허용가공문" : null)
+                .containsEntry("child_text_visibility", allowChild ? "VISIBLE" : "OMITTED")
+                .containsEntry("reply_text_visibility", allowReply ? "REDACTED" : "OMITTED");
+
+        var account = f.session().accountId();
+        assertThat(records.listEnded(account, f.childId(), null, null, FORBIDDEN, 0L, 21)).isEmpty();
+        assertThat(records.listEnded(account, f.childId(), null, null, null, 0L, 21)).singleElement()
+                .satisfies(record -> {
+                    assertThat(record.conversationId()).isEqualTo(f.conversationId());
+                    assertThat(record.summaryStatus().name()).isEqualTo(allowChild || allowReply ? "PENDING" : "EMPTY");
+                });
+        var matches = records.listEnded(account, f.childId(), null, null, "허용", 0L, 21);
+        if (allowChild || allowReply) {
+            assertThat(matches).extracting(ConversationView::conversationId).containsExactly(f.conversationId());
+        }
+        else {
+            assertThat(matches).isEmpty();
+        }
+        assertThat(records.listEndedTurns(account, f.childId(), f.conversationId(), 0, 101)).singleElement()
+                .satisfies(turn -> {
+                    assertThat(turn.turnId()).isEqualTo(f.accepted().turn().turnId());
+                    assertThat(turn.status()).isEqualTo(status);
+                    assertThat(turn.childText()).isEqualTo(allowChild ? "허용입력" : null);
+                    assertThat(turn.replyText()).isEqualTo(allowReply ? "허용가공문" : null);
+                    assertThat(turn.childTextVisibility()).isEqualTo(allowChild ? TextVisibility.VISIBLE : TextVisibility.OMITTED);
+                    assertThat(turn.replyTextVisibility()).isEqualTo(allowReply ? TextVisibility.REDACTED : TextVisibility.OMITTED);
+                });
     }
 
     @Test

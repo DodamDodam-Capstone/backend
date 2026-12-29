@@ -135,7 +135,7 @@ DB 기본 업무 읽기: `accounts, session_security, children, conversations`; 
     "child": {
       "childId": "22222222-2222-4222-8222-222222222222",
       "name": "도담친구",
-      "characterId": "dodam",
+      "characterId": "dodam-girl",
       "nickname": "도담이"
     },
     "greeting": "도담이, 오늘도 반가워!",

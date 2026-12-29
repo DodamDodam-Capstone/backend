@@ -1,14 +1,17 @@
-# 아이 홈·대화 시작·종료 및 발화 저장 구현 계약
+# 아이 홈·대화 시작·이어하기·종료·발화 저장과 보호자 기록 구현 계약
 
-SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 발화 저장 기능을 후속 API·AI·기록·worker 작업이 재사용하기 위한 인계서다.
-현재 구현·검증한 기능과 후속 작업의 책임을 함께 관리한다.
+SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 발화 저장, SCRUM-101의 이어하기, SCRUM-102의 종료와 SCRUM-108의 보호자 기록 조회를 후속 API·AI·기록·worker 작업이 재사용하기 위한 인계서다.
+현재 구현·검증한 기능과 후속 작업의 책임을 함께 관리하며, SCRUM-217 개인화 문서 저장 계약은 §15를 따른다.
 
 ## 1. 기준과 구현 지도
 
-- 코드 기준: `feature/SCRUM-85-child-home`, HEAD `1fb0129` 및 이번 문서 변경 작업 트리.
-- 최신 확인일: 2026-11-20 KST. SCRUM-85 구현·최종 검증과 완료 조건 대응은 §12를 따른다.
-- 계약 원본: [홈·대화 API §7.1·§7.2·§8](p0/api/06-conversations.md), [음성·비동기 API](p0/api/07-voice.md), [대화 JSON 스키마](p0/api/schemas/conversations.md), [공개 읽기 모델 JSON 스키마](p0/api/schemas/records.md), [공통 API](p0/api/01-common.md), [ERD §5·§8·§12.2](p0/Integrated_ERD_Design.md), [확정 결정](p0/Decision_Record.md).
-- 이 문서는 구현 사용법과 검증 범위를 기록한다. 통합 API/ERD v3.1이나 미확정 정책을 변경하지 않는다.
+- SCRUM-108의 보호자 기록은 [기록 API §6.15~6.16](p0/api/05-records.md)을 따른다. §14에서 SQL 변경 전후와 연동 조건을 확인한다.
+
+- SCRUM-102의 종료 API와 응답 보호는 `0e9cc49` 기준이다. 요청과 FE 연동 절차는 §5를 따른다.
+- SCRUM-101은 `feature/SCRUM-101-conversation-resume`의 운영 코드 `1541afd`를 기준으로 검증했다. 2026-12-20 KST 검증 범위는 §13에 기록했다.
+- SCRUM-85의 `feature/SCRUM-85-child-home` 기준 커밋은 `1fb0129`다. 2026-11-20 KST 당시 구현·최종 검증 기록은 §12에 보존한다.
+- 계약 원본: [홈·대화 API §7.1·§7.2·§7.7·§8](p0/api/06-conversations.md), [음성·비동기 API](p0/api/07-voice.md), [대화 JSON 스키마](p0/api/schemas/conversations.md), [공개 읽기 모델 JSON 스키마](p0/api/schemas/records.md), [공통 API](p0/api/01-common.md), [ERD §5·§8·§12.2](p0/Integrated_ERD_Design.md), [확정 결정](p0/Decision_Record.md).
+- 공개 통합 API/OpenAPI v3.1을 유지하며 내부 저장 구조는 ERD를 따른다. 미확정 정책은 각 기준 문서의 상태를 따른다.
 - SCRUM-86 당시 기준은 HEAD `10e0053a70f1f6bb3e1628dc56373c92da3ba131`·2026-11-11이며 §8에 당시 검증을 보존한다.
 - SCRUM-88 내부 발화 접수는 §9, 결과 저장·조건부 만료는 §10, PostgreSQL 검증 근거는 §11을 따른다.
 - SCRUM-88 당시 코드 기준은 HEAD `46851097a4a25b044c3431089d77c86560af0b00`·2026-11-17이며 §11의 검증 기록을 보존한다.
@@ -18,20 +21,27 @@ SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 
 | [ChildHomeController](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeController.java) | Home GET·인증/UUID/소유권·200 data envelope·성공 표식 |
 | [ChildHomeService](../src/main/java/com/dodamdodam/backend/home/application/ChildHomeService.java) | `getHome`의 잠금·조건부 정리·현재 시간/상태/연결 재검사 |
 | [ChildHome](../src/main/java/com/dodamdodam/backend/home/dto/ChildHome.java) | 공개 7필드·nickname 인사·KST 등록일 포함 계산·availability·고정 메뉴 |
-| [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | 성공 본문 보류·별도 Tx의 최신 Home 교체·공통 인증 오류 연결 |
-| [ConversationController](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationController.java) | 시작 요청·공통 접근 검증·HTTP 상태/Location·응답 보호 표식 |
+| [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Home GET·HEAD 응답 재검사·별도 Tx의 최신 Home 조회·공통 인증 오류 연결 |
+| [ConversationController](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationController.java) | 시작·이어하기·종료 요청, 공통 접근 검증과 응답 보호 표식 |
+| [ConversationResumeService](../src/main/java/com/dodamdodam/backend/conversation/application/ConversationResumeService.java) | `resume`으로 당일 ACTIVE를 복원하고 `verifyResumeResponse`로 전송 직전 연결과 권한을 재검사 |
+| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | 이어하기·종료 본문 0바이트 검사, 전송 직전 권한 확인과 종료 응답 교체 |
+| [ConversationEndService](../src/main/java/com/dodamdodam/backend/conversation/application/ConversationEndService.java) | `end`로 종료를 요청하고 `currentReceipt`로 응답 직전 상태와 권한을 확인 |
+| [EndConversationResult](../src/main/java/com/dodamdodam/backend/conversation/dto/EndConversationResult.java) | 종료 대기와 완료 시 공개할 필드 |
+| [ResumeConversationResult](../src/main/java/com/dodamdodam/backend/conversation/dto/ResumeConversationResult.java) | 전체 공개 발화와 같은 목록에서 추출한 `processingTurnId` |
 | [ConversationService](../src/main/java/com/dodamdodam/backend/conversation/application/ConversationService.java) | `create`, `verifyStartResponse`, 생성·멱등성·최종 업무 상태 검사 |
-| [ConversationRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationRepository.java) | DB 시각·시작 키/미종료 조회·부분 UNIQUE 대응·대화/link 저장 |
+| [ConversationRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationRepository.java) | DB 시각·시작 키/미종료 조회·부분 UNIQUE 대응·대화/link 저장·`ensureResumeLink` |
 | [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | 실제 전송 전 재검사·실패한 성공 응답 제거 |
 | [ConversationClosureCoordinator](../src/main/java/com/dodamdodam/backend/conversation/application/ConversationClosureCoordinator.java) | 재사용 가능한 최초 종료 경계·drain·ENDED 확정 |
 | [ConversationClosureRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationClosureRepository.java) | 조건부 timeout/종료 갱신·요약 입력 판정·복구 links |
 | [TurnAcceptanceService](../src/main/java/com/dodamdodam/backend/conversation/application/TurnAcceptanceService.java) | `accept`의 발화 접수·멱등성·순번 저장, 커밋 후 `Acceptance.newlyAccepted`·`completionPermit` 반환 |
-| [ConversationTurnRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationTurnRepository.java) | `findRequestForUpdate`, `findForUpdate`, `hasProcessingForUpdate`, `nextSequence`, `insertProcessing`, `completeProcessing`, `lockAcceptedContext` |
+| [ConversationTurnRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/ConversationTurnRepository.java) | `findRequestForUpdate`, `findForUpdate`, `hasProcessingForUpdate`, `nextSequence`, `insertProcessing`, `completeProcessing`, `lockAcceptedContext`, `listResumeTurns` |
 | [TurnResultService](../src/main/java/com/dodamdodam/backend/conversation/application/TurnResultService.java) | `succeed`, `fail`, `expireOverdue`의 조건부 결과/ACTIVE 만료·공통 종료 정리 연결 |
 | [AllowedTextPolicy](../src/main/java/com/dodamdodam/backend/conversation/application/AllowedTextPolicy.java) | `select`로 필드별 허용 여부를 판정하고 외부에서 생성할 수 없는 AllowedText 반환 |
+| [GuardianConversationRepository](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/GuardianConversationRepository.java) | 보호자 ENDED 목록·검색의 KST 범위와 대화별 발화 조회, 소유권·상세와 순번 커서 |
 | [ConversationView](../src/main/java/com/dodamdodam/backend/conversation/dto/ConversationView.java), [TurnView](../src/main/java/com/dodamdodam/backend/conversation/dto/TurnView.java) | 공개 읽기 모델 11/10필드·명시 NULL·KST 초 정밀도. 요청 키/해시/기한/세션을 TurnView에서 제외 |
 | [TurnProcessingProperties](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/TurnProcessingProperties.java) | 기본값 없는 `processingTimeout` 설정과 양수·마이크로초 정밀도 검증 |
 | [V6 migration](../src/main/resources/db/migration/V6__create_conversation_tables.sql) | 공통 3개 테이블의 전체 v3.1 스키마 |
+| [ChildRepository](../src/main/java/com/dodamdodam/backend/child/infrastructure/ChildRepository.java), [ChildPersonalizationDocument](../src/main/java/com/dodamdodam/backend/child/dto/ChildPersonalizationDocument.java), [V10 migration](../src/main/resources/db/migration/V10__add_personalization_document.sql) | §15 내부 개인화 문서 조회·NULL 구분·원자적 조건부 교체 |
 
 [SCRUM-88](https://dodamdodam.atlassian.net/browse/SCRUM-88)의 2026-11-12 책임 분리 댓글에 따라,
 V6 전체 테이블·FK/UNIQUE/CHECK/부분 UNIQUE와 공통 시작·종료 조정은 SCRUM-86의 선행 구현이다.
@@ -86,7 +96,7 @@ DB 시각은 같은 순간을 KST `+09:00`, 초 정밀도로 변환해 공개하
 | KST 00:00 이상 08:00 미만 | 403 SERVICE_HOURS_CLOSED. start의 키·상태·link 판정보다 우선 |
 
 당일 ENDED 및 이전 요약 PENDING은 새 키의 시작을 막지 않는다. 화면 이탈·새로고침은 대화를 종료하거나 새로 생성하지 않는다.
-현재 문맥이 이미 연결된 ACTIVE의 재전송만 복구하며, 새 로그인에서의 명시적 resume은 SCRUM-101의 책임이다.
+현재 문맥이 이미 연결된 ACTIVE의 재전송만 복구하며, 새 로그인은 §13의 명시적 이어하기로 현재 문맥을 연결한다.
 
 201에만 `Location: /api/v1/children/{childId}/conversations/{conversationId}`를 추가한다.
 200과 오류에는 Location을 추가하지 않는다. Location이나 ACTIVE 충돌 ID는 세션 연결·기록 조회 권한을 부여하지 않는다.
@@ -119,7 +129,7 @@ Flyway의 기존 V1~V5 이력을 유지하고 V6를 적용한다. V6의 직접 F
 [V2의 session_security](../src/main/resources/db/migration/V2__create_accounts_and_session_security.sql)와
 [V4의 children](../src/main/resources/db/migration/V4__create_children.sql)이다. 두 선행 테이블은 V2의 accounts를 참조한다.
 세 테이블의 DDL·인덱스를 통합 ERD §12.2와 주석/공백을 제외해 비교했으며 모두 일치했다.
-전체 컬럼/SQL은 V6와 ERD를 기준으로 하며 적용된 migration을 수정하지 않는다.
+대화 세 테이블의 전체 컬럼/SQL은 V6와 ERD를 기준으로 하며 적용된 migration을 수정하지 않는다. children의 전체 구조는 V4·V10과 [ERD §3.3](p0/Integrated_ERD_Design.md#33-children), 개인화 문서의 사용 계약은 §15를 따른다.
 
 | 테이블 | 현재 제공하는 키·제약 | 구현 책임 |
 | --- | --- | --- |
@@ -128,8 +138,9 @@ Flyway의 기존 V1~V5 이력을 유지하고 V6를 적용한다. V6의 직접 F
 | conversation_session_links, 4컬럼 | `(session_security_id, conversation_id)` 복합 PK, session_security/conversations FK 모두 RESTRICT. conversation_id 조회 인덱스. 다중 적격 문맥 허용 | SCRUM-86: 시작 link·종료 복구기한. SCRUM-101: 명시 resume 연결. SCRUM-103: 기존 연결의 현재 복구 권한 판정 |
 
 `session_security_id`는 `AuthenticatedSession.securityContextId`다. JSESSIONID나 Spring Session의 native ID를 넣지 않는다.
-bound_at은 최초 연결 시각이며 start 재전송으로 변경하지 않는다. 현재 start는 INSERT만 수행하고 resume UPSERT는 미구현이다.
-후속 resume도 최초 bound_at을 보존하고 CLOSING/ENDED에 새 link를 만들지 않아야 한다.
+start는 최초 연결을 INSERT한다. resume은 계정·보안 문맥·자녀·대화 잠금 후 기존 연결을 확인한다.
+연결이 없을 때만 `ensureResumeLink`가 `ON CONFLICT (session_security_id, conversation_id) DO NOTHING`으로 추가한다.
+두 경로 모두 기존 `bound_at`과 `end_recovery_until`을 덮어쓰지 않는다. CLOSING과 ENDED에는 새 연결을 만들지 않는다.
 
 | CHECK·서비스 제약 | 현재 구현 |
 | --- | --- |
@@ -181,7 +192,7 @@ Spring Session 저장·쿠키 갱신·외부 AI/파일 작업은 업무 DB Tx와
 | --- | --- |
 | accountId/childId/conversationId | 신뢰된 내부 ID. 소유 아이와 대상 대화를 확인하며 잘못된 조합은 404 |
 | OBSERVE | 예정 자정 전 ACTIVE는 유지. 자정에 도달한 ACTIVE 또는 기존 CLOSING을 정리 |
-| REQUEST_END | 자정 전 최초 종료를 MANUAL로 접수. 자정 이상이면 MIDNIGHT. 호출 가능한 내부 기능이며 수동 HTTP API는 아직 없음 |
+| REQUEST_END | 자정 전 최초 종료를 MANUAL로 접수. 자정 이상이면 MIDNIGHT. 인증된 종료 서비스가 기존 연결을 확인한 뒤 호출 |
 | ClosureResult.state | conversationId/status/scheduledEndAt/endRequestedAt/endReason/endedAt/summaryStatus의 내부 상태 |
 | ClosureResult.endedNow | 최초 ENDED 전이 수행 여부. 외부 Tx 커밋 완료나 요약 AI 실행을 뜻하지 않음 |
 
@@ -231,26 +242,32 @@ FE 고정 첫 인사는 turn/발화 수/요약 입력으로 저장하지 않는�
 경계 equality·이후 연결·타인 계정·폐기·만료·버전 불일치는 제외한다. 적격 연결은 여러 개이며 승자 1개로 제한하지 않는다.
 기존 nonnull 기한과 ENDED 재호출은 갱신하지 않는다. 문맥 만료 시각에 맞춰 저장 기한을 새로 계산하거나 연장하지 않는다.
 
-저장된 복구기한만으로 현재 접근 권한이 생기는 것은 아니다. SCRUM-103은 현재 framework 로그인·소유권·문맥·기존 link를 재검사하고
-`now < end_recovery_until`만 허용해야 한다. equality부터 403, 무효 로그인은 401이다.
-미래 공개 응답은 CLOSING 202의 conversationId/status 두 필드와 Retry-After≥1,
-ENDED 200의 conversationId/status/endedAt/summaryStatus 네 필드만이다. 내부 ClosureState 전체나 발화·음성·요약 본문을 반환하지 않는다.
-이 HTTP 접근 판정·receipt는 현재 미구현이다.
+### SCRUM-102 종료 API와 FE 연동
+
+1. [SCRUM-141](https://dodamdodam.atlassian.net/browse/SCRUM-141)에서 마치기를 확정하면 즉시 대화 내용과 재생 UI를 숨기고 녹음·재생을 중지한다. 일반 화면 이탈에는 종료 요청을 보내지 않는다.
+2. 로그인 쿠키와 CSRF 쿠키·헤더를 포함해 `POST /api/v1/children/{childId}/conversations/{conversationId}/end`를 본문 0바이트로 보낸다. PIN과 시작 키는 필요 없다. 소유권과 최초 경계 전 기존 연결을 확인하며 새 연결은 만들지 않는다.
+3. `202`의 `data`에는 `conversationId`, `status=CLOSING`만 있다. `Retry-After: 1`에 따라 1초 후 같은 요청을 반복한다. 발화 접수와 이어하기는 차단된다.
+4. `200`의 `data`는 `conversationId`, `status=ENDED`, `endedAt`, `summaryStatus`만 포함한다. 재시도를 멈춘다. 요약이 PENDING이어도 이용 시간 안에 새 키로 같은 날 대화를 시작할 수 있다. 이전 요청 결과는 새 대화에 적용하지 않는다.
+5. 이용 시간 밖에도 적격 연결은 종료를 확인할 수 있다. Home만으로 종료를 추정하지 않는다. 무효 로그인은 401, 유효 로그인에서 연결 부적격 또는 복구 기한 도달은 403이다. ENDED 확인은 `now < end_recovery_until`일 때만 허용한다.
+
+필터는 성공 응답 전송 직전 별도 트랜잭션에서 권한과 상태를 재조회한다. 그 사이 발화가 완료되면 202를 200으로 바꾸며 거부 시 성공 본문과 갱신 쿠키를 제거한다. 최초 종료 커밋은 유지된다. 발화·음성·요약 본문은 반환하지 않는다.
+
+`ConversationEndServiceTests`는 PostgreSQL 잠금 경합과 복수 로그인, `ConversationEndContractTests`는 자정·기한 동률·뒤늦은 결과·재시작 및 실제 HTTP 전송 지연을 검증한다. 실제 FE 화면, 음성 파일 처리, AI 공급자 연동은 이 검증에 포함되지 않는다.
 
 ## 6. 후속 Task별 구현 책임
 
 | Task | 현재 재사용할 것 | 후속 구현·인수 대상 |
 | --- | --- | --- |
 | [SCRUM-85](https://dodamdodam.atlassian.net/browse/SCRUM-85) | §12 Home GET·현재 availability·접근 가능한 당일 ACTIVE ID·전송 전 재검사 | FE 홈 실제 연동. Home은 resume/end/receipt·주기 worker·AI 실행을 대신하지 않음 |
-| [SCRUM-87](https://dodamdodam.atlassian.net/browse/SCRUM-87) | §9 accept·최초 커밋의 AcceptedTurn·§10 succeed/fail·AllowedTextPolicy.select | multipart·음성 형식/크기/길이 검사·HTTP 인증/CSRF 연결·최소 아이 문맥·실제 STT/LLM/TTS 호출. 신규 커밋 실행자만 잠금 밖 1회 호출 시도, 필드별 허용 신호 매핑·음성 자산/삭제 연동 |
+| [SCRUM-87](https://dodamdodam.atlassian.net/browse/SCRUM-87) | §9 accept·최초 커밋의 AcceptedTurn·§10 succeed/fail·AllowedTextPolicy.select·§15 findPersonalizationDocument | multipart·음성 형식/크기/길이 검사·HTTP 인증/CSRF 연결·최소 아이 문맥·실제 STT/LLM/TTS 호출·§15의 최신 개인화 문서 요청 연동. 신규 커밋 실행자만 잠금 밖 1회 호출 시도, 필드별 허용 신호 매핑·음성 자산/삭제 연동 |
 | [SCRUM-88](https://dodamdodam.atlassian.net/browse/SCRUM-88) | 기존 V6·공개 모델·허용 정책·접수/결과/ACTIVE 만료 및 §11 경합 시험 구현·검증 완료 | 아래 후속 API·실제 AI·검색·운영 worker 연결을 해당 Task에 인계. 공통 스키마 중복 생성·중복 작업량 산정 금지 |
 | [SCRUM-89](https://dodamdodam.atlassian.net/browse/SCRUM-89) | 기존 상태 재사용·IDEMPOTENCY_CONFLICT·TURN_IN_PROGRESS·newlyAccepted/completionPermit | 동일 키 재전송의 PROCESSING 202·terminal 200·충돌 409 매핑 및 응답 유실 처리. 기존 키에도 현재 접근/응답 직전 검사, 내부 반환값 전체 직렬화·AI 재실행 금지 |
-| [SCRUM-101](https://dodamdodam.atlassian.net/browse/SCRUM-101) | ACTIVE/당일/이용시간·현재 보안 문맥·links PK·공개 TurnView | 명시 resume·PROCESSING을 포함한 전체 허용 turns의 sequence ASC 복원·현재 문맥 연결. 최초 bound_at 보존, CLOSING/ENDED 새 연결 차단 |
-| [SCRUM-102](https://dodamdodam.atlassian.net/browse/SCRUM-102) | reconcile/REQUEST_END·최초 경계·원래 deadline drain·원자적 ENDED·발화/종료 경합 시험 | 0바이트 /end·인증/CSRF·적격 기존 연결·202→200 receipt·응답/음성 삭제 연동. 동일 상위 잠금 순서 유지 |
-| [SCRUM-103](https://dodamdodam.atlassian.net/browse/SCRUM-103) | 기존 적격 links의 고정 end_recovery_until·endedAt | 종료 확인 권한·600초 equality·내용 없는 receipt·응답 유실 복구·현재 로그인 무효화 우선·기한 불변 테스트 |
+| [SCRUM-101](https://dodamdodam.atlassian.net/browse/SCRUM-101) | §13 이어하기 API·현재 문맥 연결·전체 발화 복원·응답 직전 재검사 | SCRUM-137과 재로그인·새로고침·기존 처리 중 발화 추적·이전 대화 응답 무시를 브라우저에서 확인 |
+| [SCRUM-102](https://dodamdodam.atlassian.net/browse/SCRUM-102) | §5 종료 POST·202→200·최초 경계와 발화 기한 보존·전송 직전 검사 | SCRUM-141 화면 연동 및 SCRUM-105 음성 자산 삭제 연동 |
+| [SCRUM-103](https://dodamdodam.atlassian.net/browse/SCRUM-103) | 동일 종료 POST와 고정된 600초 복구 기한 | 응답 유실·비밀번호 변경·복수 기기·장시간 재시도 시나리오 인수 |
 | [SCRUM-106](https://dodamdodam.atlassian.net/browse/SCRUM-106) | 저장된 발화 ID/요청 키·PROCESSING/SUCCEEDED/FAILED·공개 TurnView | ID/요청 키 GET·현재 소유권/연결/시간/ACTIVE/응답 직전 검사·HTTP 응답 조립. 기존 FOR UPDATE 조회는 접수/결과 업무용이며 읽기 API가 아님. GET 404만으로 미접수 확정·새 키/AI 재실행 금지 |
-| [SCRUM-107](https://dodamdodam.atlassian.net/browse/SCRUM-107) | hasSummaryInput·허용 FAILED 입력·최초 ENDED의 PENDING/EMPTY·ClosureResult.endedNow | 허용 입력 조회·실제 요약 1회 시도·조건부 READY/FAILED·요약 기한 정리. Home/start/응답 재검사/결과/만료의 모든 ENDED 경유점 연결, AI 호칭은 nickname |
-| [SCRUM-108](https://dodamdodam.atlassian.net/browse/SCRUM-108) | ConversationView/TurnView·독립 visibility·성공/실패 순차 샘플·같은 날 다중 ENDED | 보호자 로그인/소유권/PIN·ENDED 목록/상세/검색·안정 정렬·100턴 페이지·허용 텍스트 검색 인덱스. ACTIVE/CLOSING 우회 노출·금지 원문 색인 차단 검증 |
+| [SCRUM-107](https://dodamdodam.atlassian.net/browse/SCRUM-107) | hasSummaryInput·허용 FAILED 입력·최초 ENDED의 PENDING/EMPTY·ClosureResult.endedNow·§15 조회/조건부 교체 | 허용 입력 조회·실제 요약 1회 시도·조건부 READY/FAILED·요약 기한 정리·§15의 요약 검증과 문서 조건부 교체 연결. Home/start/응답 재검사/결과/만료의 모든 ENDED 경유점 연결, AI 호칭은 nickname |
+| [SCRUM-108](https://dodamdodam.atlassian.net/browse/SCRUM-108) | §14 보호자 기록 GET·부분 검색·페이지별 권한·공개 필드·기존 인덱스 활용 | Part 1과 추가 인덱스 보류 근거 검토, FE SCRUM-149·150·151 실제 연동 |
 | [SCRUM-110](https://dodamdodam.atlassian.net/browse/SCRUM-110) | §10 expireOverdue·공통 종료 조정기·원래 deadline·terminal 불변 | 신뢰된 DB 후보 탐색·주기 sweep·재시작 catch-up·운영 worker. crash 후 AI 재시도 금지 |
 
 API별 전송·인증·응답 보호를 직접 확인해야 한다. start의 전용 guard/응답 필터가 후속 경로에 자동 적용되는 것은 아니다.
@@ -265,9 +282,13 @@ D13/D14의 실제 AI wire·허용 신호·음성 수치/기한 및 D17의 운영
 | SCRUM-85 Home 구현·검증 | 최소 프로필·KST 날짜/시간·availability·현재 연결 ID·고정 메뉴·조건부 정리·성공 본문 재검사. 코드와 최종 실행 결과·미검증 범위는 §12 |
 | SCRUM-86 공통 기반 구현 완료 | V6 공통 3개 스키마, 시작 입력/접근/시간/멱등성/동시성/원자성, 415, 시작 응답 직전 보호, 공통 종료 조정·PENDING/EMPTY·복구기한 |
 | SCRUM-88 내부 저장 구현·검증 완료 | §9 원본 해시/멱등 접수/순번/PROCESSING/최초 커밋 문맥, §10 조건부 SUCCEEDED/FAILED·ACTIVE timeout·허용 텍스트·terminal 불변·종료 정리 연결·§11 PostgreSQL 제약/경합 시험 |
-| 후속 API·worker 미구현 | multipart 음성 HTTP·실제 AI 연동·재전송 HTTP 매핑·발화 상태 GET·resume·/end·receipt·보호자 읽기/검색·timer/catch-up/sweep·요약 실행/timeout·음성 자산 삭제 |
+| SCRUM-101 이어하기 구현·검증 | §13 당일 ACTIVE 복원, 복수 로그인, 결과 저장·종료 경합, 실제 HTTP 응답 보호 |
+| SCRUM-102 종료 구현·검증 | §5 기존 연결 종료·처리 중 발화 대기·내용 없는 종료 확인·실제 HTTP 응답 보호 |
+| SCRUM-217 저장 기반 구현·검증 | §15 V10·내부 문서 조회·원자적 조건부 교체·PostgreSQL 검증. AI 요청·요약 결과 연결은 SCRUM-87·107에 남음 |
+| SCRUM-108 보호자 기록 구현·검증 | 로그인·소유권·PIN과 전송 전 재검사, ENDED 목록·상세·허용문 검색, KST 날짜·순번 커서, §14 성능 비교 |
+| 후속 API·worker 미구현 | multipart 음성 HTTP·실제 AI 연동·재전송 HTTP 매핑·발화 상태 GET·timer/catch-up/sweep·요약 실행/timeout·음성 자산 삭제 |
 | Part 2 413 | 명세에는 REQUEST_TOO_LARGE가 있으나 JSON/음성 크기 정책 미확정으로 현재 크기 검사는 없음. 승인된 수치·범위 확정 후 별도 연결, Part 1 16 KiB를 복사하지 않음 |
-| 공통 429 | 현재 `GlobalApiRateLimitFilter`가 Home·시작을 포함한 API/OAuth에 API_IP 300회/60초 예산을 별도 Tx로 예약. 초과 시 429 RATE_LIMITED·Retry-After. Home의 실제 HTTP 검증은 §12, 필터 순서는 개발환경 §10.6 |
+| 공통 429 | 현재 `GlobalApiRateLimitFilter`가 Home·시작·이어하기·종료를 포함한 API/OAuth에 API_IP 300회/60초 예산을 별도 Tx로 예약. 초과 시 429 RATE_LIMITED·Retry-After. Home의 실제 HTTP 검증은 §12, 필터 순서는 개발환경 §10.6 |
 | 실제 아이 등록·AI·운영 | 기존 캐릭터 목록 연결, 실제 AI 자료·운영 timeout/OAuth/HTTPS 등은 별도 기존 범위. 합성 fixture 테스트가 신규 사용자부터 전체 운영 흐름의 인수를 대신하지 않음 |
 
 Part 2 크기 제한과 후속 API·worker는 여전히 미구현이며 전역 429는 현재 공통 구현을 재사용한다.
@@ -477,8 +498,8 @@ HEAD `4685109` 기준 2026-11-17 KST 검증 결과는 다음과 같다. 각 실�
 공개 샘플은 [성공](../src/test/resources/com/dodamdodam/backend/conversation/dto/turn-succeeded.json)과
 [실패](../src/test/resources/com/dodamdodam/backend/conversation/dto/turn-failed.json)다.
 각각 sequence 1의 14:09:00~02, sequence 2의 14:09:20~24(KST)로 처리 시간이 겹치지 않는다.
-실제 검색 API/인덱스·요약 AI 소비는 미구현이다. 현재 DB·로그·오류·공개 DTO의 금지 원문 배제 및 허용 요약 입력 판정을 검증했으며,
-실제 검색·요약 소비 경로의 인수 검증은 SCRUM-108·107에 남긴다.
+SCRUM-88 당시 실제 검색 API/인덱스·요약 AI 소비는 미구현이었다. 당시 DB·로그·오류·공개 DTO의 금지 원문 배제 및 허용 요약 입력 판정을 검증했다.
+현재 보호자 기록 조회·허용문 검색은 SCRUM-108에서 구현·검증했으며 §14를 따른다. 실제 요약 AI 소비는 SCRUM-107, FE 기록·검색 화면 연동은 SCRUM-149·150·151의 인수 범위다.
 
 합성 문맥 정리는 실제 서버 재시작 시험이 아니며 실제 AI wire·음성 파일·브라우저·운영 worker 실행을 검증했다고 확대하지 않는다.
 v2 운영 DB 이관도 수행하지 않는다. 이 저장소는 V4부터 nickname 필수이고 V6가 대화 테이블을 처음 생성하며,
@@ -565,12 +586,26 @@ DB 무쓰기라는 뜻은 아니다. 테이블·migration·새 SQL·인증/대�
 ### 응답 직전 재검사
 
 `ChildHomeController`는 최초 조회 성공 후 검증된 문맥·childId를 request 표식으로 남긴다.
-`ChildHomeResponseFilter`는 Security order+2에 한 번 등록하고 Home GET의 본문을 캐싱한다.
-성공 표식이 있는 200만 현재 인증을 다시 검증하고, 최초 조회와 별도 Tx로 `getHome`을 호출한다.
-최신 Home을 다시 직렬화하여 본문과 Content-Length를 함께 교체한다. 자정·CLOSING·ENDED·연결 소실은
-최신 상태의 200이며 인증 무효/확인 장애는 이전 성공 본문·갱신 쿠키를 제거한 뒤 기존 401/503으로 처리한다.
-오류 응답이나 다른 API를 다시 조회하지 않는다. 등록 순서·공통 헤더·캐시와 writer/flush 처리의 상세는
+`ChildHomeResponseFilter`는 Security order+2에 한 번 등록하고 정확한 Home 경로의 GET·HEAD 응답을 캐싱한다.
+성공 표식이 있는 200에서 요청 세션의 인증을 최초 문맥과 대조하고, JDBC 저장 세션을 확인한 뒤
+최초 조회와 별도 Tx로 `getHome`을 호출해 자녀 접근 권한과 최신 홈 상태를 재검사한다.
+GET은 최신 JSON과 `Content-Length`를 전달하며, HEAD의 성공·오류 응답은 본문 0바이트로 전송한다.
+HEAD의 `Content-Length`는 응답 표현의 바이트 길이를 나타낸다. 자녀 삭제는 기존 404로 처리한다.
+인증 무효·확인 장애는 이전 성공 본문·길이·갱신 쿠키를 제거한 뒤 공통 처리기의 401·503으로 처리한다.
+등록 순서·공통 헤더·캐시와 writer/flush 처리의 상세는
 [개발환경 §10.6](DEVELOPMENT_SETUP.md#106-필터-실행-순서와-변경-기준)을 따른다.
+
+#### SCRUM-202 회귀 검증
+
+커밋 `3000705`에서 Home HEAD를 재검사 대상으로 추가했다. 후속 검증은 같은 `ResponseGate`로 최초 조회가
+커밋된 뒤 변경 순서를 제어했다. 실제 HTTP에서 정상 HEAD 200, 자녀 삭제 후 HEAD 404, JDBC 세션 삭제 후
+HEAD 401의 본문이 모두 0바이트였다. 같은 자녀 삭제 경합의 GET은 기존 `RESOURCE_NOT_FOUND` JSON을 반환했다.
+필터 단위 테스트는 HEAD 500 전환에서 오류 표현의 길이와 공통 헤더·다른 쿠키가 남고, 이전 성공 본문·`Location`·
+세션 갱신 쿠키가 제거되는 것을 확인했다.
+
+`./gradlew test --tests "com.dodamdodam.backend.home.*"`는 기존 GET 최신 JSON·세션 무효화·상태 및 시간 경계와
+필터 등록 순서·경로 격리를 포함해 308개를 통과했다. PostgreSQL Testcontainers를 사용한
+`./gradlew clean check --offline --no-daemon`은 2,259개를 통과했다. 두 실행 모두 실패·건너뜀은 0개였다.
 
 ### FE 연동과 후속 Task 경계
 
@@ -657,3 +692,413 @@ AI wire/STT/LLM/TTS/요약 호출·음성 파일 삭제·프로세스 재시작/
 D13/D14의 실제 AI·음성 수치와 D17의 운영값은 기존 미확정 상태다.
 P0 검증기의 과거 원문 해시·v2 직접 비교는 원본 부재로 미실행이며 현재 게시 산출물 검증과 구분한다.
 로컬 검증 완료만으로 후속 Task나 원격 CI·팀원 승인·PR 병합까지 완료했다고 판단하지 않는다.
+
+## 13. SCRUM-101 당일 ACTIVE 대화 이어하기
+
+### 요청과 응답
+
+`POST /api/v1/children/{childId}/conversations/{conversationId}/resume`에는 유효한 로그인과 CSRF 쿠키·헤더를 보낸다.
+본문은 0바이트다. Content-Type, PIN, 시작 키는 필요 없다. 길이 미상 요청도 실제 입력이 있으면 400 `VALIDATION_FAILED`가 된다.
+
+서버는 아이 소유권과 대화 소속, KST 08시 이상 자정 미만, 당일 ACTIVE 상태를 확인한다.
+성공하면 200 응답의 `data`에 `conversationId`, `status`, `startedAt`, `turns`, `processingTurnId`, `serviceDate`, `scheduledEndAt`을 반환한다.
+`turns`는 공개 가능한 전체 발화를 sequence 오름차순으로 담는다. 처리 중 발화가 없으면 `processingTurnId`는 null이다.
+조회 뒤 결과 저장이 끝나더라도 이미 만든 응답의 목록과 처리 중 ID는 같은 조회 시점에 일치한다.
+
+재개 커밋 후 별도 트랜잭션에서 로그인·저장 세션·소유권·시간·상태·연결을 다시 확인할 때까지 성공 본문을 보류한다.
+이때 연결이 사라지면 재생성하지 않고 403 `CHILD_SESSION_REQUIRED`를 반환한다.
+타인 또는 소속 불일치는 404, 이용 시간 밖은 403, 이용 시간 중 CLOSING과 ENDED는 409다.
+재개로 이미 종료된 대화의 복구 기한을 얻을 수 없다. 수동 종료 HTTP는 SCRUM-102, 종료 확인·복구는 SCRUM-103의 범위다.
+
+### 백엔드 검증
+
+```bash
+./gradlew test --no-daemon --rerun-tasks --tests '*ConversationResume*Tests' \
+  --tests '*ConversationCreationContractTests' --tests '*ConversationClosureCoordinatorTests'
+./gradlew clean check --no-daemon --rerun-tasks
+```
+
+PostgreSQL과 합성 데이터로 위 첫 명령의 176건을 확인했다. 이어하기 API 40건, 서비스 19건, 응답 필터 12건,
+저장소 2건, 기존 생성 70건, 종료 조정 33건이 통과했다. 시간 경계는 저장소의 시각 반환값을 고정하고 실제 DB 잠금을 사용했다.
+
+- 동일 로그인 두 요청과 서로 다른 로그인 요청을 동시에 보내 최초 연결 시각과 문맥별 한 행을 확인했다.
+- 101개 발화를 복원하면서 마지막 발화가 성공·실패로 바뀌는 경우를 확인했다. 이전 응답과 재조회 모두 순서와 처리 중 ID가 일치했다.
+- 종료 조정기가 선점한 잠금에서 대기하다 CLOSING·ENDED 또는 자정을 만난 요청은 연결을 추가하지 않았다.
+  같은 날 새 키로 다시 시작했을 때는 새 ID와 빈 목록을 받았다.
+- 실제 HTTP에서 60 KiB 합성 발화의 정상 전달을 확인했다. 응답 지연 중 문맥 폐기, 저장 세션 삭제, 아이 소유권 변경,
+  연결 삭제, 종료, 자정, 저장소 장애를 각각 적용했을 때 성공 본문과 갱신 쿠키 없이 오류 JSON 하나만 전달됐다.
+
+### [FE SCRUM-137](https://dodamdodam.atlassian.net/browse/SCRUM-137) 연동 시 확인할 항목
+
+다음 화면 동작은 실제 브라우저에서 아직 검증하지 않았다.
+
+1. 시작 응답이 유실되면 같은 키로 재전송한다. 미연결 로그인에서 403을 받으면 알고 있는 ID 또는 새 시작 키의
+   409 `ACTIVE_CONVERSATION_EXISTS`에 담긴 `error.activeConversationId`로 이어하기를 요청한다. 403에는 ID가 없다.
+2. 일반 화면 이탈 시 종료를 요청하지 않는다. 새로고침·재로그인 후 이어하기 결과로 전체 목록을 교체한다.
+   처리 중 ID가 있으면 해당 발화를 추적하고 같은 음성을 다시 올리지 않는다.
+3. 새 대화 화면에 이전 대화의 응답이 늦게 도착하면 응답의 `conversationId`와 현재 선택 ID를 비교해 다르면 무시한다.
+   로그아웃·인증 만료 시에는 기존 대화 상태를 지우고 후속 녹음·조회·재생을 중단한다.
+
+## 14. SCRUM-108 보호자 기록 조회 성능 측정
+
+2026-12-21 KST, [SCRUM-108](https://dodamdodam.atlassian.net/browse/SCRUM-108) STEP 3.
+STEP 3의 운영 코드 기준은 `0123fb6`이며, 당시 측정 도구는 `6a72206`이다. **최종안은 기존 인덱스와 발화 EXISTS를 유지하고 날짜 범위만 변경한다.**
+아래 STEP 3·4는 당시 측정 기록이다. 최종 결정은 이 절의 ‘PR #114 리뷰 재검증과 최종 결정’을 따른다.
+키워드 길이와 일치 빈도에 따라 GIN의 효과가 반대로 나타났다. 이 단계에서는 운영 SQL과 Flyway 이행을 변경하지 않았다.
+
+### 재현 조건
+
+[GuardianConversationQueryPlanTests](../src/test/java/com/dodamdodam/backend/conversation/infrastructure/GuardianConversationQueryPlanTests.java)는 별도 Testcontainers DB에서 Flyway 적용 후
+[실제 기록 저장소](../src/main/java/com/dodamdodam/backend/conversation/infrastructure/GuardianConversationRepository.java)를 실행한다.
+기본 검사는 2계정 × 2일 × 2대화로 날짜, 순서, 추가 행, 중복, 특수문자, 소유권을 검증한다.
+대량 비교는 아래 두 번째 명령으로 실행한다. 이전 Gradle 테스트 결과가 재사용되지 않도록 재실행 옵션을 유지한다.
+
+```bash
+./gradlew test --tests '*GuardianConversationQueryPlanTests' --rerun-tasks
+SCRUM108_MEASURE=1 ./gradlew test --tests '*GuardianConversationQueryPlanTests' --no-daemon --rerun-tasks --info
+```
+
+- PostgreSQL 18.6 Alpine, `en_US.utf8`, shared buffers 128 MB, `pg_trgm` 1.6. 컨테이너에서만 확장을 설치했다.
+- 2026-01-01부터 180일, 계정 10개에 아이 각 1명. 하루 수동 종료 1건과 자정 종료 1건으로 3,600대화다.
+  대화별 순번에 따라 READY, PENDING, FAILED, EMPTY를 반복한다. EMPTY 900건을 제외한 2,700건에 각 40발화씩 총 108,000개다.
+  아이별 대화 360건과 발화 10,800개이며 입력은 고정된 합성 문구와 순번으로 생성했다.
+- 동일 연결과 데이터에서 `ANALYZE` 뒤 각 후보를 별도 트랜잭션으로 비교하고 롤백했다. 저장소의 SQL과 실제 JDBC 인수를
+  `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`에 사용했다. 두 SQL 실험은 각각 명시한 부분만 변경했다.
+  값별 계획을 보려고 `force_custom_plan`을 사용했다. 순차 스캔을 강제로 끄지 않았다.
+- 기준과 후보 5종에서 각 26개 조건을 실행했다. 각 조건에서 모든 후보의 반환 DTO와 순서가 기준과 일치했고 실행계획의 최상위 행 수도 확인했다.
+  목록은 화면 20개와 다음 페이지 확인용 1개까지 조회한다. 표의 행 수는 페이지에 반환된 저장소 행 수다.
+- 조건별 워밍업 2회 후 5회 측정했다. 실행 시간에는 DB의 EXPLAIN 측정 부하가 포함되며 계획 수립, 네트워크,
+  자바 매핑, 로그인과 PIN 검증은 제외했다. 일반 계획은 `GENERIC_PLAN`으로 구조만 확인했다.
+
+### 조회 결과와 인덱스 판단
+
+| 비교 대상 | 적용한 변경 |
+| --- | --- |
+| 기존 | V4·V6과 STEP 3 당시 저장소 SQL |
+| 날짜 | ENDED 부분 B-tree `(child_id, service_date, started_at DESC, id DESC)` |
+| 시간 | 기존 인덱스에서 KST 시작일 0시 이상, 종료일 다음 날 0시 미만으로 started_at 조건만 변경 |
+| 대화별 | 발화 EXISTS 안에 실험용 `OFFSET 0`을 넣어 대화별 상관 조회 유지 |
+| 발화 GIN | child_text, reply_text에 각각 해당 가시성이 VISIBLE 또는 REDACTED일 때만 trigram GIN 적용 |
+| 전체 GIN | 발화 GIN에 ENDED·READY의 title, topic, summary용 부분 GIN 세 개를 추가 |
+
+각 칸은 **실행 시간 중앙값(ms) / 해당 실행의 shared hit 블록 수**다. 156개 중앙 실행 모두 shared read와 임시 쓰기가 0이었다.
+hit는 반복 접근을 포함한다. 반복 실험에서도 희귀어 개선과 한두 글자 무결과 지연이 재현됐다. 표에는 마지막 실험을 기록했다.
+
+| 조건 | 행 | 기존 | 날짜 | 시간 | 대화별 | 발화 GIN | 전체 GIN |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A 목록 첫 페이지 | 21 | 0.026 / 9 | 0.019 / 9 | 0.028 / 9 | 0.018 / 9 | 0.019 / 9 | 0.017 / 9 |
+| A 목록 OFFSET 320 | 21 | 0.153 / 88 | 0.129 / 88 | 0.168 / 88 | 0.124 / 88 | 0.116 / 88 | 0.116 / 88 |
+| B 첫날 | 2 | 0.054 / 88 | 0.021 / 4 | 0.017 / 4 | 0.045 / 88 | 0.044 / 88 | 0.041 / 88 |
+| B 첫 7일 | 14 | 0.057 / 88 | 0.023 / 7 | 0.022 / 7 | 0.046 / 88 | 0.044 / 88 | 0.044 / 88 |
+| B 전체 180일 | 21 | 0.024 / 9 | 0.022 / 9 | 0.025 / 9 | 0.019 / 9 | 0.019 / 9 | 0.020 / 9 |
+| B 최근 7일 하한 | 14 | 0.056 / 88 | 0.022 / 7 | 0.023 / 7 | 0.044 / 88 | 0.044 / 88 | 0.043 / 88 |
+| B 첫 7일 상한 | 14 | 0.051 / 88 | 0.025 / 7 | 0.021 / 7 | 0.044 / 88 | 0.045 / 88 | 0.044 / 88 |
+| C 제목 단독 2자 | 21 | 20.657 / 3877 | 20.666 / 3877 | 20.391 / 3877 | 0.940 / 831 | 57.138 / 4511 | 58.035 / 4511 |
+| C 주제 단독 4자 | 21 | 21.549 / 3877 | 21.503 / 3877 | 21.735 / 3877 | 1.004 / 831 | 0.045 / 29 | 0.044 / 29 |
+| C 요약 단독 3자 | 21 | 20.610 / 3877 | 21.262 / 3877 | 20.739 / 3877 | 0.966 / 831 | 0.045 / 27 | 0.047 / 27 |
+| D 자녀 1자 다빈도 | 21 | 0.055 / 116 | 0.060 / 116 | 0.056 / 116 | 0.057 / 116 | 0.059 / 116 | 0.058 / 116 |
+| D 자녀 2자 다빈도 | 21 | 0.056 / 116 | 0.060 / 116 | 0.059 / 116 | 0.059 / 116 | 0.058 / 116 | 0.057 / 116 |
+| C 자녀 3자 다빈도 | 21 | 0.057 / 116 | 0.060 / 116 | 0.064 / 116 | 0.057 / 116 | 0.058 / 116 | 0.057 / 116 |
+| C 답변 3자 다빈도 | 21 | 0.061 / 116 | 0.066 / 116 | 0.070 / 116 | 0.063 / 116 | 0.061 / 116 | 0.064 / 116 |
+| C 중복 일치 | 21 | 0.052 / 88 | 0.049 / 88 | 0.049 / 88 | 0.050 / 88 | 0.047 / 88 | 0.047 / 88 |
+| D 희귀어 4자 | 1 | 21.198 / 3943 | 20.766 / 3943 | 20.610 / 3943 | 6.366 / 5139 | 0.108 / 96 | 0.104 / 96 |
+| D 1자 무결과 | 0 | 20.583 / 3942 | 20.187 / 3942 | 20.358 / 3942 | 6.146 / 5150 | 57.901 / 4576 | 58.853 / 4576 |
+| D 2자 무결과 | 0 | 20.681 / 3942 | 20.442 / 3942 | 20.516 / 3942 | 6.212 / 5150 | 58.108 / 4576 | 58.854 / 4576 |
+| D 3자 무결과 | 0 | 21.021 / 3942 | 21.029 / 3942 | 21.366 / 3942 | 6.063 / 5150 | 0.094 / 92 | 0.094 / 92 |
+| D 특수문자 그대로 | 1 | 20.221 / 3943 | 20.902 / 3943 | 21.076 / 3943 | 6.004 / 5139 | 58.027 / 4577 | 58.744 / 4577 |
+| E 다른 아이만 일치 | 0 | 20.629 / 3942 | 21.292 / 3942 | 20.768 / 3942 | 6.162 / 5150 | 0.231 / 362 | 0.279 / 362 |
+| E 첫 7일과 희귀어 | 1 | 0.277 / 281 | 0.270 / 204 | 0.251 / 199 | 0.270 / 281 | 0.054 / 96 | 0.064 / 96 |
+| E 중복 일치 OFFSET 20 | 21 | 0.070 / 171 | 0.080 / 171 | 0.073 / 171 | 0.074 / 171 | 0.074 / 171 | 0.088 / 171 |
+| E 중복 일치 OFFSET 240 | 21 | 0.380 / 1078 | 0.452 / 1078 | 0.379 / 1078 | 0.370 / 1078 | 0.371 / 1078 | 0.444 / 1078 |
+| 상세 메타데이터 | 1 | 0.009 / 4 | 0.010 / 4 | 0.010 / 4 | 0.010 / 4 | 0.010 / 4 | 0.012 / 4 |
+| 상세 20번 이후 | 20 | 0.030 / 14 | 0.032 / 14 | 0.027 / 14 | 0.026 / 14 | 0.029 / 14 | 0.034 / 14 |
+
+대표 조건의 5회 최솟값~최댓값(ms)은 다음과 같다. 나머지 범위는 실행 결과의 `MEASURE read`에서 확인한다.
+
+| 조건 | 기존 | 날짜 | 시간 | 대화별 | 발화 GIN | 전체 GIN |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| B 첫날 | 0.049~0.055 | 0.019~0.026 | 0.017~0.020 | 0.045~0.052 | 0.041~0.051 | 0.041~0.051 |
+| D 희귀어 4자 | 20.633~22.648 | 20.567~20.973 | 20.478~20.699 | 6.315~6.958 | 0.105~0.110 | 0.102~0.115 |
+| D 2자 무결과 | 20.347~21.014 | 20.129~21.343 | 20.261~21.008 | 5.998~6.281 | 57.756~58.579 | 58.371~59.021 |
+| D 3자 무결과 | 20.552~21.636 | 20.451~22.064 | 20.985~21.623 | 6.031~6.135 | 0.092~0.097 | 0.092~0.103 |
+| D 특수문자 그대로 | 20.054~20.387 | 20.598~21.599 | 20.325~22.710 | 5.973~6.162 | 57.880~58.157 | 58.142~61.994 |
+
+- **소유권·기본 정렬·상세** — 아이 10행에서 플래너는 순차 스캔을 선택했다. 기존 PK와 계정 UNIQUE를 유지한다.
+  첫 페이지에는 `ix_conversations_child_started`, 발화 커서에는 `uq_turn_sequence`가 사용됐다. 같은 키의 중복 색인은 보류한다.
+- **날짜** — 첫날 조회는 아이의 360행 중 358행을 버렸다. 날짜 B-tree와 기존 인덱스를 활용한 시간 조건 모두 88→4 hit였다.
+  첫 7일도 88→7이었다. 현재 정렬 비용과 하루·7일 조회에서 0.04ms 미만인 절감폭을 고려해 신규 색인은 보류한다.
+  시간 조건은 최대 날짜, 다음 날 경계, 잘못된 입력에 대한 계약을 별도 검증한 뒤 채택 여부를 판단한다.
+- **검색** — 기본 3자 무결과의 병렬 순차 스캔은 실행 3회에 걸쳐 회당 평균 36,000행을 걸렀다. 대화별 조회는
+  `uq_turn_sequence`로 360개 대화에 평균 30행씩 접근했다. 21.021→6.063ms로 줄었지만 hit는 3,942→5,150으로 늘었다.
+  캐시가 차갑거나 한 아이의 기록이 길면 비용이 달라질 수 있다. `OFFSET 0`은 PostgreSQL 실행계획 비교용이므로 그대로 배포하지 않는다.
+- **GIN** — 4자 희귀어는 발화 GIN 두 개의 BitmapOr로 21.198→0.108ms였다. 반면 2자 무결과에서는 두 인덱스가
+  각각 86,400개와 97,200개의 후보를 반환해 20.681→58.108ms로 늘었다. 특수문자에서도 같은 현상이 나타났다.
+  자주 등장하는 1~2자는 앞쪽에서 페이지를 채워 기존 순번 인덱스로도 빨랐다. 글자 수만으로 효율을 예측할 수 없다.
+  메타데이터 GIN 세 개는 측정한 계획에서 선택되지 않았다. 현재 OR/EXISTS 쿼리에는 READY 제약이 명시돼 있지 않다.
+- **일반 계획** — 목록의 일반 계획은 기존 구성에서 Gather와 순차 스캔, 대화별 구성에서 순번 인덱스,
+  GIN 구성에서 발화 인덱스 두 개의 BitmapOr를 포함했다. 일반 계획의 실제 실행 시간과 기본 자동 전환 비율은 측정하지 않았다.
+
+### 쓰기 비용과 적용 조건
+
+조회 측정 후 별도의 아이 500명에게 ACTIVE 대화 한 건씩을 추가했다. 후보마다 VACUUM ANALYZE 후 같은 500건의
+PROCESSING 접수와 SUCCEEDED 완료를 교대로 7회 실행하고 첫 두 회를 제외했다. 단위는 500건 일괄 실행의 중앙값과 범위(ms)다.
+추가 용량은 읽기 데이터에서 후보 인덱스의 `pg_relation_size` 합계다.
+
+| 구성 | 추가 KiB | 접수 INSERT | 완료 UPDATE |
+| --- | ---: | ---: | ---: |
+| 기존 | 0 | 9.169 (8.332~10.456) | 8.311 (7.920~8.494) |
+| 날짜 | 256 | 10.939 (9.912~12.989) | 9.934 (9.141~12.799) |
+| 발화 GIN | 5104 | 10.698 (9.981~13.075) | 12.844 (12.357~13.264) |
+| 전체 GIN | 5232 | 11.195 (10.580~13.460) | 13.229 (12.939~13.610) |
+
+발화 GIN의 완료 UPDATE 중앙값은 기존보다 약 55% 높았다. 발화 접수는 양쪽 모두 OMITTED이고 날짜 인덱스는 대화 테이블에만 있다.
+후보 순서와 실행 편차가 있으므로 모든 차이를 색인 유지 비용으로 해석하지 않는다. 실제 동시 쓰기·커밋·장기 GIN 정리 비용은 별도다.
+
+**STEP 3 당시 판단** — 당시 수치로는 새 이행을 보류한다. 우선 대화별 검색의 기본 계획 및 실제 분포를 추가 검증하고
+날짜·소유권·허용문별 대체 근거를 Part 1과 합의한다. 장문 희귀 검색의 비중이 높고 지연 목표를 넘으면 발화 GIN 두 개를 재검토한다.
+미종료 대화의 허용문도 색인되는 점, 운영 확장 권한과 짧은 검색어의 퇴행을 먼저 검토한다. 검색어 길이 제한이나 원문 저장은 추가하지 않는다.
+
+### STEP 4 당시 적용 결과 (34f20d0)
+
+2026-12-21 KST에 기존 B-tree와 순번 UNIQUE를 유지하고 `GuardianConversationRepository.listEnded`의 날짜와 발화 검색 조건을 함께 변경했다.
+신규 Flyway 이행, 확장 설치, 운영 인덱스 추가는 없다. 아래는 리뷰 전 비교이며 후속 재검증에서 SQL을 수정했다.
+
+- **날짜** — V6의 서비스 시간 제약을 전제로 `started_at`을 KST 시작일 0시 이상, 마지막 날 다음 날 0시 미만으로 제한한다.
+  경계에만 `AT TIME ZONE 'Asia/Seoul'`을 적용하고 생략값은 `COALESCE`로 무한대 경계로 치환한다.
+  기존 `ix_conversations_child_started(child_id, started_at DESC, id DESC)`로 첫날의 두 대화를 찾았다.
+- **검색** — 발화 `EXISTS` 안의 `OFFSET 0`으로 PostgreSQL 18.6에서 대화마다 `uq_turn_sequence(conversation_id, sequence)`를
+  사용하는 계획을 유도했다. 외부 페이지의 LIMIT/OFFSET과는 역할이 다르다. 소유 계정·아이·ENDED, 필드별 가시성, 리터럴 이스케이프와 정렬을 유지한다.
+  PostgreSQL 버전을 바꿀 때나 이 구문을 제거할 때도 아래 측정을 반복한다.
+- **스키마** — 카탈로그에서 children의 PK·계정 UNIQUE, 대화의 아이별 시작 시각과 ID 역순, 발화의 대화별 순번 UNIQUE에 대해
+  유효하고 준비된 전체 행 B-tree인지 확인했다. V4·V6과 기존 이행 파일은 변경하지 않았다.
+
+#### 기존 스키마에서 재현
+
+```bash
+SCRUM108_MEASURE=compare ./gradlew test --tests '*GuardianConversationQueryPlanTests' --no-daemon --rerun-tasks --info
+```
+
+`compare`는 확장과 후보 인덱스를 만들지 않는다. 기존 `SCRUM108_MEASURE=1`은 STEP 3의 격리된 후보 실험용이다.
+동일한 3,600대화·108,000발화에서 비교군만 `6a72206` 당시의 날짜 조건·바인딩·EXISTS로 복원했다. 당시 적용군은 `34f20d0`의 SQL이며 지금은 `pr` 비교군으로 보존한다.
+29개 조건의 반환 DTO 전체와 순서가 같았다. 페이지 크기 20에 다음 페이지 판별용 한 행을 더한 결과를 대조하고 실제 hasNext는 HTTP 검사로 확인했다.
+
+아래는 STEP 4의 재실행 결과다. PostgreSQL 18.6의 값별 계획에서 준비 2회 후 5회 실행 시간 중앙값(ms)과 그 실행의 shared hit를 비교했다.
+두 구성 모두 중앙 실행에서 shared read와 임시 쓰기는 0이었다. 단일 연결 합성 부하이며 API 전체 응답 시간이나 운영 목표치로 해석하지 않는다.
+
+| 조건 | 행 | 기존 ms | 적용 ms | 버퍼 접근 횟수 |
+| --- | ---: | ---: | ---: | ---: |
+| A 목록 첫 페이지 | 21 | 0.027 | 0.028 | 9 → 9 |
+| A 목록 OFFSET 320 | 21 | 0.163 | 0.230 | 88 → 88 |
+| B 첫날 | 2 | 0.063 | 0.025 | 88 → 4 |
+| B 첫 7일 | 14 | 0.058 | 0.038 | 88 → 7 |
+| B 전체 180일 | 21 | 0.029 | 0.027 | 9 → 9 |
+| B 최근 7일 하한 | 14 | 0.058 | 0.035 | 88 → 7 |
+| B 첫 7일 상한 | 14 | 0.065 | 0.025 | 88 → 7 |
+| C 제목 단독 2자 | 21 | 24.777 | 1.222 | 3877 → 831 |
+| C 주제 단독 4자 | 21 | 25.350 | 1.231 | 3877 → 831 |
+| C 요약 단독 3자 | 21 | 25.490 | 1.299 | 3877 → 831 |
+| D 자녀 1자 다빈도 | 21 | 0.067 | 0.075 | 116 → 116 |
+| D 자녀 2자 다빈도 | 21 | 0.064 | 0.072 | 116 → 116 |
+| C 자녀 3자 다빈도 | 21 | 0.076 | 0.076 | 116 → 116 |
+| C 답변 3자 다빈도 | 21 | 0.099 | 0.082 | 116 → 116 |
+| C 중복 일치 | 21 | 0.064 | 0.054 | 88 → 88 |
+| D 희귀어 4자 | 1 | 25.802 | 7.804 | 3943 → 5139 |
+| D 1자 무결과 | 0 | 21.858 | 8.154 | 3942 → 5150 |
+| D 2자 무결과 | 0 | 24.816 | 9.381 | 3942 → 5150 |
+| D 3자 무결과 | 0 | 24.798 | 9.275 | 3942 → 5150 |
+| D 특수문자 그대로 | 1 | 22.748 | 9.781 | 3943 → 5139 |
+| E 다른 아이만 일치 | 0 | 26.551 | 8.821 | 3942 → 5150 |
+| E 첫 7일과 희귀어 | 1 | 0.344 | 0.280 | 281 → 199 |
+| E 첫날과 다빈도어 | 2 | 0.076 | 0.038 | 93 → 9 |
+| E 기록 없는 날짜와 다빈도어 | 0 | 0.068 | 0.017 | 87 → 2 |
+| E 최대 종료일과 다빈도어 | 21 | 0.081 | 0.053 | 88 → 88 |
+| E 중복 일치 OFFSET 20 | 21 | 0.113 | 0.163 | 171 → 171 |
+| E 중복 일치 OFFSET 240 | 21 | 0.532 | 0.615 | 1078 → 1078 |
+| 상세 메타데이터 | 1 | 0.014 | 0.011 | 4 → 4 |
+| 상세 20번 이후 | 20 | 0.049 | 0.036 | 14 → 14 |
+
+- 3자 무결과에서 발화 테이블의 병렬 순차 스캔이 대화별 인덱스 조회로 바뀌었다.
+  실행계획의 행 수와 필터 탈락 행 수에 반복 횟수를 곱해 추정한 검사량은 108,000행에서 10,800행으로 줄었다.
+  다만 같은 버퍼를 반복 접근해 hit가 3,942에서 5,150으로 늘었다. 캐시가 차갑거나 특정 아이에게 발화가 집중될 때는 재측정한다.
+- 깊은 검색 페이지의 중앙값은 0.532→0.615ms였다. 앞선 독립 실행도 0.453→0.482ms로 늘었다. 해당 조건의 hit는 양쪽 모두 1,078이었다.
+  일치가 잦거나 OFFSET이 큰 경로의 성능까지 개선됐다고 가정하지 않는다.
+
+#### 일반 실행계획 재사용
+
+서버 준비문 사용을 켜고 `force_generic_plan`에서 각 조건의 워밍업 2회 뒤 5회 모두 일반 계획을 사용했는지
+`pg_prepared_statements`로 확인했다. 같은 반환값을 확인한 JDBC 호출 중앙값이며 전송과 객체 매핑을 포함하므로 위 EXPLAIN 수치와 구분한다.
+
+| 조건 | 기존 ms | 적용 ms |
+| --- | ---: | ---: |
+| A 목록 첫 페이지 | 0.481 | 0.258 |
+| B 첫날 | 0.346 | 0.294 |
+| C 중복 일치 | 21.471 | 0.337 |
+| D 희귀어 4자 | 31.659 | 8.616 |
+| D 3자 무결과 | 33.538 | 9.603 |
+| E 첫 7일과 희귀어 | 33.724 | 0.669 |
+| E 중복 일치 OFFSET 240 | 24.239 | 1.080 |
+
+일반 계획에서도 첫날과 검색 조건의 중앙값이 감소했다. 실제 연결 풀에서 PostgreSQL이 자동으로 일반 계획을 택하는 빈도는 측정하지 않았다.
+
+### PR #114 리뷰 재검증과 최종 결정
+
+[리뷰 6440302669](https://github.com/DodamDodam-Capstone/backend/pull/114#pullrequestreview-6440302669)의 집중 분포 회귀를 재현했다.
+**KST 날짜 경계만 `started_at`에 적용하고, 날짜 생략은 각 경계의 `?::date IS NULL OR …`로 처리한다.**
+발화는 기존 `EXISTS`로 돌렸다. 내부 `OFFSET 0`은 제거하고 목록의 `LIMIT size+1 OFFSET page*size`는 유지한다.
+API·스키마·인덱스·권한 검증과 허용 텍스트 범위는 바뀌지 않는다.
+
+#### 실험 방법
+
+- 위 `SCRUM108_MEASURE=compare` 명령은 Testcontainers에서 기존 스키마로 29가지 반환값과 순서, 일반 준비문,
+  집중 표본의 무결과 검색을 검증한다. 과거 대화별 후보의 10,800행 상한을 유지한다. 같은 DB에서 대화 2,880건의 소유 아이를
+  바꾼 90% 표본은 값별·일반 계획에서 최종안의 hit+read가 기존의 두 배를 넘는 회귀를 검사한다. 시간은 통과 기준이 아니다.
+- 아래 수치는 **별도의 격리 실험**이다. 네트워크를 끈 PostgreSQL 18.6 Alpine, V1~V9, `en_US.utf8`, 128 MiB,
+  `track_io_timing=on`, autovacuum off. 같은 seed에서 대화 삽입 시 n=1..10 중 앞 k개 그룹의 child_id만 첫 아이로 매핑했다.
+  k=1/3/5/9, 180일, 3,600대화, 108,000발화, EMPTY 25%, 발화 삽입 순서는 started_at·순번·child_id다.
+  같은 시각의 대화가 겹치는 합성 부하이며 실제 사용 빈도를 나타내지 않는다.
+- `ANALYZE`와 `CHECKPOINT` 후 조건별 결과와 순서를 대조했다. SQL마다 `PREPARE`하고 `force_custom_plan`,
+  `force_generic_plan`, `auto` 각각에서 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE`로 측정했다.
+  모드별로 준비문을 새로 만들고 결과 대조 후 첫 페이지·무결과·첫 주·희귀어·20·첫날을 한 번씩 더 실행했다.
+  `auto`의 실제 선택은 `pg_prepared_statements.generic_plans` 증분으로 확인했다.
+- 예열은 `pg_prewarm` 후 10회, 공유 버퍼만 비운 조건은 파일을 미리 읽고 매회 `pg_buffercache_evict_relation` 후 5회,
+  콜드는 매회 같은 퇴출 후 Linux `POSIX_FADV_DONTNEED`와 `mincore`로 상주 0을 확인하고 5회 측정했다.
+  대상은 실험 볼륨의 children·conversations·conversation_turns와 해당 인덱스 주 파일뿐이다.
+  OS 검사는 읽기 전용 볼륨에서 수행했다. 카탈로그·호스트·스토리지 캐시는 초기화하지 않았다.
+- `산책`은 OFFSET 0/20/240과 240×k(일치 270×k의 약 89%, k=1은 중복 제외), `희귀단어`·`무결과`·첫날·첫 7일+희귀어는 첫 페이지다.
+  조건 순서는 고정 시드 108로 섞고 SQL 시작 순서를 회차마다 순환했다. 표는 DB 실행 중앙값(ms), 시간 옆 괄호는 최솟값~최댓값이다.
+  HTTP·JDBC·계획 수립·캐시 준비 시간은 제외한다. I/O는 PostgreSQL의 shared read 시간이며 물리 디스크 지연과 동일시하지 않는다.
+
+#### 날짜와 발화 검색 분리
+
+1차 9,300회에서 서비스 날짜 기준 기존 SQL, 무한대 경계만 적용한 SQL, 내부 OFFSET만 적용한 SQL,
+둘을 합한 `34f20d0`, 무한대 경계와 `c.id IN (SELECT t.conversation_id …)` 조합을 비교했다.
+
+| 무결과 | 기존 | COALESCE만 | OFFSET만 | 34f20d0 | IN |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10% 값별 예열 | 27.688 | 27.741 | 8.479 | 8.073 | 52.411 |
+| 10% 값별 콜드 | 29.946 | 29.885 | 74.652 | 74.971 | 56.769 |
+| 30% 값별 예열 | 28.297 | 28.134 | 23.392 | 23.248 | 54.296 |
+| 30% 값별 콜드 | 31.238 | 30.450 | 99.487 | 99.194 | 59.158 |
+| 50% 값별 예열 | 27.512 | 27.698 | 36.233 | 35.948 | 53.384 |
+| 50% 값별 콜드 | 29.327 | 29.214 | 117.454 | 117.385 | 57.469 |
+| 90% 값별 예열 | 27.642 | 27.465 | 60.106 | 59.761 | 50.877 |
+| 90% 값별 콜드 | 30.449 | 30.425 | 164.373 | 163.775 | 57.123 |
+| 90% generic 콜드 | 33.523 | 166.621 | 168.531 | 166.191 | 64.118 |
+| 90% auto 콜드 | 29.738 | 167.906 | 163.589 | 167.805 | 57.794 |
+
+- 값별 계획에서 내부 OFFSET은 PostgreSQL이 전체 일치 발화를 한 번 읽어 해시로 재사용하는 선택을 막았다.
+  10% 콜드에서 병렬 순차 스캔 108,000행이 대화별 bitmap 조회 360회·10,800행으로 줄어도
+  hit/read는 6/3,936 → 1,122/4,028, 읽기 시간은 3.00 → 60.91ms였다. 발화가 여러 페이지에 흩어져 있기 때문이다.
+  90%는 3,240회·97,200행, 23/3,975 → 41,527/4,789, 3.89 → 94.53ms였다.
+  검사 행 수는 노드의 반환·필터 탈락·재검사 탈락 행에 loops를 곱한 추정치다. 인덱스 횟수는 발화 인덱스의 Index Searches다.
+- **OFFSET 제거만으로는 부족했다.** 90% 일반 계획의 대화 노드 예상 반환이 기존 104행에서 무한대 경계 적용 후 5행으로 줄었다.
+  날짜 미지정에도 범위 조건이 남아 발화 인덱스를 3,240회 조회했다. `IN`은 10% 예열 무결과에서도 발화 108,000행을
+  순차 스캔했다. 최종안은 날짜가 없을 때의 추정치를 복구하고 값별 계획에서 지정한 날짜에만 범위 스캔을 허용한다.
+
+#### 최종 후보 대조
+
+2차 5,580회는 같은 조건으로 기존·리뷰 당시·최종 SQL을 다시 비교했다. 아래는 별도 표시가 없으면 값별 계획이다.
+
+| 집중도·캐시·조건 | 기존 | 34f20d0 | 최종 |
+| --- | ---: | ---: | ---: |
+| 10% 예열 무결과 | 27.296 (27.04~28.83) | 8.334 (7.92~8.86) | 27.188 (27.07~27.63) |
+| 10% 공유 버퍼 퇴출 무결과 | 27.893 (27.29~29.48) | 39.537 (38.28~40.16) | 27.759 (26.97~33.25) |
+| 10% 콜드 무결과 | 28.367 (27.72~28.84) | 74.965 (69.51~78.64) | 28.191 (27.94~29.46) |
+| 90% 예열 무결과 | 28.343 (27.45~33.57) | 64.094 (62.67~71.98) | 28.221 (27.26~40.09) |
+| 90% 공유 버퍼 퇴출 무결과 | 28.042 (27.04~28.82) | 105.777 (105.17~107.96) | 28.011 (27.78~29.06) |
+| 90% 콜드 무결과 | 30.144 (29.80~30.58) | 165.586 (159.02~167.40) | 29.988 (29.68~30.37) |
+| 30% 콜드 무결과 | 29.809 (29.12~30.80) | 99.685 (96.96~99.80) | 30.683 (28.87~31.32) |
+| 50% 콜드 무결과 | 29.751 (29.37~35.42) | 117.349 (115.25~144.65) | 30.266 (29.05~41.20) |
+| 10% 예열 희귀어 | 27.474 | 8.248 | 27.213 |
+| 10% 콜드 희귀어 | 28.119 | 70.831 | 28.663 |
+| 90% 예열 희귀어 | 28.995 | 64.040 | 28.855 |
+| 90% 콜드 희귀어 | 30.475 | 166.987 | 30.099 |
+| 10% 콜드 첫날 | 0.619 | 0.206 | 0.216 |
+| 90% 콜드 첫날 | 0.539 | 0.236 | 0.222 |
+| 10% 콜드 첫 주 + 희귀어 | 5.434 | 3.059 | 2.966 |
+| 90% 콜드 첫 주 + 희귀어 | 40.514 | 7.218 | 27.663 |
+| 90% 콜드 산책 0 | 37.283 | 0.865 | 37.171 |
+| 90% 콜드 산책 20 | 36.707 | 1.129 | 37.616 |
+| 90% 콜드 산책 240 | 37.066 | 4.658 | 37.786 |
+| 30% 콜드 산책 720 | 37.990 | 16.999 | 38.131 |
+| 50% 콜드 산책 1200 | 38.951 | 20.915 | 40.361 |
+| 90% 콜드 산책 2160 | 41.265 (41.05~42.05) | 33.041 (32.55~33.33) | 41.656 (40.94~42.71) |
+| 90% generic 콜드 첫날 | 3.986 | 0.282 | 4.817 |
+| 90% generic 콜드 무결과 | 32.538 (31.85~33.26) | 170.706 (170.15~174.78) | 32.380 (31.81~34.67) |
+| 90% generic 콜드 산책 2160 | 27.247 | 57.647 | 27.253 |
+| 90% auto 콜드 첫날 | 0.591 | 0.257 | 0.226 |
+| 90% auto 콜드 무결과 | 30.775 (29.98~37.71) | 173.416 (169.41~229.67) | 30.312 (30.01~32.46) |
+| 90% auto 콜드 산책 2160 | 41.295 | 57.435 | 40.945 |
+
+- 90% 콜드 무결과에서 리뷰의 7.5배와 같은 방향으로 약 5.5배가 나왔다. 2차 값별 계획에서 최종안은 대화 3,240행,
+  발화 108,000행, 발화 인덱스 검색 0회, hit/read 23/3,975로 기존과 같았다. PR의 읽기 95.2ms는 최종 3.9ms로 줄었다.
+  10% 예열에서 1만여 발화만 읽던 장점과 90% 다빈도어에서 첫 일치 시 중단하던 장점은 포기한다.
+  분포·검색 빈도·캐시 적중률에 관한 운영 근거 없이 상관 조회를 고정하지 않는다.
+- 90% 콜드 2160에서 **값별 계획은 리뷰와 달리** PR이 더 빨랐다. 240에서 2160으로 갈 때 발화 인덱스 접근은
+  270→2,187회다. 2160에서 PR의 일반 계획은 bitmap으로 1,530블록을 읽고 값별 계획은 Index Scan으로 1,057블록을 읽었다.
+  `auto`에서 PR은 일반 계획, 최종은 값별 계획을 사용했다. 90% 콜드 2160의 방향이 계획마다 달라 단일 측정값을 일반화하지 않는다.
+- 최종안의 값별 첫날 조회는 10%에서 검사 대화 360→2행, read 88→4였다. 강제 일반 계획은 생략 가능 조건 때문에
+  날짜를 인덱스 범위에 넣지 못했다. 90% 예열 첫날은 기존 0.258, PR 0.050, 최종 0.929ms로 최종안이 느리다.
+  2차 `auto`에서 PR은 모든 분포에서 일반 계획, 최종은 모두 값별 계획이었다. 기존 SQL은 90%만 값별 계획이었다.
+  실제 연결 풀의 바인딩 순서와 계획 선택 빈도는 다를 수 있다.
+
+10% 예열 `산책` OFFSET 240은 SQL별 600회씩 별도로 순환했다. 5종 모두 대화 360행·발화 인덱스 270회·hit 1,078회였다.
+
+| 조건 | 기존 | COALESCE만 | OFFSET만 | 34f20d0 | 최종 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10% 예열 240 | 0.419 (0.37~0.98) | 0.420 (0.37~0.73) | 0.418 (0.37~0.80) | 0.423 (0.37~0.73) | 0.419 (0.37~0.72) |
+
+STEP 4의 +0.083ms를 일관된 회귀로 판단할 근거는 없었다. 페이지가 깊어지면 건너뛸 결과도 계산해야 한다.
+운영에서 분포별 검색 빈도, 일반 계획 비율, p95와 읽기량을 먼저 확인한다. 다빈도어와 날짜가 좁은 검색의 비용이 높다면
+질의 분리를 재검토한다. 상세와 달리 목록 커서는 page 계약 변경이 필요하고 희귀어 전체 검사 비용은 해결하지 않는다.
+신규 날짜 인덱스는 기존 키와 효과가 겹친다. 이번 `SCRUM108_MEASURE=1` 재실행에서도 발화 GIN은 희귀어에 유리했으나
+(21.877→0.117ms), 두 글자 무결과는 20.884→63.103ms였다. 완료 UPDATE 500건은 기존 12.279ms(10.639~17.440),
+발화 GIN 11.925ms(11.280~12.523)로 STEP 3의 55% 증가는 재현되지 않았다. 쓰기 비용은 동시 부하에서 다시 검증한다.
+짧은 검색어 회귀와 확장·저장 공간 비용을 근거로 pg_trgm은 보류한다.
+
+### Part 1과 FE 인계
+
+- [SCRUM-149](https://dodamdodam.atlassian.net/browse/SCRUM-149) 목록은 KST 시작일로 필터링하고 시작 시각·ID 내림차순으로 정렬한다.
+  같은 날 여러 대화가 가능하며 페이지는 0부터 시작한다. EMPTY도 포함하고 READY 외에는 title·topic·summary가 명시적 null이다.
+- [SCRUM-150](https://dodamdodam.atlassian.net/browse/SCRUM-150) 상세는 sequence 오름차순이다. 다음 페이지는 반환된 nextAfterSequence를 그대로 넘긴다.
+  마지막 페이지는 hasNext=false, nextAfterSequence=null이다. [성공](../src/test/resources/com/dodamdodam/backend/conversation/dto/turn-succeeded.json)·[실패](../src/test/resources/com/dodamdodam/backend/conversation/dto/turn-failed.json)·[비공개](../src/test/resources/com/dodamdodam/backend/conversation/dto/turn-omitted.json) 예시에서 OMITTED인 필드는 null로 유지한다.
+- [SCRUM-151](https://dodamdodam.atlassian.net/browse/SCRUM-151) 매 요청에서 로그인·소유권·PIN을 확인한다. 본문 전송 전 잠금이 만료되면
+  403 GUARDIAN_UNLOCK_REQUIRED가 반환되며 이전 성공 내용을 표시하지 않는다. 실제 브라우저 연동은 FE 검증으로 남는다.
+- Jira·PR 검토 시 Part 1과 기존 인덱스를 유지하는 근거를 확인한다. 소유권 키는 이미 존재하며 날짜 범위는 기존 인덱스를 활용할 수 있다.
+  짧은 검색어 퇴행과 저장 공간 비용을 고려해 GIN은 보류한다. 운영상 요구가 달라지면 검색 분포와 동시 쓰기부터 재측정한다.
+
+## 15. SCRUM-217 개인화 문서 저장 기반
+
+[SCRUM-217](https://dodamdodam.atlassian.net/browse/SCRUM-217) · [GitHub Issue #117](https://github.com/DodamDodam-Capstone/backend/issues/117).
+DB 구조는 [ERD §3.3](p0/Integrated_ERD_Design.md#33-children)을 따른다. 실제 AI 요청·요약 응답 검증·결과 반영은 SCRUM-87·107의 후속 구현 범위다.
+
+### 내부 조회와 조건부 교체 사용법
+
+[ChildRepository](../src/main/java/com/dodamdodam/backend/child/infrastructure/ChildRepository.java)는 아이 ID를 받는 내부 저장소다. 인증·소유권·업무 접근 검증은 호출자가 먼저 수행한다.
+문서는 별도 [ChildPersonalizationDocument](../src/main/java/com/dodamdodam/backend/child/dto/ChildPersonalizationDocument.java)로 다루며 공개 ChildView·Home·ChildContext에 포함하지 않는다. 공개 API·로그·예외 응답에 문서 원문을 노출하지 않는다.
+
+| 진입점 | 입력·결과 계약 |
+| --- | --- |
+| `findPersonalizationDocument(UUID childId)` | `Optional<ChildPersonalizationDocument>` 반환. 빈 Optional은 아이 미존재. 객체가 있고 `personalizationDocument()`가 null이면 아이는 존재하지만 문서 미생성. 문자열이면 조회 시점의 최신 전체 문서 |
+| `replacePersonalizationDocument(UUID childId, String expectedDocument, String newDocument)` | `expectedDocument`는 AI 요청에 실제로 보냈던 원래 값이며 null 가능. `newDocument`는 호출자가 검증한 전체 문서. 단일 UPDATE의 영향 행이 1이면 true, 0이면 false |
+
+비교와 교체는 `WHERE id = ? AND personalization_document IS NOT DISTINCT FROM ?` 조건의 단일 UPDATE로 수행하며 NULL끼리도 일치한다.
+true는 문장 실행 시 교체 성공을 뜻하고 호출자 트랜잭션의 최종 커밋을 보장하지 않는다. false는 아이 미존재 또는 현재 문서 불일치다. 저장 장애는 [ChildException](../src/main/java/com/dodamdodam/backend/child/exception/ChildException.java)으로 전달하며 충돌 false로 바꾸지 않는다.
+`newDocument=null`은 DB 접근 전에 고정 메시지의 NullPointerException으로 거부한다. 기존 문서를 삭제하지 않는다.
+문자열 정규화·자동 절단·허용 여부·형식·토큰 한도·요약 상태/기한 검증은 저장소가 수행하지 않으며 후속 호출자의 책임이다.
+
+### SCRUM-87·107 연결 책임과 갱신 정책
+
+- **SCRUM-87:** 매 실제 AI 발화 요청 문맥 구성 시 최신 문서를 조회한다. 미존재 아이는 정상적인 미생성으로 처리하지 않고 기존 접근 오류 계약을 따른다. 미생성 문서는 `personalizationDocument=null`로 명시하며 빈 문자열로 바꾸지 않는다. 기존 nickname·관심사·허용 이력과 함께 전달하고 발화 응답으로 문서를 갱신하지 않는다.
+- **SCRUM-107:** 요약 요청 직전에 읽은 원래 문서를 요청에 보내고 결과 비교용으로 보존한다. 결과 반영 직전에 최신 값을 다시 읽어 `expectedDocument`로 대체하지 않는다. 요청·대화 식별자, PENDING, 원래 deadline, title/topic/summary 저장·표시 허용 및 형식을 검증해 READY를 확정할 수 있을 때만 문서 갱신을 검토한다. 문서 상태 UPDATED, saveAllowed/reuseAllowed 모두 true, 전체 문자열의 형식·토큰 한도 통과 여부도 호출자가 검사한다.
+
+AI 호출 중에는 DB 트랜잭션·잠금을 유지하지 않는다. 응답 반영은 기존 상위 잠금 순서(계정·보안 문맥 → children → conversations → turn/link/audio)를 지키는 짧은 호출자 트랜잭션에서 수행하고 필요한 잠금 후 DB 현재시각으로 원래 기한을 다시 검사한다. 유효한 세션 요약 저장과 조건부 문서 교체를 같은 트랜잭션에 연결하는 작업은 SCRUM-107에 남아 있다. 저장소는 자체 트랜잭션 경계나 요약 저장을 새로 만들지 않는다.
+
+| 결과 | 세션 요약·문서 처리 책임 |
+| --- | --- |
+| 유효 요약 + 적격 UPDATED + 기존 문서 일치 | 요약 READY 저장과 전체 문서 교체를 함께 커밋 |
+| 유효 요약 + 기존 문서 불일치 | 요약 READY는 저장하고 문서 교체를 생략. 현재 최신 값 유지. 문서 충돌을 요약 FAILED로 처리하지 않음 |
+| 유효 요약 + UNCHANGED/문서 FAILED/문서 검증 실패 | 요약 READY는 저장하고 기존 문서 유지. 응답 text=null은 삭제 지시가 아님 |
+| 요약 실패·기한 만료·허용 입력 없음 | 기존 FAILED/EMPTY 계약에 따라 처리하고 문서 유지 |
+
+값 기반 비교만 제공하며 별도 버전·이력 추적은 없다. 충돌 결과의 자동 병합·재생성·AI 재호출·요약 작업 큐/순차 처리는 현재 범위에 포함하지 않는다.
