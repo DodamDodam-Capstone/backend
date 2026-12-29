@@ -784,30 +784,31 @@ Part 1·다른 Part 2 경로·400 이상 응답에는 적용하지 않습니다.
 DB 판정과 네트워크 전송을 하나의 원자적 작업으로 보장하는 기능은 아닙니다.
 현재 시작 API의 동기 MVC 응답에 적용하며, 후속 스트리밍/비동기 API는 별도 계약 검증이 필요합니다.
 
-**아이 Home GET의 응답 재검사**
+**아이 Home GET·HEAD의 응답 재검사**
 
 `ChildHomeResponseFilter`는 `@Component`와 `Ordered`로 서블릿에 한 번 등록하며,
 `SecurityFilterProperties`의 실제 order + 2를 사용합니다. 시작 필터와 이어하기·종료 필터는 모두 Security 직후 같은 순서에 등록되며 적용 경로가 겹치지 않습니다.
-두 필터 모두 Home GET을 건너뛰므로 Home 응답 필터만 이 경로의 본문을 보류합니다.
 
-1. 정확한 `GET /api/v1/children/{childId}/home`만 `ContentCachingResponseWrapper`로 감쌉니다.
-   Controller가 writer/output stream으로 쓰거나 `flushBuffer()`를 호출해도 본문은 캐시에 보류합니다.
+1. 정확한 `/api/v1/children/{childId}/home` 경로의 GET과 HEAD만 `ContentCachingResponseWrapper`로 감쌉니다.
+   Spring MVC는 두 요청을 같은 GET 매핑으로 처리하며, writer/output stream과 `flushBuffer()`를 거쳐도 본문은 캐시에 보류됩니다.
 2. Controller의 최초 조회 Tx가 끝나고 체인이 반환하면 성공 표식을 소비합니다.
    HTTP 200과 서버가 기록한 로그인 문맥·childId 표식이 모두 있을 때만 다시 조회합니다.
-3. `AuthenticatedSessionService`로 현재 인증과 최초 문맥의 일치를 확인하고,
-   `ChildHomeService.getHome`의 서비스 프록시를 호출합니다. 최초 조회와 분리된 쓰기 가능 Tx에서
-   소유권·현재 DB 시각·미종료 대화·기존 연결 및 필요한 조건부 정리를 다시 확인합니다.
+3. `AuthenticatedSessionService`로 요청 세션의 인증을 확인하고 최초 로그인 문맥과 대조합니다.
+   현재 세션 ID로 JDBC 저장 세션을 검증한 뒤 `ChildHomeService.getHome` 서비스 프록시를 호출합니다.
+   최초 조회와 분리된 쓰기 가능 Tx에서 소유권·현재 DB 시각·미종료 대화·기존 연결 및 필요한 조건부 정리를 다시 확인합니다.
 4. 새 `data` envelope를 UTF-8 JSON 바이트로 직렬화한 뒤 이전 캐시를 비우고 본문과
    `Content-Length`를 새 바이트 길이로 교체합니다. 자정 경과·CLOSING·ENDED·연결 소실은
-   최신 availability/activeConversationId를 가진 200으로 반환하며, 이후 `copyBodyToResponse()`로 전달합니다.
+   최신 availability/activeConversationId를 가진 200으로 반환합니다. GET은 `copyBodyToResponse()`로 본문을 전달합니다.
 
 인증 무효 또는 인증 저장소 장애는 보류한 성공 본문·길이·Location·JSESSIONID 갱신 쿠키를
 제거하고 기존 `AuthStateErrorFilter`의 401/503 처리로 넘깁니다. 소유권 소실은 기존 자녀
 오류 처리기의 404, 업무 DB·예상하지 못한 재조회 실패는 기존 대화 오류 처리기의 500 envelope를
 사용합니다. `X-Request-ID`·`no-store`·CORS와 다른 쿠키는 유지하고, 바깥 Spring Session 저장 및
 쿠키 최종 재검사도 유지합니다. 이미 만들어진 오류 응답과 다른 API는 Home 재조회 대상이 아닙니다.
+HEAD는 서블릿 처리 후 캐시의 성공·업무 오류 JSON을 복사하지 않습니다. `Content-Length`를 전달할 때는 최종 JSON 표현의
+바이트 길이 또는 서블릿이 기록한 길이를 사용하며 실제 본문은 0바이트입니다. 외곽 인증 오류도 Tomcat의 HEAD 처리에 따라 본문 없이 전송됩니다.
 표식은 재조회 전에 제거하고 서비스를 직접 호출하므로 재디스패치나 필터 재진입은 없습니다.
-GET에 CSRF 검사를 추가하지 않으며 기존 전역 429 계약도 그대로 적용합니다.
+GET과 HEAD에는 기존 CSRF 정책과 전역 429 계약을 적용합니다.
 
 Home 응답은 동기 MVC의 작은 JSON 전체를 캐싱하는 방식입니다. 스트리밍/비동기 전송으로 확대하거나
 DB 판정과 네트워크 전송이 원자적이라고 가정하지 않습니다. 최초 조회에서 커밋된 조건부 정리는
@@ -905,10 +906,15 @@ PIN 이메일·문맥/generation/현재 PIN 버전이 바뀌었으면 해당 발
 정상 201/200·입력 400·인증 401·CSRF 403·소유권 404를 확인합니다.
 `conversation.api.ConversationMediaTypeExceptionHandlerTests`는 필터 밖 MVC 예외의 415와 처리 범위를 확인합니다.
 `home.api.ChildHomeControllerTests`는 Home 필터의 단일 등록·Security 상대 순서와 기본 HTTP 계약을,
-`home.api.ChildHomeResponseFilterTests`는 writer/output stream/flushBuffer·길이 교체·오류/다른 경로 격리를 확인합니다.
+`home.api.ChildHomeResponseFilterTests`는 writer/output stream/flushBuffer, 오류 전환 시 본문·길이·쿠키 처리와 다른 경로 격리를 확인합니다.
 `home.api.ChildHomeContractTests`는 실제 PostgreSQL·Spring Session JDBC·HTTP에서 응답 준비 후 자정·종료·
 세션 무효화·연결 소실과 DB 잠금 경합·장애·429를 검증합니다. latch/ResponseGate로 순서를 고정하며
-운영 인증·SQL·트랜잭션·상태 전이는 실제 실행합니다. 일반 Home 경로의 업무 판정 시각은
+운영 인증·SQL·트랜잭션·상태 전이는 실제 실행합니다. SCRUM-202 검증은 최초 조회가 끝난 시점에 자녀 또는 JDBC 세션을
+삭제할 수 있도록 같은 ResponseGate를 사용합니다. HEAD는 기존 CORS 허용 메서드 범위에 포함되지 않아 `Origin` 없이 보냅니다.
+실제 HTTP 연결을 닫을 때까지 읽어 정상 HEAD 200, 자녀 삭제 HEAD 404, 세션 삭제 HEAD 401에서 헤더 뒤 본문이 0바이트인지 확인합니다.
+Home 테스트는 `./gradlew test --tests "com.dodamdodam.backend.home.*"`로 실행합니다.
+
+일반 Home 경로의 업무 판정 시각은
 `AuthenticatedSessionService.requireCurrentStoredSessionCheckedAt()`의 반환값이고, 대화 종료 조정기 경로는
 `ConversationRepository.currentTime()`의 반환값을 사용합니다. 경계 테스트의 `now(at)`는 인증 반환값에 사용하는
 `homeClock`과 저장소 `currentTime()` spy의 반환값을 같은 `at`으로 함께 설정합니다.
