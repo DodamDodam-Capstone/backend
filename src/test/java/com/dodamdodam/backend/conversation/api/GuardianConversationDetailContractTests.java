@@ -41,6 +41,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -314,6 +315,35 @@ class GuardianConversationDetailContractTests {
                     .containsEntry("replyText", null).containsEntry("replyTextVisibility", "OMITTED")
                     .containsEntry("errorCode", null);
         }
+    }
+
+    @Test
+    void lockDeniesListSearchAndDetail() throws Exception {
+        var owner = parent(true);
+        var id = endedRecord(owner.childId(), "READY");
+        var list = get("/api/v1/children/{childId}/conversations", owner.childId()).cookie(owner.cookie());
+        var search = get("/api/v1/children/{childId}/conversations", owner.childId())
+                .cookie(owner.cookie()).queryParam("q", "산책");
+        mvc.perform(list).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].conversationId").value(id.toString()));
+        mvc.perform(search).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].conversationId").value(id.toString()));
+        detail(owner, owner.childId(), id).andExpect(status().isOk());
+
+        var csrf = mvc.perform(get("/api/v1/auth/csrf").cookie(owner.cookie()))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        mvc.perform(post("/api/v1/guardian/lock").cookie(owner.cookie(), csrf.getCookie("XSRF-TOKEN"))
+                .header("X-XSRF-TOKEN", JsonPath.<String>read(csrf.getContentAsString(), "$.token")))
+                .andExpect(status().isNoContent());
+
+        for (var call : List.of(mvc.perform(list), mvc.perform(search), detail(owner, owner.childId(), id))) {
+            error(call, 403, "GUARDIAN_UNLOCK_REQUIRED");
+            assertThat(call.andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8))
+                    .doesNotContain(id.toString(), owner.childId().toString(), "산책 기록", "새를 봤어요", "\"turns\"");
+        }
+        var other = parent(true);
+        var missing = notFoundBody(detail(owner, owner.childId(), UUID.randomUUID()));
+        assertThat(notFoundBody(detail(owner, other.childId(), endedRecord(other.childId(), "EMPTY")))).isEqualTo(missing);
     }
 
     private UUID endedRecord(UUID child, String summary) {

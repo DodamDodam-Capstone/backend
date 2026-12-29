@@ -17,6 +17,7 @@ import java.util.Objects;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.security.web.util.matcher.OrRequestMatcher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.json.JsonMapper;
@@ -25,8 +26,9 @@ public class Part1JsonRequestGuardFilter extends OncePerRequestFilter {
 
     public static final String EMPTY_BODY = Part1JsonRequestGuardFilter.class.getName() + ".emptyBody";
     private static final int MAX_BODY_BYTES = 16384;
-    private static final RequestMatcher LOGOUT = PathPatternRequestMatcher.withDefaults()
-            .matcher(HttpMethod.POST, "/api/v1/auth/logout");
+    private static final RequestMatcher BODYLESS_POST = new OrRequestMatcher(
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, "/api/v1/auth/logout"),
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, "/api/v1/guardian/lock"));
     private static final RequestMatcher CHILDREN = PathPatternRequestMatcher.withDefaults()
             .matcher(HttpMethod.POST, "/api/v1/children");
     private static final RequestMatcher SIGNUP = PathPatternRequestMatcher.withDefaults()
@@ -56,7 +58,7 @@ public class Part1JsonRequestGuardFilter extends OncePerRequestFilter {
         if (SIGNUP.matches(request)) {
             return false;
         }
-        return !LOGOUT.matches(request) && !CHILDREN.matches(request) && !EMAIL.matches(request)
+        return !BODYLESS_POST.matches(request) && !CHILDREN.matches(request) && !EMAIL.matches(request)
             && !EMAIL_VERIFY.matches(request) && !PIN_SETUP.matches(request) && !PIN_UNLOCK.matches(request)
             && !LOGIN.matches(request) && !PASSWORD_RESET.matches(request);
     }
@@ -77,15 +79,15 @@ public class Part1JsonRequestGuardFilter extends OncePerRequestFilter {
                     "UNSUPPORTED_MEDIA_TYPE", "지원하지 않는 Content-Type입니다.");
             return;
         }
-        // 빈 로그아웃과 JSON 구조 검증은 CSRF·조건부 로그인 검사 이후에 수행한다.
+        // 로그아웃·잠금의 빈 본문과 JSON 구조 검증은 CSRF·로그인 검사 후 수행한다.
         request.setAttribute(EMPTY_BODY, body.length == 0);
         filterChain.doFilter(new CachedBodyRequest(request, body), response);
     }
 
-    /** JSON·UTF-8을 허용하고, Content-Type 없는 빈 본문은 로그아웃에만 허용한다. */
+    /** JSON·UTF-8을 허용하고, Content-Type 없는 빈 본문은 로그아웃과 보호자 잠금에 허용한다. */
     private boolean supportsContentType(HttpServletRequest request, boolean emptyBody) {
         if (request.getContentType() == null) {
-            return emptyBody && LOGOUT.matches(request);
+            return emptyBody && BODYLESS_POST.matches(request);
         }
         try {
             var type = MediaType.parseMediaType(request.getContentType());

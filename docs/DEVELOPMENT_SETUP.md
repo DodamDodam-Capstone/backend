@@ -838,13 +838,13 @@ Spring Security **내부** 필터는 `HttpSecurity.addFilterBefore/After`의 상
 검사 대상은 `POST /api/v1/auth/signup`, `POST /api/v1/auth/logout`, `POST /api/v1/children`,
 `POST /api/v1/auth/email-verifications`, `POST /api/v1/auth/email-verifications/verify`,
 `POST /api/v1/auth/login`, `POST /api/v1/auth/password-resets`, `POST /api/v1/guardian/pin`,
-`POST /api/v1/guardian/unlock`입니다. 이 경로들은
+`POST /api/v1/guardian/unlock`, `POST /api/v1/guardian/lock`입니다. 이 경로들은
 실제 스트림을 최대 16,385바이트까지 읽어 16,384바이트 초과를 413으로 거부합니다.
 Content-Length 누락·허위 값과 관계없이 실제 바이트를 기준으로 하며, `application/json`과
-UTF-8만 허용합니다. Content-Type 없는 0바이트 요청은 로그아웃에만 허용합니다.
+UTF-8만 허용합니다. 이 중 로그아웃과 보호자 잠금은 Content-Type 없는 0바이트 요청을 허용합니다.
 
 크기·형식 검사를 통과한 본문은 동기 MVC용 request wrapper에 보관해 후속 코드가 다시
-읽을 수 있습니다. 로그아웃은 기존 `EMPTY_BODY` 속성으로 실제 0바이트 여부를 확인합니다.
+읽을 수 있습니다. 로그아웃과 보호자 잠금은 `EMPTY_BODY` 속성으로 실제 0바이트 여부를 확인합니다.
 자녀 JSON은 로그인 검증 이후 [ChildController](../src/main/java/com/dodamdodam/backend/child/api/ChildController.java)에서
 읽고 구조·입력 검증과 등록 서비스를 연결합니다. JSON 읽기 오류는 해당 컨트롤러에서만 400으로,
 자녀 업무 예외는 [ChildExceptionHandler](../src/main/java/com/dodamdodam/backend/child/api/ChildExceptionHandler.java)에서
@@ -1145,7 +1145,6 @@ Part 2의 자녀→대화→발화/연결/음성 잠금 확장은 같은 절의 
 | --- | --- |
 | [SCRUM-82](https://dodamdodam.atlassian.net/browse/SCRUM-82) | PIN 생성과 일회성 권한 소비. 설정 성공이 자동 unlock을 대신하지 않는다. |
 | [SCRUM-97](https://dodamdodam.atlassian.net/browse/SCRUM-97) | PIN 확인 성공 시 현재 문맥에 DB 시각 기준 최대1800초·실제 문맥 만료 이내의 기한과 최신 PIN 버전을 기록한다. |
-| [SCRUM-98](https://dodamdodam.atlassian.net/browse/SCRUM-98) | 현재 guardian 해제·generation 증가·PIN 목적 권한 폐기. 일반 로그인·대화 연결은 유지한다. |
 | [SCRUM-83](https://dodamdodam.atlassian.net/browse/SCRUM-83) | PIN 변경과 버전 증가로 기존 guardian 무효화·관련 일회성 권한 폐기. 자동 unlock 없음. |
 | SCRUM-86/88/111 등 실제 소비자 | Part 2 모델·migration·API에서 관계 검사와 허용 DTO를 적용하고 각 권한·상태·응답 경합을 연동 검증한다. |
 
@@ -1155,6 +1154,25 @@ Part 2의 자녀→대화→발화/연결/음성 잠금 확장은 같은 절의 
 [대화 공통 기반 인계서](CONVERSATION_HANDOFF.md)에서 함께 관리한다.
 아이 등록 시 지원하는 캐릭터는 [아이 프로필 명세](p0/api/03-children.md#section-4-6)를 따른다.
 PIN 발급부터 후속 Part 2 API까지의 실제 연동 인수와 AI wire·운영 OAuth/HTTPS 설정은 각 기존 작업 범위로 유지한다.
+
+### 보호자 잠금 검증
+
+[SCRUM-98](https://dodamdodam.atlassian.net/browse/SCRUM-98)의
+[아이 화면 전환 절차](CURRENT_ACCOUNT.md#아이-모드로-전환할-때)는 로그인 문맥을 유지합니다.
+`SessionSecurityRepository.lockGuardian`은 계정 → 현재 문맥 → 미사용 PIN 인증 행 순으로 잠그고
+DB 시각으로 문맥을 다시 확인합니다. 한 트랜잭션에서 보호자 기한·확인 당시 PIN 버전을 비우고
+`setup_generation`을 1 증가시키며 이 문맥의 미소비·미폐기 `PIN_SETUP`과 `PIN_RESET`을 폐기합니다.
+기존 PIN, 오답 이력, 차단 기한과 PIN 요청 예산은 유지합니다. 로그아웃은 문맥과 세션까지 폐기합니다.
+
+```sh
+./gradlew --no-daemon test --tests '*SessionCredentialRevocationTests' --tests '*LogoutContractTests' \
+  --tests '*GuardianUnlockHttpTests' --tests '*EmailVerificationHttpTests' --tests '*GuardianAccessConcurrencyTests' \
+  --tests '*GuardianConversationDetailContractTests' --tests '*ConversationResumeContractTests'
+```
+
+기록의 전송 전 재검사에서 잠금을 확인하면 준비한 본문을 버리고 403을 반환합니다.
+대화는 잠금 직후 `resume`을 다시 호출하기 전에 ACTIVE 상태와 두 로그인 문맥의
+`conversation_session_links` 행이 그대로인지 비교합니다. 새 연결을 만들어 통과하는 경우를 걸러냅니다.
 
 ## 11. FastAPI·AI 팀 연동 기준
 

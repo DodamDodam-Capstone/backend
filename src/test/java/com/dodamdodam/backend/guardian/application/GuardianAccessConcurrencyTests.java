@@ -110,6 +110,7 @@ class GuardianAccessConcurrencyTests {
 
     @ParameterizedTest
     @CsvSource({"CLEAR,403,GUARDIAN_UNLOCK_REQUIRED", "EXPIRED,403,GUARDIAN_UNLOCK_REQUIRED",
+            "LOCK,403,GUARDIAN_UNLOCK_REQUIRED",
             "PIN_VERSION,403,GUARDIAN_UNLOCK_REQUIRED", "REVOKED,401,AUTHENTICATION_REQUIRED",
             "LOGOUT,401,AUTHENTICATION_REQUIRED", "GUARDIAN_STORE,503,AUTH_STATE_UNAVAILABLE",
             "AUTH_STORE,503,AUTH_STATE_UNAVAILABLE"})
@@ -219,16 +220,17 @@ class GuardianAccessConcurrencyTests {
                     current.accountId());
             case "REVOKED" -> jdbc.update("UPDATE session_security SET revoked_at = clock_timestamp(), "
                     + "guardian_unlocked_until = NULL, guardian_pin_version = NULL WHERE id = ?", current.contextId());
-            case "LOGOUT" -> {
+            case "LOCK", "LOGOUT" -> {
                 var csrf = client.send(request("/api/v1/auth/csrf", current).GET().build(), HttpResponse.BodyHandlers.ofString());
                 assertThat(csrf.statusCode()).isEqualTo(200);
                 var cookie = csrf.headers().allValues("Set-Cookie").stream()
                         .filter(value -> value.startsWith("XSRF-TOKEN=")).map(MockCookie::parse).findFirst().orElseThrow();
-                var logout = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/auth/logout"))
+                String path = change.equals("LOCK") ? "/api/v1/guardian/lock" : "/api/v1/auth/logout";
+                var action = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                         .timeout(Duration.ofSeconds(10)).header("Cookie", current.cookie() + "; XSRF-TOKEN=" + cookie.getValue())
                         .header("X-XSRF-TOKEN", JsonPath.read(csrf.body(), "$.token"))
                         .POST(HttpRequest.BodyPublishers.noBody()).build();
-                assertThat(client.send(logout, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(204);
+                assertThat(client.send(action, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(204);
             }
             default -> throw new IllegalArgumentException(change);
         }
