@@ -40,6 +40,7 @@
 |415 UNSUPPORTED_MEDIA_TYPE / AUDIO_FORMAT_UNSUPPORTED | 요청 Content-Type과 실제 디코딩 가능한 형식 확인 |
 |422 STT_NO_SPEECH | 이미 FAILED 저장된 최초 동기 결과. 다시 녹음하면 새 키 |
 |429 RATE_LIMITED | Retry-After 이후 재시도. 폐기된 challenge는 대기로 살아나지 않음 |
+|500 INTERNAL_ERROR | 음성 발화 업로드 슬롯 포화 및 내부 처리 장애는 기존 공통 서버 오류로 처리한다. `ApiError`의 `requestId`로 추적하며 응답에 내부 원인을 노출하지 않는다. |
 |502 AI_UPSTREAM_FAILED /504 AI_TIMEOUT | 접수 turn은FAILED. TTS실패도audio=null·허용텍스트만. 같은 키는 저장된 결과 |
 |503 AUTH_STATE_UNAVAILABLE / EMAIL_DELIVERY_UNAVAILABLE | 보안 상태 확인/메일 전달 장애. 권한 우회 없이 복구 안내 |
 

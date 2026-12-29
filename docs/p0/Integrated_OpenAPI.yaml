@@ -2427,6 +2427,31 @@ paths:
           $ref: '#/components/responses/P2Error413AudioTooLarge'
         '415':
           $ref: '#/components/responses/P2Error415AudioFormatUnsupported'
+        '500':
+          description: INTERNAL_ERROR. 업로드 슬롯 포화 또는 임시 저장·음성 검증 도구 등 서버 내부 처리 장애.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/Cache-Control'
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/ApiError'
+                - properties:
+                    error:
+                      properties:
+                        code:
+                          type: string
+                          enum:
+                          - INTERNAL_ERROR
+              example:
+                error:
+                  code: INTERNAL_ERROR
+                  message: 요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.
+                  requestId: 99999999-9999-4999-8999-999999999999
+                  fields: []
         '502':
           description: D10A AI/TTS장애. 허용텍스트보존,FAILED/audio=null/topics=[].
           headers:
@@ -2656,6 +2681,8 @@ paths:
             encoding:
               clientRequestId:
                 contentType: text/plain
+              audio:
+                contentType: audio/webm
       x-task-id: B-03/B-04/B-05
       x-tables-read:
       - accounts

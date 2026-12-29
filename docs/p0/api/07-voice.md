@@ -22,7 +22,7 @@ multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 
 | 필드 | 필수 | 타입·검증 |
 | --- | --- | --- |
 | clientRequestId | 예 | type="string"; format="uuid" multipart text part. 전송 재시도는 같은 키·같은 파일, 새 녹음은 새 UUID. |
-| audio | 예 | type="string"; format="binary" 필수 음성 파일. 텍스트/버튼 발화는 받지 않는다. |
+| audio | 예 | type="string"; format="binary" 필수 음성 파일. 현재 SCRUM-87 구현은 WebM/Opus 바이트와 파트 `Content-Type: audio/webm`을 사용한다. 텍스트/버튼 발화는 받지 않는다. |
 
 `audio`는 실제 파일 바이너리 파트, `clientRequestId`는 UUID 문자열 파트다. audio를 JSON/Base64 문자열로 바꾸지 않는다. 파일명·boundary·키는 해시에서 제외한다. MIME/codec/크기/길이 수치는 D13·D14 자료 대기다.
 
@@ -58,6 +58,7 @@ multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 
 | 409 | CONVERSATION_CLOSING, CONVERSATION_ENDED, IDEMPOTENCY_CONFLICT, TURN_IN_PROGRESS · CONVERSATION_ENDED / CONVERSATION_CLOSING / IDEMPOTENCY_CONFLICT / TURN_IN_PROGRESS |
 | 413 | AUDIO_TOO_LARGE · 음성 최대 업로드 크기를 넘었습니다. 수치는 D13/D14 미정. |
 | 415 | AUDIO_FORMAT_UNSUPPORTED · 미지원/잘못된 음성 형식입니다. MIME/codec와 파일 검증 범위 D13/D14 미정. |
+| 500 | INTERNAL_ERROR · 업로드 슬롯 포화 또는 임시 저장·음성 검증 도구 등 서버 내부 처리 장애. 공통 `ApiError` 형식을 사용한다. |
 | 502 | AI_UPSTREAM_FAILED · D10A AI/TTS장애. 허용텍스트보존,FAILED/audio=null/topics=[]. |
 | 504 | AI_TIMEOUT · AI_TIMEOUT |
 | 201 | [SucceededChildTurnResultResponse](schemas/voice.md#schema-succeededchildturnresultresponse) · 최초 대기 구간 내 완전 성공. audio/wav 및 예시4분은 MIME/TTL 확정 아님. |
