@@ -27,6 +27,7 @@ import org.apache.tomcat.util.http.fileupload.impl.FileCountLimitExceededExcepti
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.InsufficientAuthenticationException;
@@ -186,8 +187,12 @@ class VoiceTurnController {
         return matches.getFirst();
     }
 
-    /** 파싱을 마친 로컬 파트에서 완전한 UUID를 읽고 읽기 실패는 저장소 장애로 처리한다. */
+    /** 생략 가능하거나 단일 text/plain인 키 헤더를 확인하고, UUID 읽기 실패는 저장소 장애로 처리한다. */
     private UUID readKey(Part part) {
+        var contentTypes = part.getHeaders(HttpHeaders.CONTENT_TYPE);
+        if (contentTypes.size() > 1 || contentTypes.stream().anyMatch(type -> !hasMediaType(type, MediaType.TEXT_PLAIN))) {
+            throw ConversationException.validation("clientRequestId");
+        }
         try (var input = part.getInputStream()) {
             return StartConversationRequest.parseUuid(new String(input.readNBytes(37), StandardCharsets.US_ASCII), "clientRequestId");
         }

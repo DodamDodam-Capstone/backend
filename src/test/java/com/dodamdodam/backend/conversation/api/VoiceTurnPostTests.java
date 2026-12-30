@@ -74,6 +74,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -1341,6 +1342,56 @@ class VoiceTurnPostTests {
         verifyNoInteractions(context, gateway);
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"text/plain", "TeXt/PLAIN; charset=UTF-8"})
+    void acceptsVoiceTurnWithAnOptionalPlainTextKeyPart(String type) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var body = type == null ? multipartWithKeyContentTypes(key) : multipartWithKeyContentTypes(key, type);
+
+        accepted(send(fixture, body, csrf(fixture), true), fixture, key);
+
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "application/json|", "application/octet-stream|", "text/*|", "text/plain; charset=|",
+            "text/plain, application/json|", "''|", "text/plain|application/json", "text/plain|TeXt/PLAIN"
+    })
+    void rejectsInvalidKeyPartContentTypeBeforeReadingAudioAndAllowsRetry(String type, String secondType) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var invalid = secondType == null ? multipartWithKeyContentTypes(key, type)
+                : multipartWithKeyContentTypes(key, type, secondType);
+
+        var rejected = send(fixture, invalid, token, true);
+
+        error(rejected, 400, "VALIDATION_FAILED");
+        var fields = JSON.readTree(rejected.body()).path("error").path("fields");
+        assertThat(fields.size()).isEqualTo(1);
+        assertThat(fields.path(0).path("field").stringValue()).isEqualTo("clientRequestId");
+        verifyNoInteractions(validator, turns, context, gateway);
+        assertThat(count(fixture)).isZero();
+        verify(uploads).acquire();
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+
+        var valid = multipartWithKeyContentTypes(key, "text/plain");
+        var acceptedTurn = accepted(send(fixture, valid, token, true), fixture, key);
+        assertThat(accepted(send(fixture, valid, token, true), fixture, key)).isEqualTo(acceptedTurn);
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(audio);
+        verify(context).read(any());
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(3)).release();
+        assertUploadFilesCleaned();
+    }
+
     @Test
     void deletesPartsBeforeReleasingSlotWhenSpringRejectsPartHeader() throws Exception {
         var fixture = fixture(true);
@@ -1798,8 +1849,21 @@ class VoiceTurnPostTests {
     }
 
     private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String audioDispositionSuffix) {
+        return multipart(key, bytes, mediaType, extra, audioDispositionSuffix, "");
+    }
+
+    private byte[] multipartWithKeyContentTypes(UUID key, String... contentTypes) {
+        var headers = new StringBuilder();
+        for (var type : contentTypes) {
+            headers.append("Content-Type: ").append(type).append("\r\n");
+        }
+        return multipart(key.toString(), audio, "audio/webm", "", "", headers.toString());
+    }
+
+    private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String audioDispositionSuffix,
+                             String keyHeaders) {
         var output = new ByteArrayOutputStream();
-        output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"clientRequestId\"\r\n\r\n"
+        output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"clientRequestId\"\r\n" + keyHeaders + "\r\n"
                 + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"test.webm\""
                 + audioDispositionSuffix + "\r\n"
                 + "Content-Type: " + mediaType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
