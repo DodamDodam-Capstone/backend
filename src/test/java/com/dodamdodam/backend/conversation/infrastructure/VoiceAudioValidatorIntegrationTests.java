@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceDecoderCleanupFixture.DecodeOutcome;
 import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -25,6 +26,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class VoiceAudioValidatorIntegrationTests {
@@ -156,6 +158,23 @@ class VoiceAudioValidatorIntegrationTests {
             configureValidator();
             rejected(clip, INVALID_AUDIO);
             verify(runners.constructed().getFirst()).run(any(), anyLong(), any());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(DecodeOutcome.class)
+    void reportsStorageFailureWhenDecoderTempFileCannotBeDeleted(DecodeOutcome outcome) throws Exception {
+        var clip = audio("webm", "libopus", 4_800, true);
+        try (var decoder = new VoiceDecoderCleanupFixture(scratch, outcome, true)) {
+            assertThatThrownBy(() -> decoder.validate(clip))
+                    .isInstanceOfSatisfying(VoiceValidationException.class, error -> {
+                        assertThat(error.reason()).isEqualTo(TEMP_STORAGE_FAILED);
+                        assertThat(error).hasMessage("음성 검증 실패: TEMP_STORAGE_FAILED").hasNoCause();
+                    });
+            assertThat(decoder.leftover()).isDirectory();
+            decoder.recover();
+            decoder.validate(clip);
+            assertThat(scratch).isEmptyDirectory();
         }
     }
 

@@ -21,6 +21,8 @@ import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnRepository;
 import com.dodamdodam.backend.conversation.infrastructure.VoiceAudioValidator;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceDecoderCleanupFixture;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceDecoderCleanupFixture.DecodeOutcome;
 import com.dodamdodam.backend.conversation.infrastructure.VoiceUploadAdmission;
 import jakarta.servlet.Filter;
 import jakarta.servlet.ServletException;
@@ -1549,6 +1551,52 @@ class VoiceTurnPostTests {
         assertThat(response.body()).doesNotContain(reason.name());
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(context, gateway);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "INVALID, false, 415, AUDIO_FORMAT_UNSUPPORTED", "TOO_LONG, false, 400, VALIDATION_FAILED",
+            "VALID, true, 500, INTERNAL_ERROR", "INVALID, true, 500, INTERNAL_ERROR", "TOO_LONG, true, 500, INTERNAL_ERROR"
+    })
+    @ExtendWith(OutputCaptureExtension.class)
+    void decoderCleanupFailureTakesPrecedenceWithoutExposingUpload(DecodeOutcome outcome, boolean failDeletion,
+            int status, String code, CapturedOutput output, @TempDir Path scratch) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var marker = "scrum87-private-audio-fixture";
+        var markerBytes = marker.getBytes(StandardCharsets.US_ASCII);
+        var markedAudio = Arrays.copyOf(audio, audio.length + 2 + markerBytes.length);
+        ByteBuffer.wrap(markedAudio, audio.length, 2 + markerBytes.length)
+                .put((byte) 0xec).put((byte) (0x80 | markerBytes.length)).put(markerBytes);
+        try (var decoder = new VoiceDecoderCleanupFixture(scratch, outcome, failDeletion)) {
+            doAnswer(invocation -> {
+                decoder.validate(invocation.getArgument(0));
+                return null;
+            }).when(validator).validate(any(byte[].class));
+
+            var response = post(fixture, key, markedAudio);
+            error(response, status, code);
+            assertThat(response.body()).doesNotContain(marker, scratch.toString(), "test.webm", "TEMP_STORAGE_FAILED");
+            assertThat(output.getAll()).doesNotContain(marker, scratch.toString(), "test.webm");
+            if (failDeletion) {
+                assertThat(decoder.leftover()).isDirectory();
+                assertThat(output.getAll()).contains("발화 음성 검증 환경 장애 (TEMP_STORAGE_FAILED)");
+            } else {
+                assertThat(scratch).isEmptyDirectory();
+                assertThat(output.getAll()).doesNotContain("발화 음성 검증 환경 장애");
+            }
+            assertThat(count(fixture)).isZero();
+            verifyNoInteractions(context, gateway);
+            verify(uploads, timeout(5000)).release();
+            assertUploadFilesCleaned();
+
+            decoder.recover();
+            accepted(post(fixture, key, markedAudio), fixture, key);
+            verify(gateway).request(any());
+            verify(uploads, timeout(5000).times(2)).release();
+            assertUploadFilesCleaned();
+            assertThat(scratch).isEmptyDirectory();
+        }
     }
 
     private Fixture fixture(boolean linked) {

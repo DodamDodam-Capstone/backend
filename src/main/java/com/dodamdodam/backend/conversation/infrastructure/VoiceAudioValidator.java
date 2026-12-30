@@ -97,6 +97,15 @@ public class VoiceAudioValidator {
             probe(file.path(), deadline, declaredTracks);
             decode(file.path(), deadline, declaredTracks);
         }
+        catch (VoiceValidationException failure) {
+            // 입력 오류와 함께 발생한 임시 파일 삭제 실패도 저장 장애로 전달한다.
+            for (var suppressed : failure.getSuppressed()) {
+                if (suppressed instanceof VoiceValidationException cleanup && cleanup.reason() == TEMP_STORAGE_FAILED) {
+                    throw cleanup;
+                }
+            }
+            throw failure;
+        }
     }
 
     /** 멱등 키 조회 전에 크기를 제한하며 초과 여부를 판정하는 한 바이트까지만 읽는다. */
