@@ -143,6 +143,8 @@ class VoiceTurnPostTests {
 
     private static final OffsetDateTime NOW = OffsetDateTime.parse("2026-10-03T13:00:00.123456+09:00");
     private static final String BOUNDARY = "scrum-87-test-boundary";
+    private static final String KEY_DISPOSITION = "form-data; name=\"clientRequestId\"";
+    private static final String AUDIO_DISPOSITION = "form-data; name=\"audio\"; filename=\"test.webm\"";
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
     private static byte[] audio;
@@ -1343,6 +1345,64 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "clientRequestId|form-data; name=\" clientRequestId\"|",
+            "audio||form-data; name=\"audio \"; filename=\"t.webm\"",
+            "clientRequestId|form-data-more; name=\"clientRequestId\"|",
+            "audio||form-data-more; name=\"audio\"; filename=\"t.webm\"",
+            "clientRequestId|form-data; name = \"clientRequestId\"|",
+            "audio||form-data; name = \"audio\"; filename=\"t.webm\"",
+            "clientRequestId||form-data; name=\"clientRequestId\"; filename=\"t.webm\"",
+            "clientRequestId|form-data; name=\"other\"|",
+            "audio||form-data; name=\"other\"; filename=\"t.webm\"",
+            "clientRequestId|form-data; name=\"clientRequestId\"; filename=\"key.txt\"|",
+            "audio||form-data; name=\"audio\""
+    })
+    void rejectsInvalidPartDispositionsBeforeReadingAudioAndAllowsRetry(String field, String keyDisposition,
+            String audioDisposition) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var invalid = multipartWithDispositions(key, keyDisposition, audioDisposition);
+
+        var rejected = send(fixture, invalid, token, true);
+
+        error(rejected, 400, "VALIDATION_FAILED");
+        var fields = JSON.readTree(rejected.body()).path("error").path("fields");
+        assertThat(fields.size()).isEqualTo(1);
+        assertThat(fields.path(0).path("field").stringValue()).isEqualTo(field);
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+        verify(uploads).acquire();
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+
+        accepted(send(fixture, multipart(key, audio, "audio/webm", ""), token, true), fixture, key);
+        assertThat(count(fixture)).isOne();
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "FoRm-DaTa; name=\"clientRequestId\"|FoRm-DaTa; name=\"audio\"; filename=\"t.webm\"",
+            "form-data \t; \tname=\"clientRequestId\"|form-data\t ;\t name=\"audio\" \t;\tfilename=\"t.webm\"",
+            "|form-data; filename=\"t.webm\"; name=\"audio\""
+    })
+    void acceptsEquivalentFormDataDispositions(String keyDisposition, String audioDisposition) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var body = multipartWithDispositions(key, keyDisposition, audioDisposition);
+
+        accepted(send(fixture, body, csrf(fixture), true), fixture, key);
+
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
     @NullSource
     @ValueSource(strings = {"text/plain", "TeXt/PLAIN; charset=UTF-8"})
     void acceptsVoiceTurnWithAnOptionalPlainTextKeyPart(String type) throws Exception {
@@ -1849,7 +1909,7 @@ class VoiceTurnPostTests {
     }
 
     private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String audioDispositionSuffix) {
-        return multipart(key, bytes, mediaType, extra, audioDispositionSuffix, "");
+        return multipart(key, bytes, mediaType, extra, KEY_DISPOSITION, AUDIO_DISPOSITION + audioDispositionSuffix, "");
     }
 
     private byte[] multipartWithKeyContentTypes(UUID key, String... contentTypes) {
@@ -1857,15 +1917,20 @@ class VoiceTurnPostTests {
         for (var type : contentTypes) {
             headers.append("Content-Type: ").append(type).append("\r\n");
         }
-        return multipart(key.toString(), audio, "audio/webm", "", "", headers.toString());
+        return multipart(key.toString(), audio, "audio/webm", "", KEY_DISPOSITION, AUDIO_DISPOSITION, headers.toString());
     }
 
-    private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String audioDispositionSuffix,
-                             String keyHeaders) {
+    private byte[] multipartWithDispositions(UUID key, String keyDisposition, String audioDisposition) {
+        return multipart(key.toString(), audio, "audio/webm", "",
+                keyDisposition == null ? KEY_DISPOSITION : keyDisposition,
+                audioDisposition == null ? AUDIO_DISPOSITION : audioDisposition, "");
+    }
+
+    private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String keyDisposition,
+                             String audioDisposition, String keyHeaders) {
         var output = new ByteArrayOutputStream();
-        output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"clientRequestId\"\r\n" + keyHeaders + "\r\n"
-                + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"test.webm\""
-                + audioDispositionSuffix + "\r\n"
+        output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: " + keyDisposition + "\r\n" + keyHeaders + "\r\n"
+                + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: " + audioDisposition + "\r\n"
                 + "Content-Type: " + mediaType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
         output.writeBytes(bytes);
         output.writeBytes(("\r\n" + extra + "--" + BOUNDARY + "--\r\n").getBytes(StandardCharsets.UTF_8));

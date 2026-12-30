@@ -27,6 +27,7 @@ import org.apache.tomcat.util.http.fileupload.impl.FileCountLimitExceededExcepti
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -178,13 +179,28 @@ class VoiceTurnController {
         return !directory.isDirectory() || !Files.isWritable(directory.toPath());
     }
 
-    /** 파트 이름의 중복과 텍스트·파일 종류의 혼용을 거부한다. */
+    /** 중복과 텍스트·파일 종류를 확인한 뒤 원본 헤더의 타입과 필드명을 검증한다. */
     private Part requirePart(Collection<Part> parts, String name, boolean file) {
         var matches = parts.stream().filter(part -> part.getName().equals(name)).toList();
         if (matches.size() != 1 || (matches.getFirst().getSubmittedFileName() != null) != file) {
             throw ConversationException.validation(name);
         }
-        return matches.getFirst();
+        var part = matches.getFirst();
+        var raw = part.getHeader(HttpHeaders.CONTENT_DISPOSITION);
+        if (raw == null) {
+            throw ConversationException.validation("body");
+        }
+        ContentDisposition disposition;
+        try {
+            disposition = ContentDisposition.parse(raw);
+        }
+        catch (IllegalArgumentException failure) {
+            throw ConversationException.validation("body");
+        }
+        if (!disposition.isFormData() || !name.equals(disposition.getName())) {
+            throw ConversationException.validation(name);
+        }
+        return part;
     }
 
     /** 생략 가능하거나 단일 text/plain인 키 헤더를 확인하고, UUID 읽기 실패는 저장소 장애로 처리한다. */
