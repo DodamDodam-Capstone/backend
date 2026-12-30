@@ -50,14 +50,16 @@ class VoiceTurnController {
     private final AuthenticatedSessionService authentication;
     private final VoiceAudioValidator voice;
     private final VoiceTurnSubmissionService submissions;
+    private final VoiceMultipartRequestLimit requestLimit;
     private final String multipartLocation;
 
     /** 로그인·음성 접수를 연결하고 서블릿의 실제 multipart 저장 위치 설정을 받는다. */
     VoiceTurnController(AuthenticatedSessionService authentication, VoiceAudioValidator voice, VoiceTurnSubmissionService submissions,
-                        ObjectProvider<MultipartConfigElement> multipartConfig) {
+                        VoiceMultipartRequestLimit requestLimit, ObjectProvider<MultipartConfigElement> multipartConfig) {
         this.authentication = authentication;
         this.voice = voice;
         this.submissions = submissions;
+        this.requestLimit = requestLimit;
         var config = multipartConfig.getIfAvailable();
         this.multipartLocation = config == null ? "" : config.getLocation();
     }
@@ -113,7 +115,9 @@ class VoiceTurnController {
                     throw failure;
                 }
             }
-            return request.getParts();
+            var parts = request.getParts();
+            requestLimit.verifyRemainingBody(request);
+            return parts;
         }
         catch (MaxUploadSizeExceededException failure) {
             // Spring은 Tomcat의 파트 개수 제한도 같은 용량 예외로 감싼다.

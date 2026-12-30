@@ -923,7 +923,8 @@ Part 1 전송 검사 대상 POST는 실제 본문을 제한 읽기하여 16,384�
 Content-Type 누락·미지원·문법 오류에는 CSRF·로그인보다 먼저 공통 형식의 415를 반환합니다.
 오류 코드는 대화 시작 `UNSUPPORTED_MEDIA_TYPE`, 음성 발화 제출 `AUDIO_FORMAT_UNSUPPORTED`입니다.
 음성 발화 제출의 `Content-Length`가 `spring.servlet.multipart.max-request-size`를 초과하면
-본문을 읽지 않고 CSRF 검사 전에 `413 AUDIO_TOO_LARGE`를 반환합니다. 길이를 알 수 없는 요청은 이후 multipart 파서에서 검사합니다.
+본문을 읽지 않고 CSRF 검사 전에 `413 AUDIO_TOO_LARGE`를 반환합니다. 길이를 알 수 없는 요청은 CSRF·인증과 업로드 슬롯 검사 후
+multipart 파서에서 크기를 검사하며, 파싱을 마치면 마지막 경계 뒤의 본문까지 포함해 전체 한도를 확인합니다.
 JSON 구조 검증과 multipart 파싱·음성 파일 읽기는 CSRF·로그인 이후에 수행합니다.
 [ConversationMediaTypeExceptionHandler](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationMediaTypeExceptionHandler.java)는
 대화 시작 컨트롤러에서 발생한 MVC 미지원 미디어 타입 예외도 415로 변환하며,

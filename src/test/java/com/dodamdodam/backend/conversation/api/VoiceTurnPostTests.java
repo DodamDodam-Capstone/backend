@@ -1312,6 +1312,37 @@ class VoiceTurnPostTests {
         verifyNoInteractions(validator, context, gateway);
     }
 
+    @ParameterizedTest
+    @CsvSource({"false, -1", "false, 0", "false, 1", "true, -1", "true, 0", "true, 1"})
+    void checksElevenMebibyteRequestLimitIncludingMultipartEpilogue(boolean chunked, int excessBytes) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var multipart = multipart(key, paddedAudio(VoiceAudioValidator.MAX_BYTES), "audio/webm", "");
+        var body = Arrays.copyOf(multipart, 11 * 1024 * 1024 + excessBytes);
+        // 닫는 경계 뒤를 채워 파일 한도와 전체 요청 한도를 독립적으로 검사한다.
+        Arrays.fill(body, multipart.length, body.length, (byte) 'x');
+
+        var response = sendVoiceUpload(fixture, body, csrf(fixture), chunked);
+
+        if (excessBytes > 0) {
+            error(response, 413, "AUDIO_TOO_LARGE");
+            assertThat(count(fixture)).isZero();
+            verifyNoInteractions(validator, turns, context, gateway);
+        }
+        else {
+            accepted(response, fixture, key);
+            assertThat(count(fixture)).isOne();
+            verify(gateway).request(any());
+        }
+        if (chunked || excessBytes <= 0) {
+            verify(uploads, timeout(5000)).release();
+        }
+        else {
+            verifyNoInteractions(uploads);
+        }
+        assertUploadFilesCleaned();
+    }
+
     @Test
     @ExtendWith(OutputCaptureExtension.class)
     void multipartStorageFailureReturns500AndSameUploadSucceedsAfterRestoration(CapturedOutput output) throws Exception {
