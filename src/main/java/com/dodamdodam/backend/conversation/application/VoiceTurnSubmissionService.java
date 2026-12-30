@@ -6,6 +6,7 @@ import com.dodamdodam.backend.conversation.application.TurnAcceptanceService.Acc
 import com.dodamdodam.backend.conversation.dto.AiTurnMetadata;
 import com.dodamdodam.backend.conversation.dto.AiTurnRequest;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
+import java.time.OffsetDateTime;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,20 +44,22 @@ public class VoiceTurnSubmissionService {
     /** 최신 문맥을 완전히 조회한 뒤 잠금과 DB 트랜잭션 없이 한 번만 요청한다. */
     private void dispatch(Acceptance accepted, AcceptedTurn permit, byte[] audio) {
         AiTurnMetadata metadata;
+        OffsetDateTime checkedAt;
         try {
             metadata = context.read(accepted);
+            checkedAt = conversations.currentTime();
         }
         catch (RuntimeException failure) {
             // 조회 예외에는 DB 파라미터나 문서 값이 포함될 수 있어 원문을 기록하지 않는다.
-            LOG.warn("발화 AI 문맥 조회 실패");
+            LOG.warn("발화 AI 문맥 조회 실패 또는 호출 전 DB 시각 조회 실패");
             fail(permit);
             return;
         }
 
-        var request = new AiTurnRequest(audio, metadata);
-        if (expireIfDue(accepted, permit)) {
+        if (expireIfDue(accepted, permit, checkedAt)) {
             return;
         }
+        var request = new AiTurnRequest(audio, metadata);
 
         boolean succeeded;
         try {
@@ -77,7 +80,7 @@ public class VoiceTurnSubmissionService {
         }
 
         // 성공 본문 매핑은 SCRUM-104에서 연결한다. 원래 기한 경과만 조건부로 정리한다.
-        expireIfDue(accepted, permit);
+        expireIfDue(accepted, permit, conversations.currentTime());
     }
 
     /** 기한 내에는 상류 실패를 저장하고 잠금 대기 중 기한에 도달하면 기존 만료 판정이 우선한다. */
@@ -85,9 +88,9 @@ public class VoiceTurnSubmissionService {
         results.fail(permit, "AI_UPSTREAM_FAILED", null, null);
     }
 
-    /** 기한을 지난 최초 요청만 기존 정리 진입점으로 전달한다. */
-    private boolean expireIfDue(Acceptance accepted, AcceptedTurn permit) {
-        if (conversations.currentTime().isBefore(accepted.processingDeadlineAt())) {
+    /** 조회한 시각이 최초 기한에 도달했을 때만 기존 정리 진입점으로 전달한다. */
+    private boolean expireIfDue(Acceptance accepted, AcceptedTurn permit, OffsetDateTime checkedAt) {
+        if (checkedAt.isBefore(accepted.processingDeadlineAt())) {
             return false;
         }
         results.expireOverdue(permit.accountId(), permit.childId(), permit.conversationId());

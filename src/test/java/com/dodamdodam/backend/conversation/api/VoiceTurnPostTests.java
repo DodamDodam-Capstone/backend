@@ -14,7 +14,9 @@ import com.dodamdodam.backend.conversation.application.TurnAcceptanceService;
 import com.dodamdodam.backend.conversation.application.TurnResultService;
 import com.dodamdodam.backend.conversation.application.VoiceTurnSubmissionService;
 import com.dodamdodam.backend.conversation.domain.TextVisibility;
+import com.dodamdodam.backend.conversation.dto.AiTurnMetadata;
 import com.dodamdodam.backend.conversation.dto.AiTurnRequest;
+import com.dodamdodam.backend.conversation.exception.ConversationException;
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository;
 import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnRepository;
@@ -56,6 +58,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -120,6 +123,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {"spring.session.jdbc.cleanup-cron=-", "app.conversation.turn.processing-timeout=20s",
@@ -141,7 +145,7 @@ class VoiceTurnPostTests {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JdbcIndexedSessionRepository sessions;
     @Autowired private TurnAcceptanceService acceptance;
-    @Autowired private TurnResultService results;
+    @MockitoSpyBean private TurnResultService results;
     @Autowired private VoiceTurnSubmissionService submissions;
     @Autowired private PlatformTransactionManager transactions;
     @Autowired private MultipartRequestProbe multipartRequests;
@@ -344,6 +348,109 @@ class VoiceTurnPostTests {
         assertThat(data.path("topicSuggestions").size()).isZero();
         verify(validator).validate(audio);
         verifyNoInteractions(gateway);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1000, 502, AI_UPSTREAM_FAILED", "0, 504, AI_TIMEOUT"})
+    void preAiClockFailureSettlesOnceWithOriginalDeadline(long recoveryOffsetNanos, int status, String code) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var originalDeadline = NOW.plusSeconds(20);
+        var originalTurn = new AtomicReference<UUID>();
+        afterContextRead(metadata -> {
+            if (originalTurn.compareAndSet(null, metadata.turnId())) {
+                doThrow(clockReadFailure()).doReturn(originalDeadline.plusNanos(recoveryOffsetNanos))
+                        .when(conversations).currentTime();
+            }
+        });
+
+        error(post(fixture, key, audio), status, code);
+        assertThat(turnId(fixture)).isEqualTo(originalTurn.get());
+        assertThat(deadline(fixture)).isEqualTo(originalDeadline);
+        assertThat(state(fixture)).isEqualTo("FAILED");
+        assertThat(turnError(fixture)).isEqualTo(code);
+        verify(results).fail(any(), anyString(), any(), any());
+        verifyNoMoreInteractions(results);
+        verifyNoInteractions(gateway);
+
+        var replay = post(fixture, key, audio);
+        assertThat(replay.statusCode()).isEqualTo(200);
+        var replayed = JSON.readTree(replay.body()).path("data").path("turn");
+        assertThat(replayed.path("turnId").stringValue()).isEqualTo(originalTurn.get().toString());
+        assertThat(replayed.path("status").stringValue()).isEqualTo("FAILED");
+        assertThat(replayed.path("errorCode").stringValue()).isEqualTo(code);
+        assertThat(deadline(fixture)).isEqualTo(originalDeadline);
+        verifyNoInteractions(gateway);
+
+        var newKey = UUID.randomUUID();
+        var next = post(fixture, newKey, audio);
+        assertThat(next.statusCode()).as(next.body()).isEqualTo(202);
+        var data = JSON.readTree(next.body()).path("data");
+        assertThat(data.path("clientRequestId").stringValue()).isEqualTo(newKey.toString());
+        assertThat(data.path("turnId").stringValue()).isNotEqualTo(originalTurn.get().toString());
+        assertThat(data.path("status").stringValue()).isEqualTo("PROCESSING");
+        assertThat(count(fixture)).isEqualTo(2);
+        verify(gateway).request(any());
+        verifyNoMoreInteractions(results);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preAiSettlementDatabaseFailurePropagatesOnce(boolean overdue) throws Exception {
+        var fixture = fixture(true);
+        var originalDeadline = NOW.plusSeconds(20);
+        afterContextRead(_ -> {
+            if (overdue) {
+                doReturn(originalDeadline).doThrow(clockReadFailure()).doReturn(originalDeadline)
+                        .when(conversations).currentTime();
+            } else {
+                doThrow(clockReadFailure(), clockReadFailure()).doReturn(NOW).when(conversations).currentTime();
+            }
+        });
+
+        error(post(fixture, UUID.randomUUID(), audio), 500, "INTERNAL_ERROR");
+        assertThat(count(fixture)).isOne();
+        assertThat(state(fixture)).isEqualTo("PROCESSING");
+        assertThat(turnError(fixture)).isNull();
+        assertThat(deadline(fixture)).isEqualTo(originalDeadline);
+        verifyNoInteractions(gateway);
+        if (overdue) {
+            verify(results).expireOverdue(fixture.accountId(), fixture.childId(), fixture.conversationId());
+        } else {
+            verify(results).fail(any(), anyString(), any(), any());
+        }
+        verifyNoMoreInteractions(results);
+    }
+
+    @Test
+    void postAiClockFailureDoesNotRecordUpstreamFailure() throws Exception {
+        var fixture = fixture(true);
+        doAnswer(invocation -> {
+            var response = (ResponseEntity<?>) invocation.callRealMethod();
+            assertThat(response.getStatusCode().is2xxSuccessful()).isTrue();
+            doThrow(clockReadFailure()).doReturn(NOW).when(conversations).currentTime();
+            return response;
+        }).when(gateway).request(any());
+
+        error(post(fixture, UUID.randomUUID(), audio), 500, "INTERNAL_ERROR");
+        assertThat(count(fixture)).isOne();
+        assertThat(state(fixture)).isEqualTo("PROCESSING");
+        assertThat(turnError(fixture)).isNull();
+        assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
+        verify(gateway).request(any());
+        verifyNoInteractions(results);
+    }
+
+    private void afterContextRead(Consumer<AiTurnMetadata> afterRead) {
+        doAnswer(invocation -> {
+            var metadata = (AiTurnMetadata) invocation.callRealMethod();
+            afterRead.accept(metadata);
+            return metadata;
+        }).when(AopTestUtils.<AiTurnContextService>getUltimateTargetObject(context)).read(any());
+    }
+
+    private static ConversationException clockReadFailure() {
+        return new ConversationException(new DataAccessResourceFailureException("DB 시각 조회 시험용 오류"));
     }
 
     @Test
