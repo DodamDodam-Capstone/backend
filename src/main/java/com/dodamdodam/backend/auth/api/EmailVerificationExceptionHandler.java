@@ -2,6 +2,7 @@ package com.dodamdodam.backend.auth.api;
 
 import com.dodamdodam.backend.auth.exception.*;
 import com.dodamdodam.backend.global.error.*;
+import com.dodamdodam.backend.guardian.api.GuardianPinResetController;
 import com.dodamdodam.backend.guardian.api.GuardianPinSetupController;
 import com.dodamdodam.backend.guardian.api.GuardianUnlockController;
 import jakarta.servlet.http.HttpServletResponse;
@@ -13,7 +14,7 @@ import org.springframework.web.bind.annotation.*;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice(assignableTypes = {
         EmailVerificationController.class, SignupController.class,
-        GuardianPinSetupController.class, GuardianUnlockController.class
+        GuardianPinSetupController.class, GuardianPinResetController.class, GuardianUnlockController.class
 })
 public class EmailVerificationExceptionHandler {
     /** 이메일 증명과 증명 사용 경로의 오류를 고정 코드와 필드 목록으로 반환한다. */

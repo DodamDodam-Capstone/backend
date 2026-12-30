@@ -1,5 +1,6 @@
 package com.dodamdodam.backend.guardian.infrastructure;
 
+import com.dodamdodam.backend.auth.session.AuthStateUnavailableException;
 import com.dodamdodam.backend.guardian.exception.GuardianAccessException;
 import java.time.OffsetDateTime;
 import java.util.Optional;
@@ -84,6 +85,19 @@ public class GuardianAccessRepository {
                     WHERE setup_account_id = ? AND purpose IN ('PIN_SETUP', 'PIN_RESET')
                     AND token_consumed_at IS NULL AND invalidated_at IS NULL
                     """, accountId);
+    }
+
+    /** 계정과 PIN 행을 잠근 트랜잭션에서 기존 PIN과 버전을 함께 바꾼다. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void replacePin(UUID accountId, String hash) {
+        int changed = jdbc.update("""
+                UPDATE guardian_pins
+                SET pin_hash = ?, pin_version = pin_version + 1, updated_at = clock_timestamp()
+                WHERE account_id = ?
+                """, hash, accountId);
+        if (changed != 1) {
+            throw new AuthStateUnavailableException();
+        }
     }
 
     public record GuardianAccessState(long contextSessionVersion, long accountSessionVersion,
