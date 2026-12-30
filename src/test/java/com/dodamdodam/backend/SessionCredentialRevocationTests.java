@@ -1,10 +1,17 @@
 package com.dodamdodam.backend;
 
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -14,7 +21,10 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -29,6 +39,9 @@ class SessionCredentialRevocationTests {
 
     @Autowired
     private SessionSecurityRepository sessionSecurityRepository;
+
+    @Autowired
+    private PlatformTransactionManager transactions;
 
     @BeforeEach
     void clearCredentials() {
@@ -125,6 +138,23 @@ class SessionCredentialRevocationTests {
 
     @Test
     void revocationClearsOnlyCurrentUnconsumedPinCredentials() {
+        assertPinCredentialsCleared((accountId, contextId) -> {
+            assertThat(sessionSecurityRepository.revokeCurrentContext(accountId, contextId)).isTrue();
+            var stored = contextState(contextId);
+            assertThat(stored.get("revoked_at")).isNotNull();
+            assertThat(stored.get("setup_generation")).isEqualTo(3L);
+        });
+    }
+
+    @Test
+    void guardianLockClearsOnlyCurrentPendingPinCredentials() {
+        assertPinCredentialsCleared((accountId, contextId) -> {
+            sessionSecurityRepository.lockGuardian(accountId, contextId);
+            assertThat(contextState(contextId)).containsEntry("setup_generation", 4L).containsEntry("revoked_at", null);
+        });
+    }
+
+    private void assertPinCredentialsCleared(BiConsumer<UUID, UUID> operation) {
         var accountId = account();
         var contextId = context(accountId);
         var otherContext = context(accountId);
@@ -159,17 +189,20 @@ class SessionCredentialRevocationTests {
         preserve.add(publicChallenge(accountId, "RESET_PASSWORD"));
         var preservedStates = preserve.stream().map(this::proofState).toList();
 
-        assertThat(sessionSecurityRepository.revokeCurrentContext(accountId, contextId)).isTrue();
+        operation.accept(accountId, contextId);
 
         var stored = contextState(contextId);
-        assertThat(stored.get("revoked_at")).isNotNull();
         assertThat(stored.get("guardian_unlocked_until")).isNull();
         assertThat(stored.get("guardian_pin_version")).isNull();
         assertThat(stored.get("session_version")).isEqualTo(0L);
-        assertThat(stored.get("setup_generation")).isEqualTo(3L);
         assertThat(stored.get("expires_at")).isNull();
+        var invalidatedAt = proofState(revoke.getFirst()).get("invalidated_at");
+        assertThat(invalidatedAt).isNotNull();
+        if (stored.get("revoked_at") != null) {
+            assertThat(invalidatedAt).isEqualTo(stored.get("revoked_at"));
+        }
         for (var proof : revoke) {
-            assertThat(proofState(proof).get("invalidated_at")).isEqualTo(stored.get("revoked_at"));
+            assertThat(proofState(proof).get("invalidated_at")).isEqualTo(invalidatedAt);
         }
         assertThat(preserve.stream().map(this::proofState).toList()).isEqualTo(preservedStates);
         assertThat(contextState(otherContext)).isEqualTo(otherContextBefore);
@@ -219,6 +252,10 @@ class SessionCredentialRevocationTests {
         var proofBefore = proofState(proof);
 
         assertThat(sessionSecurityRepository.revokeCurrentContext(requestedAccount, requestedContext)).isFalse();
+        var account = requestedAccount;
+        var context = requestedContext;
+        assertThatThrownBy(() -> sessionSecurityRepository.lockGuardian(account, context))
+                .isInstanceOf(InsufficientAuthenticationException.class);
 
         assertThat(contextState(contextId)).isEqualTo(before);
         assertThat(proofState(proof)).isEqualTo(proofBefore);
@@ -241,6 +278,15 @@ class SessionCredentialRevocationTests {
 
     @Test
     void proofWriteFailureRollsBackContextAndGuardianRevocation() {
+        assertProofWriteRollback(sessionSecurityRepository::revokeCurrentContext);
+    }
+
+    @Test
+    void guardianLockRollsBackOnProofFailure() {
+        assertProofWriteRollback(sessionSecurityRepository::lockGuardian);
+    }
+
+    private void assertProofWriteRollback(BiConsumer<UUID, UUID> operation) {
         var accountId = account();
         var contextId = context(accountId);
         grantGuardian(contextId);
@@ -252,7 +298,7 @@ class SessionCredentialRevocationTests {
                 ALTER TABLE email_verifications ADD CONSTRAINT test_revoke_failure CHECK (invalidated_at IS NULL)
                 """);
         try {
-            assertThatThrownBy(() -> sessionSecurityRepository.revokeCurrentContext(accountId, contextId))
+            assertThatThrownBy(() -> operation.accept(accountId, contextId))
                     .isInstanceOf(DataIntegrityViolationException.class);
 
             assertThat(contextState(contextId)).isEqualTo(before);
@@ -261,6 +307,74 @@ class SessionCredentialRevocationTests {
         finally {
             jdbcTemplate.execute("ALTER TABLE email_verifications DROP CONSTRAINT test_revoke_failure");
         }
+    }
+
+    @Test
+    void repeatedLockRevokesNewProofOnly() {
+        var accountId = account();
+        var current = context(accountId);
+        jdbcTemplate.update("UPDATE session_security SET setup_generation = 3 WHERE id = ?", current);
+        var previous = verifiedPinProof(accountId, current, "PIN_SETUP");
+        sessionSecurityRepository.lockGuardian(accountId, current);
+        var first = proofState(previous);
+        assertThat(first.get("invalidated_at")).isNotNull();
+        var next = pinChallenge(accountId, current, "PIN_SETUP");
+        jdbcTemplate.update("UPDATE email_verifications SET setup_generation = 4 WHERE id = ?", next);
+
+        sessionSecurityRepository.lockGuardian(accountId, current);
+
+        assertThat(contextState(current).get("setup_generation")).isEqualTo(5L);
+        assertThat(proofState(next).get("invalidated_at")).isNotNull();
+        assertThat(proofState(previous)).isEqualTo(first);
+    }
+
+    @Test
+    void concurrentLocksSerialize() throws Exception {
+        var accountId = account();
+        var current = context(accountId);
+        jdbcTemplate.update("UPDATE session_security SET setup_generation = 3 WHERE id = ?", current);
+        var start = new CyclicBarrier(2);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            Callable<Void> lock = () -> {
+                start.await(5, TimeUnit.SECONDS);
+                sessionSecurityRepository.lockGuardian(accountId, current);
+                return null;
+            };
+            var first = workers.submit(lock);
+            var second = workers.submit(lock);
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+        }
+        assertThat(contextState(current).get("setup_generation")).isEqualTo(5L);
+    }
+
+    @Test
+    void guardianLockRechecksContextAfterWaiting() {
+        var accountId = account();
+        var current = context(accountId);
+        var proof = pinChallenge(accountId, current, "PIN_SETUP");
+        jdbcTemplate.update("UPDATE session_security SET expires_at = clock_timestamp() + interval '4 seconds' WHERE id = ?", current);
+        var before = contextState(current);
+        var proofBefore = proofState(proof);
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = new TransactionTemplate(transactions).execute(tx -> {
+                jdbcTemplate.queryForObject("SELECT id FROM email_verifications WHERE id = ? FOR UPDATE", UUID.class, proof);
+                int blocker = jdbcTemplate.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                var result = worker.submit(() -> sessionSecurityRepository.lockGuardian(accountId, current));
+                var wait = Awaitility.await().atMost(Duration.ofSeconds(8));
+                wait.until(() -> jdbcTemplate.queryForObject("""
+                        SELECT EXISTS (SELECT FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))
+                        """, Boolean.class, blocker));
+                wait.until(() -> jdbcTemplate.queryForObject(
+                        "SELECT clock_timestamp() >= expires_at FROM session_security WHERE id = ?", Boolean.class, current));
+                return result;
+            });
+            assertThatThrownBy(() -> pending.get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(InsufficientAuthenticationException.class);
+        }
+        assertThat(contextState(current)).isEqualTo(before);
+        assertThat(proofState(proof)).isEqualTo(proofBefore);
     }
 
     private Map<String, Object> contextState(UUID contextId) {

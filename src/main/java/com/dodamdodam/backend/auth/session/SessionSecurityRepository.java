@@ -150,6 +150,7 @@ public class SessionSecurityRepository {
         }
     }
 
+    /** 로그아웃·세션 교체 시 로그인 문맥과 미사용 PIN 자격을 함께 폐기하며, 유효한 문맥이 없으면 false를 반환한다. */
     @Transactional
     public boolean revokeCurrentContext(UUID accountId, UUID securityContextId) {
         var accountVersions = jdbcTemplate.queryForList(
@@ -163,13 +164,7 @@ public class SessionSecurityRepository {
         if (contexts.isEmpty()) {
             return false;
         }
-        jdbcTemplate.queryForList("""
-                SELECT id FROM email_verifications
-                WHERE setup_account_id = ? AND setup_session_binding = ?
-                  AND purpose IN ('PIN_SETUP', 'PIN_RESET')
-                  AND token_consumed_at IS NULL AND invalidated_at IS NULL
-                ORDER BY id FOR UPDATE
-                """, UUID.class, accountId, securityContextId);
+        lockPinCredentials(accountId, securityContextId);
 
         // 잠금을 기다린 시간을 반영하도록 모든 잠금 뒤 DB 시각을 읽는다.
         var revokedAt = jdbcTemplate.queryForObject("SELECT clock_timestamp()",
@@ -187,6 +182,39 @@ public class SessionSecurityRepository {
         return true;
     }
 
+    /** 로그인과 대화 연결을 보존하면서 현재 문맥의 보호자 확인과 미사용 PIN 자격만 폐기한다. */
+    @Transactional
+    public void lockGuardian(UUID accountId, UUID securityContextId) {
+        requireCurrentContextForUpdate(accountId, securityContextId);
+        lockPinCredentials(accountId, securityContextId);
+        // 인증 행을 기다리는 동안 유한 세션이 만료될 수 있다.
+        requireCurrentContextAfterLock(accountId, securityContextId);
+        int updated = jdbcTemplate.update("""
+                UPDATE session_security
+                SET guardian_unlocked_until = NULL, guardian_pin_version = NULL,
+                    setup_generation = setup_generation + 1
+                WHERE id = ? AND account_id = ? AND revoked_at IS NULL
+                  AND (expires_at IS NULL OR expires_at > clock_timestamp())
+                """, securityContextId, accountId);
+        if (updated != 1) {
+            throw new InsufficientAuthenticationException("로그인이 필요합니다.");
+        }
+        invalidatePinCredentials(accountId, securityContextId,
+                jdbcTemplate.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class));
+    }
+
+    /** 계정과 문맥을 잠근 뒤 두 PIN 목적의 미소비 인증 행을 같은 순서로 잠근다. */
+    private void lockPinCredentials(UUID accountId, UUID securityContextId) {
+        jdbcTemplate.queryForList("""
+                SELECT id FROM email_verifications
+                WHERE setup_account_id = ? AND setup_session_binding = ?
+                  AND purpose IN ('PIN_SETUP', 'PIN_RESET')
+                  AND token_consumed_at IS NULL AND invalidated_at IS NULL
+                ORDER BY id FOR UPDATE
+                """, UUID.class, accountId, securityContextId);
+    }
+
+    /** 현재 문맥의 미사용 인증번호와 발급된 토큰을 함께 무효화한다. */
     private void invalidatePinCredentials(UUID accountId, UUID securityContextId, OffsetDateTime revokedAt) {
         jdbcTemplate.update("""
                 UPDATE email_verifications SET invalidated_at = ?

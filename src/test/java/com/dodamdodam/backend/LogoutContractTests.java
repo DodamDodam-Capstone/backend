@@ -66,6 +66,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class LogoutContractTests {
 
     private static final String PATH = "/api/v1/auth/logout";
+    private static final String LOCK = "/api/v1/guardian/lock";
     private static final String PROBE = "/api/v1/logout-contract/probe";
 
     @Autowired private MockMvc mockMvc;
@@ -107,6 +108,69 @@ class LogoutContractTests {
         mockMvc.perform(get(PROBE).cookie(other.cookie())).andExpect(status().isNoContent());
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"application/json", "application/json;charset=UTF-8"})
+    void lockKeepsSessionWhileLogoutRevokesIt(String contentType) throws Exception {
+        var current = authenticated();
+        var csrf = csrf(current.cookie());
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            var call = lock(current, csrf);
+            if (contentType != null) {
+                call.contentType(contentType);
+            }
+            var response = mockMvc.perform(call).andExpect(status().isNoContent()).andReturn().getResponse();
+            assertHeaders(response);
+            assertThat(response.getContentAsByteArray()).isEmpty();
+            assertThat(response.getHeader("Location")).isNull();
+            assertThat(response.getHeaders("Set-Cookie")).noneMatch(value -> value.contains("Max-Age=0"));
+            assertThat(sessions.findById(current.sessionId()) != null).isTrue();
+            assertLocked(current, attempt);
+            mockMvc.perform(get(PROBE).cookie(current.cookie())).andExpect(status().isNoContent());
+        }
+        mockMvc.perform(logout(current, csrf)).andExpect(status().isNoContent());
+        assertRevoked(current);
+        error(get(PROBE).cookie(current.cookie()), 401, "AUTHENTICATION_REQUIRED");
+    }
+
+    @Test
+    void lockHonorsApiIpBudget() throws Exception {
+        var current = authenticated();
+        var csrf = csrf(current.cookie());
+        jdbc.update("""
+                UPDATE auth_rate_limits SET attempt_count = 300, window_started_at = clock_timestamp(),
+                    expires_at = clock_timestamp() + INTERVAL '60 seconds' WHERE action = 'API_IP'
+                """);
+        try {
+            var response = error(post(LOCK).cookie(current.cookie()), 429, "RATE_LIMITED");
+            assertThat(Long.parseLong(response.getHeader("Retry-After"))).isBetween(1L, 60L);
+            assertActive(current);
+        }
+        finally {
+            jdbc.update("DELETE FROM auth_rate_limits WHERE action = 'API_IP'");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"REVOKED", "EXPIRED"})
+    void lockRejectsInvalidSession(String state) throws Exception {
+        var current = authenticated();
+        var csrf = csrf(current.cookie());
+        if (state.equals("REVOKED")) {
+            jdbc.update("UPDATE session_security SET revoked_at = clock_timestamp() WHERE id = ?", current.contextId());
+        }
+        else {
+            jdbc.update("""
+                    UPDATE session_security SET created_at = clock_timestamp() - interval '1 minute',
+                        guardian_unlocked_until = NULL, guardian_pin_version = NULL,
+                        expires_at = clock_timestamp() - interval '1 second' WHERE id = ?
+                    """, current.contextId());
+        }
+        error(lock(current, csrf), 401, "AUTHENTICATION_REQUIRED");
+        assertThat(jdbc.queryForObject("SELECT setup_generation FROM session_security WHERE id = ?",
+                Long.class, current.contextId())).isZero();
+    }
+
     static Stream<Arguments> rejectedRequests() {
         return Stream.of(
                 Arguments.of("{}", "application/json", true, "valid", 400, "VALIDATION_FAILED"),
@@ -129,9 +193,21 @@ class LogoutContractTests {
     @MethodSource("rejectedRequests")
     void rejectionUsesContractPriorityWithoutRevokingSession(String body, String type, boolean loggedIn,
             String csrfMode, int expectedStatus, String code) throws Exception {
+        assertRejected(PATH, body, type, loggedIn, csrfMode, expectedStatus, code);
+    }
+
+    @ParameterizedTest(name = "lock validation case {index}")
+    @MethodSource("rejectedRequests")
+    void lockRejectsInvalidRequestsWithoutClearingAccess(String body, String type, boolean loggedIn,
+            String csrfMode, int expectedStatus, String code) throws Exception {
+        assertRejected(LOCK, body, type, loggedIn, csrfMode, expectedStatus, code);
+    }
+
+    private void assertRejected(String path, String body, String type, boolean loggedIn,
+            String csrfMode, int expectedStatus, String code) throws Exception {
         var current = loggedIn ? authenticated() : null;
         var csrf = csrf(current == null ? null : current.cookie());
-        var call = post(PATH).content(body.getBytes(StandardCharsets.UTF_8));
+        var call = post(path).content(body.getBytes(StandardCharsets.UTF_8));
         if (current != null) call.cookie(current.cookie());
         if (type != null) call.header("Content-Type", type);
         if (!csrfMode.equals("missing")) {
@@ -169,10 +245,15 @@ class LogoutContractTests {
     @ParameterizedTest
     @CsvSource({"0,204", "2,400", "16384,400", "16385,413"})
     void chunkedRequestsWithoutContentLengthUseActualBytes(int size, int expectedStatus) throws Exception {
+        assertChunkedRequest(PATH, size, expectedStatus);
+        assertChunkedRequest(LOCK, size, expectedStatus);
+    }
+
+    private void assertChunkedRequest(String path, int size, int expectedStatus) throws Exception {
         var current = authenticated();
         var csrf = csrf(current.cookie());
         byte[] body = " ".repeat(size).getBytes(StandardCharsets.UTF_8);
-        var call = HttpRequest.newBuilder(URI.create("http://localhost:" + port + PATH))
+        var call = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                 .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
                 .header("X-XSRF-TOKEN", csrf.token())
                 .header("Cookie", "JSESSIONID=" + current.cookie().getValue() + "; XSRF-TOKEN=" + csrf.cookie().getValue())
@@ -186,6 +267,10 @@ class LogoutContractTests {
                 assertThat(code).isEqualTo(expectedStatus == 413 ? "REQUEST_TOO_LARGE" : "VALIDATION_FAILED");
                 assertActive(current);
             }
+            else if (path.equals(LOCK)) {
+                assertThat(response.body()).isEmpty();
+                assertLocked(current, 1);
+            }
             else {
                 assertThat(response.body()).isEmpty();
                 assertRevoked(current);
@@ -196,11 +281,21 @@ class LogoutContractTests {
     @ParameterizedTest
     @ValueSource(strings = {"session_security", "email_verifications"})
     void businessFailureRollsBackAndKeepsFrameworkSession(String table) throws Exception {
+        assertWriteFailure(PATH, table);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"session_security", "email_verifications"})
+    void lockWriteFailureReturns503(String table) throws Exception {
+        assertWriteFailure(LOCK, table);
+    }
+
+    private void assertWriteFailure(String path, String table) throws Exception {
         var current = authenticated();
         var csrf = csrf(current.cookie());
         createFailureTrigger(table, "UPDATE");
         try {
-            error(logout(current, csrf), 503, "AUTH_STATE_UNAVAILABLE");
+            error(path.equals(LOCK) ? lock(current, csrf) : logout(current, csrf), 503, "AUTH_STATE_UNAVAILABLE");
             assertActive(current);
             assertThat(sessions.findById(current.sessionId()) != null).as("native cleanup did not run").isTrue();
             mockMvc.perform(get(PROBE).cookie(current.cookie())).andExpect(status().isNoContent());
@@ -238,6 +333,10 @@ class LogoutContractTests {
         assertThat(response.getHeader("Location")).isNull();
         assertActive(current);
         mockMvc.perform(get(PROBE).cookie(current.cookie())).andExpect(status().isNoContent());
+    }
+
+    private MockHttpServletRequestBuilder lock(Fixture current, Csrf csrf) {
+        return post(LOCK).cookie(current.cookie(), csrf.cookie()).header("X-XSRF-TOKEN", csrf.token());
     }
 
     private MockHttpServletRequestBuilder logout(Fixture current, Csrf csrf) {
@@ -279,13 +378,23 @@ class LogoutContractTests {
     }
 
     private void assertActive(Fixture fixture) {
-        var row = jdbc.queryForMap("SELECT revoked_at, guardian_unlocked_until, guardian_pin_version "
+        var row = jdbc.queryForMap("SELECT revoked_at, guardian_unlocked_until, guardian_pin_version, setup_generation "
                 + "FROM session_security WHERE id = ?", fixture.contextId());
+        assertThat(row.get("setup_generation")).isEqualTo(0L);
         assertThat(row.get("revoked_at")).isNull();
         assertThat(row.get("guardian_unlocked_until")).isNotNull();
         assertThat(row.get("guardian_pin_version")).isEqualTo(3L);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM email_verifications WHERE setup_session_binding = ? "
                 + "AND invalidated_at IS NULL", Integer.class, fixture.contextId())).isEqualTo(2);
+    }
+
+    private void assertLocked(Fixture fixture, long generation) {
+        var row = jdbc.queryForMap("SELECT revoked_at, guardian_unlocked_until, guardian_pin_version, setup_generation "
+                + "FROM session_security WHERE id = ?", fixture.contextId());
+        assertThat(row).containsEntry("setup_generation", generation).containsEntry("revoked_at", null)
+                .containsEntry("guardian_unlocked_until", null).containsEntry("guardian_pin_version", null);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM email_verifications WHERE setup_session_binding = ? "
+                + "AND invalidated_at IS NOT NULL", Integer.class, fixture.contextId())).isEqualTo(2);
     }
 
     private void assertRevoked(Fixture fixture) {

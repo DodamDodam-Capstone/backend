@@ -22,6 +22,7 @@ import java.util.UUID;
 import org.jspecify.annotations.NullMarked;
 import org.springframework.boot.security.autoconfigure.web.servlet.SecurityFilterProperties;
 import org.springframework.core.Ordered;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.InsufficientAuthenticationException;
@@ -40,7 +41,7 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
 
     private static final String RESPONSE_ACCESS = ChildHomeResponseFilter.class.getName() + ".access";
     private static final RequestMatcher HOME = PathPatternRequestMatcher.withDefaults()
-            .matcher(HttpMethod.GET, "/api/v1/children/{childId}/home");
+            .matcher("/api/v1/children/{childId}/home");
     private final int order;
     private final AuthenticatedSessionService authentication;
     private final ChildHomeService homes;
@@ -71,10 +72,11 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
         request.setAttribute(RESPONSE_ACCESS, new ResponseAccess(session, childId));
     }
 
-    /** 정확한 홈 GET 이외의 응답은 감싸지 않는다. */
+    /** 정확한 홈 경로의 GET과 HEAD 응답만 감싼다. */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !HOME.matches(request);
+        var method = request.getMethod();
+        return !(HttpMethod.GET.matches(method) || HttpMethod.HEAD.matches(method)) || !HOME.matches(request);
     }
 
     /** 동기 MVC 본문을 보류하고 성공 표식이 있는 200만 최신 JSON으로 교체한다. */
@@ -100,7 +102,11 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
                     reject(cached, rejection);
                 }
             }
-            cached.copyBodyToResponse();
+            if (HttpMethod.HEAD.matches(request.getMethod())) {
+                completeHead(response, cached);
+            } else {
+                cached.copyBodyToResponse();
+            }
         }
         catch (ServletException | IOException | RuntimeException failure) {
             if (!response.isCommitted()) {
@@ -110,6 +116,19 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
         }
         finally {
             request.removeAttribute(RESPONSE_ACCESS);
+        }
+    }
+
+    /** 서블릿 반환 뒤에는 HEAD의 성공·오류 JSON을 복사하지 않고 최종 표현의 길이만 전달한다. */
+    private void completeHead(HttpServletResponse response, ContentCachingResponseWrapper cached) {
+        if (response.isCommitted() || response.getHeader(HttpHeaders.TRANSFER_ENCODING) != null) {
+            return;
+        }
+        int size = cached.getContentSize();
+        // 서블릿이 본문 없이 길이만 기록한 경우에도 그 값을 보존한다.
+        var length = size > 0 ? Integer.toString(size) : cached.getHeader(HttpHeaders.CONTENT_LENGTH);
+        if (length != null) {
+            response.setHeader(HttpHeaders.CONTENT_LENGTH, length);
         }
     }
 

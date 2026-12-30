@@ -21,7 +21,7 @@ SCRUM-85의 아이 Home, SCRUM-86의 공통 대화 기반과 SCRUM-88의 내부 
 | [ChildHomeController](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeController.java) | Home GET·인증/UUID/소유권·200 data envelope·성공 표식 |
 | [ChildHomeService](../src/main/java/com/dodamdodam/backend/home/application/ChildHomeService.java) | `getHome`의 잠금·조건부 정리·현재 시간/상태/연결 재검사 |
 | [ChildHome](../src/main/java/com/dodamdodam/backend/home/dto/ChildHome.java) | 공개 7필드·nickname 인사·KST 등록일 포함 계산·availability·고정 메뉴 |
-| [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | 성공 본문 보류·별도 Tx의 최신 Home 교체·공통 인증 오류 연결 |
+| [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Home GET·HEAD 응답 재검사·별도 Tx의 최신 Home 조회·공통 인증 오류 연결 |
 | [ConversationController](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationController.java) | 시작·이어하기·종료 요청, 공통 접근 검증과 응답 보호 표식 |
 | [ConversationResumeService](../src/main/java/com/dodamdodam/backend/conversation/application/ConversationResumeService.java) | `resume`으로 당일 ACTIVE를 복원하고 `verifyResumeResponse`로 전송 직전 연결과 권한을 재검사 |
 | [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | 이어하기·종료 본문 0바이트 검사, 전송 직전 권한 확인과 종료·발화 응답 교체 |
@@ -588,12 +588,26 @@ DB 무쓰기라는 뜻은 아니다. 테이블·migration·새 SQL·인증/대�
 ### 응답 직전 재검사
 
 `ChildHomeController`는 최초 조회 성공 후 검증된 문맥·childId를 request 표식으로 남긴다.
-`ChildHomeResponseFilter`는 Security order+2에 한 번 등록하고 Home GET의 본문을 캐싱한다.
-성공 표식이 있는 200만 현재 인증을 다시 검증하고, 최초 조회와 별도 Tx로 `getHome`을 호출한다.
-최신 Home을 다시 직렬화하여 본문과 Content-Length를 함께 교체한다. 자정·CLOSING·ENDED·연결 소실은
-최신 상태의 200이며 인증 무효/확인 장애는 이전 성공 본문·갱신 쿠키를 제거한 뒤 기존 401/503으로 처리한다.
-오류 응답이나 다른 API를 다시 조회하지 않는다. 등록 순서·공통 헤더·캐시와 writer/flush 처리의 상세는
+`ChildHomeResponseFilter`는 Security order+2에 한 번 등록하고 정확한 Home 경로의 GET·HEAD 응답을 캐싱한다.
+성공 표식이 있는 200에서 요청 세션의 인증을 최초 문맥과 대조하고, JDBC 저장 세션을 확인한 뒤
+최초 조회와 별도 Tx로 `getHome`을 호출해 자녀 접근 권한과 최신 홈 상태를 재검사한다.
+GET은 최신 JSON과 `Content-Length`를 전달하며, HEAD의 성공·오류 응답은 본문 0바이트로 전송한다.
+HEAD의 `Content-Length`는 응답 표현의 바이트 길이를 나타낸다. 자녀 삭제는 기존 404로 처리한다.
+인증 무효·확인 장애는 이전 성공 본문·길이·갱신 쿠키를 제거한 뒤 공통 처리기의 401·503으로 처리한다.
+등록 순서·공통 헤더·캐시와 writer/flush 처리의 상세는
 [개발환경 §10.6](DEVELOPMENT_SETUP.md#106-필터-실행-순서와-변경-기준)을 따른다.
+
+#### SCRUM-202 회귀 검증
+
+커밋 `3000705`에서 Home HEAD를 재검사 대상으로 추가했다. 후속 검증은 같은 `ResponseGate`로 최초 조회가
+커밋된 뒤 변경 순서를 제어했다. 실제 HTTP에서 정상 HEAD 200, 자녀 삭제 후 HEAD 404, JDBC 세션 삭제 후
+HEAD 401의 본문이 모두 0바이트였다. 같은 자녀 삭제 경합의 GET은 기존 `RESOURCE_NOT_FOUND` JSON을 반환했다.
+필터 단위 테스트는 HEAD 500 전환에서 오류 표현의 길이와 공통 헤더·다른 쿠키가 남고, 이전 성공 본문·`Location`·
+세션 갱신 쿠키가 제거되는 것을 확인했다.
+
+`./gradlew test --tests "com.dodamdodam.backend.home.*"`는 기존 GET 최신 JSON·세션 무효화·상태 및 시간 경계와
+필터 등록 순서·경로 격리를 포함해 308개를 통과했다. PostgreSQL Testcontainers를 사용한
+`./gradlew clean check --offline --no-daemon`은 2,259개를 통과했다. 두 실행 모두 실패·건너뜀은 0개였다.
 
 ### FE 연동과 후속 Task 경계
 
