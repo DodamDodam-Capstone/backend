@@ -1,21 +1,27 @@
 package com.dodamdodam.backend.conversation.infrastructure;
 
 import static com.dodamdodam.backend.conversation.exception.VoiceValidationException.Reason.*;
+import static com.dodamdodam.backend.conversation.infrastructure.VoiceToolExitFixture.child;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
-import java.net.URISyntaxException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class VoiceProcessRunnerTests {
 
@@ -84,43 +90,51 @@ class VoiceProcessRunnerTests {
         assertThat(runner.runCheckingFirstLine(child("version"), deadline(5), "test-tool version 1"::equals)).isTrue();
     }
 
+    @EnabledOnOs(OS.LINUX)
+    @ParameterizedTest
+    @ValueSource(strings = {"", "public-result\n", "public-result\ntruncated-record"})
+    void detectsExit137BeforeValidatingTheFinalRecord(String output, @TempDir Path scratch) throws Exception {
+        var pidFile = scratch.resolve("process-id");
+        var lines = new ArrayList<String>();
+        assertThatThrownBy(() -> runner.run(child("exit", "137", output, pidFile.toString()), deadline(5), line -> {
+            if (!"public-result".equals(line)) {
+                throw new VoiceValidationException(INVALID_AUDIO);
+            }
+            lines.add(line);
+        })).isInstanceOfSatisfying(VoiceValidationException.class, error -> {
+            assertThat(error.reason()).isEqualTo(PROCESS_UNAVAILABLE);
+            assertThat(error).hasMessage("음성 검증 실패: PROCESS_UNAVAILABLE").hasNoCause();
+        });
+        assertThat(lines).hasSize(output.isEmpty() ? 0 : 1);
+        var pid = Long.parseLong(Files.readString(pidFile));
+        assertThat(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)).isFalse();
+    }
+
+    @DisabledOnOs(OS.LINUX)
+    @Test
+    void keepsExit137AsAnOrdinaryFailureOutsideLinux() {
+        assertThat(runner.run(child("exit", "137", "", ""), deadline(5), _ -> {})).isFalse();
+    }
+
+    @Test
+    void validatesTheFinalRecordWithoutANewlineAfterSuccessfulExit() {
+        var lines = new ArrayList<String>();
+        assertThat(runner.run(child("exit", "0", "public-result", ""), deadline(5), lines::add)).isTrue();
+        assertThat(lines).containsExactly("public-result");
+    }
+
+    @Test
+    void reapsProcessAfterACompleteRecordFailsValidation() {
+        var pid = new AtomicLong();
+        assertThatThrownBy(() -> runner.run(child("hang"), deadline(5), line -> {
+            pid.set(Long.parseLong(line));
+            throw new VoiceValidationException(TOO_LONG);
+        })).isInstanceOfSatisfying(VoiceValidationException.class, error -> assertThat(error.reason()).isEqualTo(TOO_LONG));
+        assertThat(pid.get()).isPositive();
+        assertThat(ProcessHandle.of(pid.get()).map(ProcessHandle::isAlive).orElse(false)).isFalse();
+    }
+
     private long deadline(int seconds) {
         return System.nanoTime() + Duration.ofSeconds(seconds).toNanos();
-    }
-
-    private List<String> child(String behavior) {
-        Path java = Path.of(System.getProperty("java.home"), "bin", "java");
-        // Windows에서도 셸을 거치지 않고 같은 JVM을 직접 실행한다.
-        if (System.getProperty("os.name").startsWith("Windows")) {
-            java = java.resolveSibling("java.exe");
-        }
-        try {
-            var classes = Path.of(Child.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            return List.of(java.toString(), "-cp", classes.toString(), Child.class.getName(), behavior);
-        }
-        catch (URISyntaxException failure) {
-            throw new AssertionError(failure);
-        }
-    }
-
-    public static class Child {
-        static void main(String[] args) throws InterruptedException {
-            switch (args[0]) {
-                case "hang" -> {
-                    System.out.println(ProcessHandle.current().pid());
-                    Thread.sleep(30_000);
-                }
-                case "flood" -> System.out.print("sample-private-data".repeat(100_000));
-                case "version" -> {
-                    System.out.println("test-tool version 1");
-                    System.out.println("build options ".repeat(100));
-                }
-                case "stderr" -> {
-                    System.err.print("sample-private-data".repeat(100_000));
-                    System.out.println("public-result");
-                }
-                default -> throw new IllegalArgumentException();
-            }
-        }
     }
 }

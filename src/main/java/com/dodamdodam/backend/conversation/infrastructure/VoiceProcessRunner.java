@@ -21,6 +21,8 @@ final class VoiceProcessRunner {
 
     private static final int MAX_OUTPUT = 4 * 1024 * 1024;
     private static final int MAX_LINE = 1024;
+    private static final int LINUX_TOOL_FAILURE_EXIT_CODE = 137;
+    private static final boolean LINUX = "Linux".equals(System.getProperty("os.name"));
 
     /** 고정 인자로 실행하며 stdout 소비자가 없으면 전체 출력을 제한된 크기로 읽어 버린다. */
     boolean run(List<String> command, long deadline, Consumer<String> stdout) {
@@ -42,12 +44,21 @@ final class VoiceProcessRunner {
             process.getOutputStream().close();
             Thread.startVirtualThread(output);
             Thread.startVirtualThread(errors);
-            output.get(remaining(deadline), TimeUnit.NANOSECONDS);
-            boolean hasError = errors.get(remaining(deadline), TimeUnit.NANOSECONDS);
+            var captured = output.get(remaining(deadline), TimeUnit.NANOSECONDS);
+            boolean hasError = errors.get(remaining(deadline), TimeUnit.NANOSECONDS).hasBytes();
             if (!process.waitFor(remaining(deadline), TimeUnit.NANOSECONDS)) {
                 throw new VoiceValidationException(PROCESS_TIMEOUT);
             }
-            return process.exitValue() == 0 && !hasError;
+            // 회수하기 전에 확인한 Linux 137은 원인을 단정하지 않고 실행 장애로 분류한다.
+            int exitCode = process.exitValue();
+            if (LINUX && exitCode == LINUX_TOOL_FAILURE_EXIT_CODE) {
+                throw new VoiceValidationException(PROCESS_UNAVAILABLE);
+            }
+            if (exitCode == 0 && captured.trailingLine() != null) {
+                remaining(deadline);
+                validateTrailingLine(stdout, captured.trailingLine());
+            }
+            return exitCode == 0 && !hasError;
         }
         catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
@@ -93,8 +104,8 @@ final class VoiceProcessRunner {
         }
     }
 
-    /** stdout의 짧은 레코드만 전달하며 stderr 원문은 보관하지 않는다. */
-    private boolean readOutput(InputStream stream, Consumer<String> consumer, boolean firstLineOnly) throws IOException {
+    /** 완료된 stdout 줄을 전달하고, 줄바꿈 없이 끝난 마지막 줄은 종료 상태 확인까지 보류한다. */
+    private StreamOutput readOutput(InputStream stream, Consumer<String> consumer, boolean firstLineOnly) throws IOException {
         try (var input = new BufferedInputStream(stream)) {
             byte[] line = consumer == null ? null : new byte[MAX_LINE];
             int length = 0;
@@ -119,10 +130,21 @@ final class VoiceProcessRunner {
                     line[length++] = (byte) value;
                 }
             }
-            if (length > 0) {
-                consumer.accept(new String(line, 0, length, StandardCharsets.US_ASCII).strip());
-            }
-            return total > 0;
+            var trailingLine = length > 0 ? new String(line, 0, length, StandardCharsets.US_ASCII).strip() : null;
+            return new StreamOutput(total > 0, trailingLine);
+        }
+    }
+
+    /** 직접 전달하는 마지막 줄에도 출력 작업과 같은 예외 분류를 적용한다. */
+    private void validateTrailingLine(Consumer<String> stdout, String trailingLine) {
+        try {
+            stdout.accept(trailingLine);
+        }
+        catch (VoiceValidationException failure) {
+            throw failure;
+        }
+        catch (RuntimeException ignored) {
+            throw new VoiceValidationException(PROCESS_UNAVAILABLE);
         }
     }
 
@@ -173,4 +195,6 @@ final class VoiceProcessRunner {
             throw new VoiceValidationException(PROCESS_UNAVAILABLE);
         }
     }
+
+    private record StreamOutput(boolean hasBytes, String trailingLine) { }
 }

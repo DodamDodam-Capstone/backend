@@ -23,6 +23,9 @@ import com.dodamdodam.backend.conversation.infrastructure.ConversationTurnReposi
 import com.dodamdodam.backend.conversation.infrastructure.VoiceAudioValidator;
 import com.dodamdodam.backend.conversation.infrastructure.VoiceDecoderCleanupFixture;
 import com.dodamdodam.backend.conversation.infrastructure.VoiceDecoderCleanupFixture.DecodeOutcome;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceToolExitFixture;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceToolExitFixture.Output;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceToolExitFixture.Stage;
 import com.dodamdodam.backend.conversation.infrastructure.VoiceUploadAdmission;
 import jakarta.servlet.Filter;
 import jakarta.servlet.ServletException;
@@ -65,6 +68,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -114,6 +118,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -199,6 +204,8 @@ class VoiceTurnPostTests {
     @BeforeEach
     void setTime() {
         doReturn(NOW).when(conversations).currentTime();
+        // 같은 주소의 이전 테스트가 소비한 전역 예산을 다음 테스트에 넘기지 않는다.
+        jdbc.update("DELETE FROM auth_rate_limits WHERE action = 'API_IP'");
         multipartRequests.clear();
     }
 
@@ -1597,6 +1604,43 @@ class VoiceTurnPostTests {
             assertUploadFilesCleaned();
             assertThat(scratch).isEmptyDirectory();
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "PROBE, 137, NONE", "PROBE, 137, RECORD", "PROBE, 137, TRUNCATED",
+            "DECODE, 137, NONE", "DECODE, 137, RECORD", "DECODE, 137, TRUNCATED",
+            "PROBE, 183, NONE", "PROBE, 187, TRUNCATED", "DECODE, 183, TRUNCATED", "DECODE, 187, NONE"
+    })
+    void distinguishesToolExitFromInvalidInputAndReturnsUploadResources(Stage stage, int exitCode, Output toolOutput,
+            @TempDir Path scratch) throws Exception {
+        assumeTrue(exitCode != 137 || OS.LINUX.isCurrentOs(), "137의 실행 장애 분류는 Linux에 적용한다.");
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var tool = new VoiceToolExitFixture(scratch, stage, exitCode, toolOutput);
+        doAnswer(invocation -> {
+            tool.validate(invocation.getArgument(0));
+            return null;
+        }).when(validator).validate(any(byte[].class));
+
+        var response = post(fixture, key, audio);
+        if (exitCode == 137) {
+            error(response, 500, "INTERNAL_ERROR");
+        } else {
+            error(response, 415, "AUDIO_FORMAT_UNSUPPORTED");
+        }
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+        verify(uploads, timeout(5000)).release();
+        assertThat(scratch).isEmptyDirectory();
+        assertUploadFilesCleaned();
+
+        tool.recover();
+        accepted(post(fixture, key, audio), fixture, key);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(2)).release();
+        assertThat(scratch).isEmptyDirectory();
+        assertUploadFilesCleaned();
     }
 
     private Fixture fixture(boolean linked) {
