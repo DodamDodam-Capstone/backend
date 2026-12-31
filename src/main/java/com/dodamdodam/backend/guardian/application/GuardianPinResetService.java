@@ -38,7 +38,7 @@ public class GuardianPinResetService {
         this.pins = pins;
     }
 
-    /** 재인증 토큰 소비와 PIN 교체, 다른 PIN 증명 폐기를 함께 커밋한다. */
+    /** 마지막 쓰기 후에도 세션이 유효할 때만 토큰 소비, PIN 교체, 다른 PIN 증명 폐기를 함께 커밋한다. */
     @Transactional
     public void reset(AuthenticatedSession current, GuardianPinResetRequest input, String sessionId) {
         var accountId = current.accountId();
@@ -62,5 +62,8 @@ public class GuardianPinResetService {
         authentication.requireCurrentStoredSession(sessionId, current);
         guardian.replacePin(accountId, hash);
         proofs.invalidateAccountPinProofs(accountId);
+
+        // PIN 교체와 증명 폐기도 잠금을 기다릴 수 있어 커밋 전에 세션을 다시 확인한다.
+        authentication.requireCurrentStoredSession(sessionId, current);
     }
 }

@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -425,18 +426,24 @@ class GuardianPinResetHttpTests {
                 Boolean.class, sibling)).isTrue();
     }
 
-    @ParameterizedTest(name = "잠금 대기 중 Spring Session {0}")
-    @ValueSource(strings = {"DELETED", "EXPIRED"})
-    void waitingResetRollsBackWhenStoredSessionIsLost(String state) throws Exception {
+    @ParameterizedTest(name = "{0} 잠금 대기 중 Spring Session {1}")
+    @CsvSource({"PROOF, DELETED", "PROOF, EXPIRED", "PIN_WRITE, DELETED", "PIN_WRITE, EXPIRED"})
+    void waitingResetRollsBackWhenStoredSessionIsLost(String waitPoint, String state) throws Exception {
         var proof = issue(owner, "PIN_RESET");
         var other = login(account);
         var sibling = issue(other, "PIN_RESET");
+        boolean pinWrite = waitPoint.equals("PIN_WRITE");
         try (var client = HttpClient.newHttpClient()) {
             var request = httpPost(owner, RESET, BODY.formatted(proof.token()));
             var pending = new TransactionTemplate(transactions).execute(tx -> {
-                jdbc.queryForObject("SELECT id FROM email_verifications WHERE id=? FOR UPDATE", UUID.class, proof.id());
+                if (pinWrite) {
+                    // SELECT FOR UPDATE는 통과시키고 세션 재검증 이후의 PIN 쓰기만 막는다.
+                    jdbc.execute("LOCK TABLE guardian_pins IN SHARE MODE");
+                } else {
+                    jdbc.queryForObject("SELECT id FROM email_verifications WHERE id=? FOR UPDATE", UUID.class, proof.id());
+                }
                 var response = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
-                assertThat(waitingForLock(response)).as("인증을 통과한 요청이 증명 행 잠금을 기다려야 함").isTrue();
+                assertThat(waitingForLock(response, pinWrite)).as("%s 잠금 대기 확인", waitPoint).isTrue();
                 // 업무 문맥은 유지하고, 요청이 이미 읽은 Spring 세션만 무효화한다.
                 if (state.equals("DELETED")) {
                     sessions.deleteById(owner.sessionId());
@@ -477,11 +484,13 @@ class GuardianPinResetHttpTests {
     }
 
     // 지연 시간 추측 대신 다른 트랜잭션이 실제로 이 잠금을 기다리는지 PostgreSQL에서 확인한다.
-    private boolean waitingForLock(Future<?> request) {
+    private boolean waitingForLock(Future<?> request, boolean pinWrite) {
         int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
         await().atMost(Duration.ofSeconds(8)).until(() -> request.isDone() || jdbc.queryForObject("""
-                SELECT EXISTS (SELECT FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))
-                """, Boolean.class, blocker));
+                SELECT EXISTS (SELECT FROM pg_locks
+                    WHERE NOT granted AND ? = ANY(pg_blocking_pids(pid))
+                      AND (NOT ? OR (relation='guardian_pins'::regclass AND mode='RowExclusiveLock')))
+                """, Boolean.class, blocker, pinWrite));
         return !request.isDone();
     }
 
@@ -490,7 +499,7 @@ class GuardianPinResetHttpTests {
         var waited = new TransactionTemplate(transactions).execute(tx -> {
             holdLock.run();
             Thread.startVirtualThread(request);
-            if (!waitingForLock(request)) {
+            if (!waitingForLock(request, false)) {
                 return false;
             }
             if (waitForExpiry) {
