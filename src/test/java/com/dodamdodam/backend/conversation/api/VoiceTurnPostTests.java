@@ -1476,16 +1476,49 @@ class VoiceTurnPostTests {
     })
     void rejectsConflictingDispositionsInEitherOrderAndAllowsRetry(String field, String conflicting, boolean conflictFirst)
             throws Exception {
+        var normal = "clientRequestId".equals(field) ? KEY_DISPOSITION : AUDIO_DISPOSITION;
+        var nextHeader = "\r\ncOnTeNt-DiSpOsItIoN: ";
+        var dispositions = conflictFirst ? conflicting + nextHeader + normal : normal + nextHeader + conflicting;
+        assertInvalidDispositionAndRetry(field, dispositions);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "clientRequestId|form-data; name=other; NaMe=clientRequestId",
+            "clientRequestId|form-data; name=clientRequestId; NaMe=other",
+            "clientRequestId|form-data; name=clientRequestId; NAME=clientRequestId",
+            "audio|form-data; name=other; NaMe=audio; filename=test.webm",
+            "audio|form-data; name=audio; NaMe=other; filename=test.webm",
+            "audio|form-data; name=audio; NAME=audio; filename=test.webm",
+            "audio|form-data; name=audio; filename=first.webm; FILENAME=second.webm",
+            "audio|form-data; name=audio; filename=second.webm; FILENAME=first.webm",
+            "audio|form-data; name=audio; filename=first.webm; FILENAME=first.webm",
+            "audio|form-data; name=audio; filename=first.webm; FILENAME*=UTF-8''second.webm",
+            "audio|form-data; name=audio; filename*=UTF-8''second.webm; FILENAME=first.webm",
+            "audio|form-data; name=audio; filename*=UTF-8''first.webm; FILENAME*=UTF-8''first.webm",
+            "clientRequestId|form-data; name=clientRequestId; filename*=UTF-8''key.txt"
+    })
+    void rejectsRepeatedDispositionParametersAndAllowsRetry(String field, String disposition) throws Exception {
+        assertInvalidDispositionAndRetry(field, disposition);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "clientRequestId|form-data; name=clientRequestId; name*=UTF-8''other",
+            "audio|form-data; name=audio; name*=UTF-8''other; filename=test.webm"
+    })
+    void rejectsExtendedPartNameWhenContainerSelectsAnotherField(String field, String disposition) throws Exception {
+        assertInvalidDispositionAndRetry(field, disposition);
+    }
+
+    private void assertInvalidDispositionAndRetry(String field, String disposition) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
         var token = csrf(fixture);
         var filesAtRelease = uploadFilesAtSlotRelease();
         boolean keyPart = "clientRequestId".equals(field);
-        var normal = keyPart ? KEY_DISPOSITION : AUDIO_DISPOSITION;
-        var nextHeader = "\r\ncOnTeNt-DiSpOsItIoN: ";
-        var dispositions = conflictFirst ? conflicting + nextHeader + normal : normal + nextHeader + conflicting;
-        var invalid = keyPart ? multipartWithDispositions(key, dispositions, null)
-                : multipartWithDispositions(key, null, dispositions);
+        var invalid = keyPart ? multipartWithDispositions(key, disposition, null)
+                : multipartWithDispositions(key, null, disposition);
 
         var rejected = send(fixture, invalid, token, true);
 
@@ -1516,7 +1549,12 @@ class VoiceTurnPostTests {
     @CsvSource(delimiter = '|', value = {
             "FoRm-DaTa; name=\"clientRequestId\"|FoRm-DaTa; name=\"audio\"; filename=\"t.webm\"",
             "form-data \t; \tname=\"clientRequestId\"|form-data\t ;\t name=\"audio\" \t;\tfilename=\"t.webm\"",
-            "|form-data; filename=\"t.webm\"; name=\"audio\""
+            "|form-data; filename=\"t.webm\"; name=\"audio\"",
+            "|form-data; name=\"audio\"; filename=\"clip; name=demo.webm\"",
+            "|form-data; name=\"audio\"; filename=\"clip\\\"; name=demo\\\\take.webm\"",
+            "|form-data; name=\"audio\"; filename*=UTF-8''clip%3Btake.webm",
+            "form-data; name*=UTF-8''other; name=clientRequestId|",
+            "|form-data; name*=UTF-8''other; name=audio; filename=test.webm"
     })
     void acceptsEquivalentFormDataDispositions(String keyDisposition, String audioDisposition) throws Exception {
         var fixture = fixture(true);
