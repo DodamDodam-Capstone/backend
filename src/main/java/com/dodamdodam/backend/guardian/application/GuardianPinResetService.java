@@ -7,6 +7,7 @@ import com.dodamdodam.backend.auth.infrastructure.EmailVerificationAccountReposi
 import com.dodamdodam.backend.auth.infrastructure.EmailVerificationRepository;
 import com.dodamdodam.backend.auth.session.AuthStateUnavailableException;
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
+import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.guardian.dto.GuardianPinResetRequest;
 import com.dodamdodam.backend.guardian.infrastructure.GuardianAccessRepository;
@@ -16,17 +17,20 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class GuardianPinResetService {
     private final SessionSecurityRepository sessions;
+    private final AuthenticatedSessionService authentication;
     private final EmailVerificationAccountRepository accounts;
     private final EmailVerificationService verification;
     private final EmailVerificationRepository proofs;
     private final GuardianAccessRepository guardian;
     private final GuardianPinHasher pins;
 
-    /** 인증 문맥, 이메일 증명, PIN 저장에 필요한 의존성을 연결한다. */
-    public GuardianPinResetService(SessionSecurityRepository sessions, EmailVerificationAccountRepository accounts,
+    /** 저장 세션과 인증 문맥 확인, 이메일 증명, PIN 저장에 필요한 의존성을 연결한다. */
+    public GuardianPinResetService(SessionSecurityRepository sessions, AuthenticatedSessionService authentication,
+                                   EmailVerificationAccountRepository accounts,
                                    EmailVerificationService verification, EmailVerificationRepository proofs,
                                    GuardianAccessRepository guardian, GuardianPinHasher pins) {
         this.sessions = sessions;
+        this.authentication = authentication;
         this.accounts = accounts;
         this.verification = verification;
         this.proofs = proofs;
@@ -36,7 +40,7 @@ public class GuardianPinResetService {
 
     /** 재인증 토큰 소비와 PIN 교체, 다른 PIN 증명 폐기를 함께 커밋한다. */
     @Transactional
-    public void reset(AuthenticatedSession current, GuardianPinResetRequest input) {
+    public void reset(AuthenticatedSession current, GuardianPinResetRequest input, String sessionId) {
         var accountId = current.accountId();
         sessions.requireCurrentContextForUpdate(accountId, current.securityContextId());
         if (!accounts.lockPin(accountId)) {
@@ -53,8 +57,9 @@ public class GuardianPinResetService {
             throw new AuthStateUnavailableException();
         }
 
-        // 해시를 만드는 동안 세션이 만료됐다면 토큰 소비도 롤백한다.
+        // 잠금 대기나 해시 계산 중 Spring 세션만 사라져도 토큰 소비까지 롤백해야 한다.
         sessions.requireCurrentContextAfterLock(accountId, current.securityContextId());
+        authentication.requireCurrentStoredSession(sessionId, current);
         guardian.replacePin(accountId, hash);
         proofs.invalidateAccountPinProofs(accountId);
     }

@@ -12,6 +12,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.transaction.TransactionException;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -36,16 +37,20 @@ public class GuardianPinResetController {
                 .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
     }
 
-    /** 현재 로그인 문맥에서 재설정을 완료한 뒤 본문 없는 204를 반환한다. */
+    /** 인증한 세션의 ID를 재검증에 전달하고 재설정 성공 시 본문 없는 204를 반환한다. */
     @PostMapping("/api/v1/guardian/pin/reset")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void reset(HttpServletRequest request) throws IOException {
         var current = authentication.requireAuthenticatedSession(request);
+        var session = request.getSession(false);
+        if (session == null) {
+            throw new InsufficientAuthenticationException("로그인이 필요합니다.");
+        }
         try {
             var bytes = ByteBuffer.wrap(request.getInputStream().readAllBytes());
             var json = StandardCharsets.UTF_8.newDecoder().decode(bytes).toString();
             var input = GuardianPinResetRequest.fromJson(mapper.readTree(json));
-            service.reset(current, input);
+            service.reset(current, input, session.getId());
         }
         catch (JacksonException | CharacterCodingException invalid) {
             throw EmailVerificationException.validation("body");

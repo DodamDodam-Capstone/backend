@@ -7,11 +7,17 @@ import com.dodamdodam.backend.auth.infrastructure.SmtpEmailVerificationSender;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.jayway.jsonpath.JsonPath;
 import jakarta.servlet.http.Cookie;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,6 +31,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.context.annotation.Import;
@@ -51,6 +58,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doCallRealMethod;
@@ -64,8 +72,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @Import(TestcontainersConfiguration.class)
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
-@SpringBootTest(properties = {"spring.session.jdbc.cleanup-cron=-",
-        "logging.level.org.springframework.web.servlet.mvc.method.annotation.RequestResponseBodyMethodProcessor=DEBUG"})
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"spring.session.jdbc.cleanup-cron=-",
+                "logging.level.org.springframework.web.servlet.mvc.method.annotation.RequestResponseBodyMethodProcessor=DEBUG"})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Timeout(30)
 class GuardianPinResetHttpTests {
@@ -74,6 +83,7 @@ class GuardianPinResetHttpTests {
     private static final String DENIED = "PIN_RESET_AUTHORIZATION_REQUIRED";
     private static final String BODY = "{\"newPin\":\"0012\",\"verificationToken\":\"%s\"}";
 
+    @LocalServerPort private int port;
     @Autowired private MockMvc mvc;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JdbcIndexedSessionRepository sessions;
@@ -415,22 +425,76 @@ class GuardianPinResetHttpTests {
                 Boolean.class, sibling)).isTrue();
     }
 
+    @ParameterizedTest(name = "잠금 대기 중 Spring Session {0}")
+    @ValueSource(strings = {"DELETED", "EXPIRED"})
+    void waitingResetRollsBackWhenStoredSessionIsLost(String state) throws Exception {
+        var proof = issue(owner, "PIN_RESET");
+        var other = login(account);
+        var sibling = issue(other, "PIN_RESET");
+        try (var client = HttpClient.newHttpClient()) {
+            var request = httpPost(owner, RESET, BODY.formatted(proof.token()));
+            var pending = new TransactionTemplate(transactions).execute(tx -> {
+                jdbc.queryForObject("SELECT id FROM email_verifications WHERE id=? FOR UPDATE", UUID.class, proof.id());
+                var response = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                assertThat(waitingForLock(response)).as("인증을 통과한 요청이 증명 행 잠금을 기다려야 함").isTrue();
+                // 업무 문맥은 유지하고, 요청이 이미 읽은 Spring 세션만 무효화한다.
+                if (state.equals("DELETED")) {
+                    sessions.deleteById(owner.sessionId());
+                } else {
+                    long accessed = Instant.now().minusSeconds(60).toEpochMilli();
+                    assertThat(jdbc.update("""
+                            UPDATE SPRING_SESSION SET MAX_INACTIVE_INTERVAL=1, LAST_ACCESS_TIME=?, EXPIRY_TIME=?
+                            WHERE SESSION_ID=?
+                            """, accessed, accessed + 1_000, owner.sessionId())).isOne();
+                }
+                return response;
+            });
+            var response = pending.get(10, TimeUnit.SECONDS);
+            assertThat(response.statusCode()).isEqualTo(401);
+            assertThat(JsonPath.<String>read(response.body(), "$.error.code")).isEqualTo("AUTHENTICATION_REQUIRED");
+            assertThat(security.isCurrentContext(account, owner.context())).isTrue();
+            // 응답 필터만 401을 반환하고 재설정은 커밋되는 경우까지 잡는다.
+            assertAll(this::assertOldPin, () -> assertProof(proof, false, false),
+                    () -> assertProof(sibling, false, false));
+
+            var unlock = "/api/v1/guardian/unlock";
+            var rejected = client.send(httpPost(other, unlock, "{\"pin\":\"0012\"}"),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(rejected.statusCode()).isEqualTo(400);
+            assertThat(JsonPath.<String>read(rejected.body(), "$.error.code")).isEqualTo("PIN_INVALID");
+            assertThat(client.send(httpPost(other, unlock, "{\"pin\":\"9876\"}"),
+                    HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(200);
+        }
+    }
+
+    private HttpRequest httpPost(Login login, String path, String body) {
+        var cookie = login.cookie();
+        return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .header("Cookie", cookie.getName() + "=" + cookie.getValue() + "; "
+                        + csrfCookie.getName() + "=" + csrfCookie.getValue())
+                .header("X-XSRF-TOKEN", csrfToken).header("Content-Type", "application/json")
+                .timeout(Duration.ofSeconds(15)).POST(HttpRequest.BodyPublishers.ofString(body)).build();
+    }
+
     // 지연 시간 추측 대신 다른 트랜잭션이 실제로 이 잠금을 기다리는지 PostgreSQL에서 확인한다.
+    private boolean waitingForLock(Future<?> request) {
+        int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+        await().atMost(Duration.ofSeconds(8)).until(() -> request.isDone() || jdbc.queryForObject("""
+                SELECT EXISTS (SELECT FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))
+                """, Boolean.class, blocker));
+        return !request.isDone();
+    }
+
     private ResultActions resetWhileBlocked(Proof proof, Runnable holdLock, boolean waitForExpiry) throws Exception {
         var request = new FutureTask<>(() -> reset(owner, proof));
         var waited = new TransactionTemplate(transactions).execute(tx -> {
             holdLock.run();
-            int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
             Thread.startVirtualThread(request);
-            var wait = await().atMost(Duration.ofSeconds(8));
-            wait.until(() -> request.isDone() || jdbc.queryForObject("""
-                    SELECT EXISTS (SELECT FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))
-                    """, Boolean.class, blocker));
-            if (request.isDone()) {
+            if (!waitingForLock(request)) {
                 return false;
             }
             if (waitForExpiry) {
-                wait.until(() -> jdbc.queryForObject("""
+                await().atMost(Duration.ofSeconds(8)).until(() -> jdbc.queryForObject("""
                         SELECT clock_timestamp() >= token_expires_at FROM email_verifications WHERE id=?
                         """, Boolean.class, proof.id()));
             }
@@ -505,7 +569,7 @@ class GuardianPinResetHttpTests {
         session.setAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY, security);
         var response = new MockHttpServletResponse();
         cookies.writeCookieValue(new CookieSerializer.CookieValue(new MockHttpServletRequest(), response, session.getId()));
-        return new Login(id, context, MockCookie.parse(response.getHeader("Set-Cookie")));
+        return new Login(id, context, session.getId(), MockCookie.parse(response.getHeader("Set-Cookie")));
     }
 
     private UUID requestCode(Login login, String purpose) throws Exception {
@@ -571,6 +635,6 @@ class GuardianPinResetHttpTests {
                 Boolean.class, oldHash, account)).isTrue();
     }
 
-    private record Login(UUID account, UUID context, Cookie cookie) { }
+    private record Login(UUID account, UUID context, String sessionId, Cookie cookie) { }
     private record Proof(UUID id, String token) { }
 }
