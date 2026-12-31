@@ -29,9 +29,11 @@ import com.dodamdodam.backend.conversation.infrastructure.VoiceToolExitFixture.S
 import com.dodamdodam.backend.conversation.infrastructure.VoiceUploadAdmission;
 import jakarta.servlet.Filter;
 import jakarta.servlet.ServletException;
+import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.Part;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -89,6 +91,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.core.Ordered;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -143,6 +146,7 @@ class VoiceTurnPostTests {
 
     private static final OffsetDateTime NOW = OffsetDateTime.parse("2026-10-03T13:00:00.123456+09:00");
     private static final String BOUNDARY = "scrum-87-test-boundary";
+    private static final String VOICE_CONTENT_TYPE = "multipart/form-data; boundary=" + BOUNDARY;
     private static final String KEY_DISPOSITION = "form-data; name=\"clientRequestId\"";
     private static final String AUDIO_DISPOSITION = "form-data; name=\"audio\"; filename=\"test.webm\"";
     private static final String CONFLICTING_AUDIO_TYPES = "audio/webm\r\ncOnTeNt-TyPe: audio/ogg";
@@ -766,17 +770,14 @@ class VoiceTurnPostTests {
     void authenticationAndCsrfRejectBeforeMultipartAccessOrSlotAcquisition() throws Exception {
         var fixture = fixture(true);
         var token = csrf(fixture);
-        var parts = multipartRequests.watch(fixture.path());
+        var accesses = multipartRequests.watchRequest(fixture.path());
         var anonymous = new Fixture(fixture.accountId(), fixture.childId(), fixture.conversationId(), "", "unrelated=1");
         var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
 
         error(send(anonymous, body, token, true), 401, "AUTHENTICATION_REQUIRED");
         error(send(fixture, body, token, false), 403, "CSRF_INVALID");
 
-        assertThat(parts.get()).isZero();
-        assertUploadFilesCleaned();
-        verifyNoInteractions(uploads, validator, context, gateway);
-        assertThat(count(fixture)).isZero();
+        assertVoiceUploadUnread(fixture, accesses);
     }
 
     @Test
@@ -794,6 +795,75 @@ class VoiceTurnPostTests {
         assertThat(parts.get()).isZero();
         verifyNoInteractions(uploads, validator, context, gateway);
         assertThat(count(fixture)).isZero();
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            VOICE_CONTENT_TYPE + "|application/json", "application/json|" + VOICE_CONTENT_TYPE,
+            VOICE_CONTENT_TYPE + "|multipart/form-data; boundary=other-boundary",
+            "multipart/form-data; boundary=other-boundary|" + VOICE_CONTENT_TYPE,
+            VOICE_CONTENT_TYPE + "|" + VOICE_CONTENT_TYPE
+    })
+    void rejectsRepeatedVoiceContentTypeBeforeReadingUpload(String firstType, String secondType) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var body = multipart(key, audio, "audio/webm", "");
+        var accesses = multipartRequests.watchRequest(fixture.path());
+        var request = duplicateContentTypeRequest(fixture, body, firstType, secondType)
+                .header(HttpHeaders.COOKIE, fixture.cookie() + "; XSRF-TOKEN=" + token).header("X-XSRF-TOKEN", token);
+
+        assertVoiceHeaderRejected(send(request), fixture, accesses);
+
+        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, body);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {
+            "multipart/form-data; boundary*=UTF-8''" + BOUNDARY,
+            "multipart/form-data; boundary=other-boundary; BoUnDaRy*=UTF-8''" + BOUNDARY,
+            "multipart/form-data; boundary*=UTF-8''other-boundary; boundary=" + BOUNDARY
+    })
+    void rejectsMissingVoiceContentTypeOrExtendedBoundaryBeforeReadingUpload(String type) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var body = multipart(key, audio, "audio/webm", "");
+        var accesses = multipartRequests.watchRequest(fixture.path());
+
+        assertVoiceHeaderRejected(send(fixture, body, token, true, type), fixture, accesses);
+
+        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, body);
+    }
+
+    @Test
+    void acceptsQuotedVoiceBoundaryContainingAComma() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var body = multipart(key.toString(), audio, "audio/webm", "", KEY_DISPOSITION, AUDIO_DISPOSITION, "", "A,B");
+
+        accepted(send(fixture, body, csrf(fixture), true, "multipart/form-data; boundary=\"A,B\""), fixture, key);
+
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @Test
+    void repeatedVoiceContentTypePrecedesDeclaredSizeAndCsrfButFollowsRateLimit() throws Exception {
+        var fixture = fixture(true);
+        var accesses = multipartRequests.watchRequest(fixture.path());
+        var oversized = new byte[11 * 1024 * 1024 + 1];
+        var request = duplicateContentTypeRequest(fixture, oversized, VOICE_CONTENT_TYPE, "application/json");
+
+        assertVoiceHeaderRejected(send(request), fixture, accesses);
+
+        doThrow(new AuthRateLimitException(30)).when(rateLimits).reserve(any());
+        var limited = send(duplicateContentTypeRequest(fixture, new byte[0], VOICE_CONTENT_TYPE, "application/json"));
+        error(limited, 429, "RATE_LIMITED");
+        assertThat(limited.headers().firstValue("Retry-After")).contains("30");
+        assertVoiceUploadUnread(fixture, accesses);
     }
 
     @ParameterizedTest
@@ -1339,7 +1409,7 @@ class VoiceTurnPostTests {
         var complete = multipart(UUID.randomUUID(), audio, "audio/webm", "");
         int closingBoundaryLength = ("--" + BOUNDARY + "--\r\n").length();
         error(send(fixture, Arrays.copyOf(complete, complete.length - closingBoundaryLength), csrf, true), 400, "VALIDATION_FAILED");
-        error(send(fixture, complete, csrf, true, MediaType.MULTIPART_FORM_DATA_VALUE), 400, "VALIDATION_FAILED");
+        assertBodyValidationError(send(fixture, complete, csrf, true, MediaType.MULTIPART_FORM_DATA_VALUE));
         error(send(fixture, multipart("not-a-uuid", audio, "audio/webm", ""), csrf, true), 400, "VALIDATION_FAILED");
         error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/webm", extra), csrf, true), 400, "VALIDATION_FAILED");
         error(send(fixture, multipart(UUID.randomUUID(), audio, "audio/ogg", ""), csrf, true), 415, "AUDIO_FORMAT_UNSUPPORTED");
@@ -1714,13 +1784,12 @@ class VoiceTurnPostTests {
     @CsvSource({"0, 403, CSRF_INVALID", "1, 413, AUDIO_TOO_LARGE"})
     void checksDeclaredMultipartRequestSizeBeforeCsrf(int extraBytes, int status, String code) throws Exception {
         var fixture = fixture(true);
-        var parts = multipartRequests.watch(fixture.path());
+        var accesses = multipartRequests.watchRequest(fixture.path());
         var token = csrf(fixture);
         int length = 11 * 1024 * 1024 + extraBytes;
         error(send(fixture, new byte[length], token, false), status, code);
 
-        assertThat(parts.get()).isZero();
-        verifyNoInteractions(uploads, validator, context, gateway);
+        assertVoiceUploadUnread(fixture, accesses);
     }
 
     @ParameterizedTest
@@ -1903,14 +1972,16 @@ class VoiceTurnPostTests {
     }
 
     private HttpResponse<String> send(Fixture fixture, byte[] body, String csrf, boolean includeCsrfHeader) throws Exception {
-        return send(fixture, body, csrf, includeCsrfHeader, "multipart/form-data; boundary=" + BOUNDARY);
+        return send(fixture, body, csrf, includeCsrfHeader, VOICE_CONTENT_TYPE);
     }
 
     private HttpResponse<String> send(Fixture fixture, byte[] body, String csrf, boolean includeCsrfHeader,
                                       String contentType) throws Exception {
         var call = HttpRequest.newBuilder(uri(fixture.path())).timeout(Duration.ofSeconds(25))
-                .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + csrf)
-                .header("Content-Type", contentType);
+                .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + csrf);
+        if (contentType != null) {
+            call.header(HttpHeaders.CONTENT_TYPE, contentType);
+        }
         if (includeCsrfHeader) {
             call.header("X-XSRF-TOKEN", csrf);
         }
@@ -1923,7 +1994,43 @@ class VoiceTurnPostTests {
                 : HttpRequest.BodyPublishers.ofByteArray(body);
         assertThat(publisher.contentLength()).isEqualTo(chunked ? -1L : body.length);
         return HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(25))
-                .header("Content-Type", "multipart/form-data; boundary=" + BOUNDARY).method(method, publisher);
+                .header(HttpHeaders.CONTENT_TYPE, VOICE_CONTENT_TYPE).method(method, publisher);
+    }
+
+    private HttpRequest.Builder duplicateContentTypeRequest(Fixture fixture, byte[] body, String first, String second) {
+        var request = multipartRequest(fixture.path(), "POST", body, false)
+                .setHeader(HttpHeaders.CONTENT_TYPE, first).header(HttpHeaders.CONTENT_TYPE, second);
+        assertThat(request.build().headers().allValues(HttpHeaders.CONTENT_TYPE)).containsExactly(first, second);
+        return request;
+    }
+
+    private void assertVoiceHeaderRejected(HttpResponse<String> response, Fixture fixture, RequestAccesses accesses) {
+        error(response, 415, "AUDIO_FORMAT_UNSUPPORTED");
+        var fields = JSON.readTree(response.body()).path("error").path("fields");
+        assertThat(fields.isArray()).isTrue();
+        assertThat(fields.size()).isZero();
+        assertVoiceUploadUnread(fixture, accesses);
+    }
+
+    private void assertVoiceUploadUnread(Fixture fixture, RequestAccesses accesses) {
+        assertThat(accesses.body().get()).isZero();
+        assertThat(accesses.partsAndParameters().get()).isZero();
+        verifyNoInteractions(uploads, validator, turns, context, gateway);
+        assertThat(count(fixture)).isZero();
+        assertUploadFilesCleaned();
+    }
+
+    private void assertVoiceUploadAcceptedAndReplayed(Fixture fixture, UUID key, String token, byte[] body) throws Exception {
+        var first = accepted(send(fixture, body, token, true), fixture, key);
+        var firstDeadline = deadline(fixture);
+        doReturn(NOW.plusSeconds(4)).when(conversations).currentTime();
+        assertThat(accepted(send(fixture, body, token, true), fixture, key)).isEqualTo(first);
+        assertThat(deadline(fixture)).isEqualTo(firstDeadline);
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(audio);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
     }
 
     private HttpResponse<String> send(HttpRequest.Builder request) throws Exception {
@@ -2038,13 +2145,18 @@ class VoiceTurnPostTests {
 
     private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String keyDisposition,
                              String audioDisposition, String keyHeaders) {
+        return multipart(key, bytes, mediaType, extra, keyDisposition, audioDisposition, keyHeaders, BOUNDARY);
+    }
+
+    private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String keyDisposition,
+                             String audioDisposition, String keyHeaders, String boundary) {
         var output = new ByteArrayOutputStream();
         var audioHeaders = mediaType == null ? "" : "Content-Type: " + mediaType + "\r\n";
-        output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: " + keyDisposition + "\r\n" + keyHeaders + "\r\n"
-                + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: " + audioDisposition + "\r\n"
+        output.writeBytes(("--" + boundary + "\r\nContent-Disposition: " + keyDisposition + "\r\n" + keyHeaders + "\r\n"
+                + key + "\r\n--" + boundary + "\r\nContent-Disposition: " + audioDisposition + "\r\n"
                 + audioHeaders + "\r\n").getBytes(StandardCharsets.UTF_8));
         output.writeBytes(bytes);
-        output.writeBytes(("\r\n" + extra + "--" + BOUNDARY + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        output.writeBytes(("\r\n" + extra + "--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
         return output.toByteArray();
     }
 
@@ -2118,38 +2230,50 @@ class VoiceTurnPostTests {
                 }
                 chain.doFilter(new HttpServletRequestWrapper(http) {
                     @Override
+                    public ServletInputStream getInputStream() throws IOException {
+                        accesses.body().incrementAndGet();
+                        return super.getInputStream();
+                    }
+
+                    @Override
+                    public BufferedReader getReader() throws IOException {
+                        accesses.body().incrementAndGet();
+                        return super.getReader();
+                    }
+
+                    @Override
                     public Collection<Part> getParts() throws IOException, ServletException {
-                        accesses.incrementAndGet();
+                        accesses.partsAndParameters().incrementAndGet();
                         return super.getParts();
                     }
 
                     @Override
                     public Part getPart(String name) throws IOException, ServletException {
-                        accesses.incrementAndGet();
+                        accesses.partsAndParameters().incrementAndGet();
                         return super.getPart(name);
                     }
 
                     @Override
                     public String getParameter(String name) {
-                        accesses.incrementAndGet();
+                        accesses.partsAndParameters().incrementAndGet();
                         return super.getParameter(name);
                     }
 
                     @Override
                     public Map<String, String[]> getParameterMap() {
-                        accesses.incrementAndGet();
+                        accesses.partsAndParameters().incrementAndGet();
                         return super.getParameterMap();
                     }
 
                     @Override
                     public Enumeration<String> getParameterNames() {
-                        accesses.incrementAndGet();
+                        accesses.partsAndParameters().incrementAndGet();
                         return super.getParameterNames();
                     }
 
                     @Override
                     public String[] getParameterValues(String name) {
-                        accesses.incrementAndGet();
+                        accesses.partsAndParameters().incrementAndGet();
                         return super.getParameterValues(name);
                     }
                 }, response);
@@ -2161,14 +2285,20 @@ class VoiceTurnPostTests {
     }
 
     private static class MultipartRequestProbe {
-        private final Map<String, AtomicInteger> watched = new ConcurrentHashMap<>();
+        private final Map<String, RequestAccesses> watched = new ConcurrentHashMap<>();
 
         private AtomicInteger watch(String path) {
-            return watched.computeIfAbsent(path, _ -> new AtomicInteger());
+            return watchRequest(path).partsAndParameters();
+        }
+
+        private RequestAccesses watchRequest(String path) {
+            return watched.computeIfAbsent(path, _ -> new RequestAccesses(new AtomicInteger(), new AtomicInteger()));
         }
 
         private void clear() {
             watched.clear();
         }
     }
+
+    private record RequestAccesses(AtomicInteger partsAndParameters, AtomicInteger body) { }
 }

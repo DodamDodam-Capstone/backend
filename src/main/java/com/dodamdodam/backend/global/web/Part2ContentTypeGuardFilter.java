@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
@@ -49,7 +50,8 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
         boolean voiceTurn = TURN.matches(request);
-        if (!supportsContentType(request.getContentType(), voiceTurn)) {
+        var contentType = voiceTurn ? singleContentType(request) : request.getContentType();
+        if (!supportsContentType(contentType, voiceTurn)) {
             if (voiceTurn) {
                 var error = ConversationException.audioUnsupported();
                 ApiErrorResponses.write(jsonMapper, response, 415, error.code(), error.getMessage());
@@ -68,6 +70,16 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
+    /** 발화의 Content-Type은 동일한 값의 반복을 포함해 정확히 한 줄이어야 한다. */
+    private @Nullable String singleContentType(HttpServletRequest request) {
+        var values = request.getHeaders(HttpHeaders.CONTENT_TYPE);
+        if (values == null || !values.hasMoreElements()) {
+            return null;
+        }
+        var value = values.nextElement();
+        return values.hasMoreElements() ? null : value;
+    }
+
     /** multipart/form-data는 발화 POST에만 허용하며 대화 시작에는 UTF-8 JSON을 허용한다. */
     private boolean supportsContentType(@Nullable String contentType, boolean voiceTurn) {
         if (contentType == null) {
@@ -76,7 +88,8 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
         try {
             var type = MediaType.parseMediaType(contentType);
             if (voiceTurn) {
-                return type.equalsTypeAndSubtype(MediaType.MULTIPART_FORM_DATA);
+                // Tomcat은 boundary*를 boundary와 같은 키로 해석한다.
+                return type.equalsTypeAndSubtype(MediaType.MULTIPART_FORM_DATA) && type.getParameter("boundary*") == null;
             }
             return type.equalsTypeAndSubtype(MediaType.APPLICATION_JSON)
                     && (type.getCharset() == null || StandardCharsets.UTF_8.equals(type.getCharset()));
