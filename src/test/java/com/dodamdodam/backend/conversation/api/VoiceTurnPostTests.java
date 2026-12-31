@@ -145,6 +145,7 @@ class VoiceTurnPostTests {
     private static final String BOUNDARY = "scrum-87-test-boundary";
     private static final String KEY_DISPOSITION = "form-data; name=\"clientRequestId\"";
     private static final String AUDIO_DISPOSITION = "form-data; name=\"audio\"; filename=\"test.webm\"";
+    private static final String CONFLICTING_AUDIO_TYPES = "audio/webm\r\ncOnTeNt-TyPe: audio/ogg";
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
     private static byte[] audio;
@@ -240,20 +241,26 @@ class VoiceTurnPostTests {
         assertThat(gatewayTransactionState.get()).as("게이트웨이 진입 시 실제 트랜잭션, 동기화, JDBC 연결")
                 .containsExactly(false, false, false);
         doReturn(NOW.plusSeconds(4)).when(conversations).currentTime();
-        var retry = send(fixture, multipart(key, audio, "application/octet-stream", ""), csrf(fixture), true);
+        var token = csrf(fixture);
+        var replayBody = multipart(key, audio, CONFLICTING_AUDIO_TYPES, "");
+        var retry = send(fixture, replayBody, token, true);
         assertThat(accepted(retry, fixture, key)).isEqualTo(first);
-        error(post(fixture, key, new byte[] {1, 2, 3}), 409, "IDEMPOTENCY_CONFLICT");
-        error(post(fixture, UUID.randomUUID(), audio), 409, "TURN_IN_PROGRESS");
+        error(send(fixture, multipart(key, new byte[] {1, 2, 3}, CONFLICTING_AUDIO_TYPES, ""), token, true),
+                409, "IDEMPOTENCY_CONFLICT");
+        error(send(fixture, multipart(UUID.randomUUID(), audio, CONFLICTING_AUDIO_TYPES, ""), token, true),
+                409, "TURN_IN_PROGRESS");
 
         assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
         assertThat(state(fixture)).isEqualTo("PROCESSING");
 
         doReturn(NOW.plusSeconds(20)).when(conversations).currentTime();
-        var expiredReplay = post(fixture, key, audio);
+        var expiredReplay = send(fixture, replayBody, token, true);
         assertThat(expiredReplay.statusCode()).isEqualTo(200);
-        assertThat(JSON.readTree(expiredReplay.body()).path("data").path("turn").path("errorCode").stringValue())
-                .isEqualTo("AI_TIMEOUT");
+        var expiredTurn = JSON.readTree(expiredReplay.body()).path("data").path("turn");
+        assertThat(expiredTurn.path("errorCode").stringValue()).isEqualTo("AI_TIMEOUT");
+        assertThat(expiredTurn.path("turnId").stringValue()).isEqualTo(first.path("turnId").stringValue());
         assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
+        assertThat(count(fixture)).isOne();
         verify(validator).validate(any(byte[].class));
         verify(context).read(any());
         verify(gateway).request(any());
@@ -1452,6 +1459,52 @@ class VoiceTurnPostTests {
         assertUploadFilesCleaned();
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/ogg\r\ncontent-type: audio/webm"})
+    void rejectsConflictingOrMissingAudioContentTypeBeforeDecodingAndAllowsRetry(String type) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+
+        var rejected = send(fixture, multipart(key, audio, type, ""), token, true);
+
+        error(rejected, 415, "AUDIO_FORMAT_UNSUPPORTED");
+        var fields = JSON.readTree(rejected.body()).path("error").path("fields");
+        assertThat(fields.isArray()).isTrue();
+        assertThat(fields.size()).isZero();
+        verify(validator).readBounded(any());
+        verify(validator, never()).validate(any(byte[].class));
+        verify(turns, never()).insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
+        verifyNoInteractions(context, gateway);
+        assertThat(count(fixture)).isZero();
+        verify(uploads).acquire();
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+
+        accepted(send(fixture, multipart(key, audio, "audio/webm", ""), token, true), fixture, key);
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(audio);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"audio/webm", "Audio/WebM; codecs=opus"})
+    void acceptsSingleWebmAudioContentType(String type) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+
+        accepted(send(fixture, multipart(key, audio, type, ""), csrf(fixture), true), fixture, key);
+
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(audio);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+    }
+
     @Test
     void deletesPartsBeforeReleasingSlotWhenSpringRejectsPartHeader() throws Exception {
         var fixture = fixture(true);
@@ -1929,9 +1982,10 @@ class VoiceTurnPostTests {
     private byte[] multipart(String key, byte[] bytes, String mediaType, String extra, String keyDisposition,
                              String audioDisposition, String keyHeaders) {
         var output = new ByteArrayOutputStream();
+        var audioHeaders = mediaType == null ? "" : "Content-Type: " + mediaType + "\r\n";
         output.writeBytes(("--" + BOUNDARY + "\r\nContent-Disposition: " + keyDisposition + "\r\n" + keyHeaders + "\r\n"
                 + key + "\r\n--" + BOUNDARY + "\r\nContent-Disposition: " + audioDisposition + "\r\n"
-                + "Content-Type: " + mediaType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                + audioHeaders + "\r\n").getBytes(StandardCharsets.UTF_8));
         output.writeBytes(bytes);
         output.writeBytes(("\r\n" + extra + "--" + BOUNDARY + "--\r\n").getBytes(StandardCharsets.UTF_8));
         return output.toByteArray();

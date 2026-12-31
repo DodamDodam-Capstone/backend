@@ -1162,23 +1162,31 @@ AI 호출 중에는 DB 트랜잭션·잠금을 유지하지 않는다. 응답 �
 SCRUM-110 구현 전에는 기한이 지난 발화가 `PROCESSING` 상태로 남을 수 있으며, 정리되기 전까지 새 발화가 `409 TURN_IN_PROGRESS`를 반환할 수 있다.
 기존 `expireOverdue()`를 재사용하며 자동 만료 실행과 재시작 복구는 SCRUM-110에서 구현한다.
 
-### 검증 결과
+### 과거 로컬 검증 결과
+
+아래 수치는 [`cf9466c`](https://github.com/DodamDodam-Capstone/backend/commit/cf9466cb7ceb0636c07f89e3ac44a15b0e98b2c8)에 처음 기록된 로컬 검증 결과다.
+당시 Gradle 실행 OS는 남아 있는 기록에서 확인되지 않는다.
 
 | 검증 항목 | 결과 |
 | --- | --- |
 | SCRUM-87 대상 테스트 | 184건 통과 |
 | 전체 Gradle `clean check` | 2,300건 통과, 실패·건너뜀 0건 |
-| Linux CI 스크립트 | 46건 통과 |
+| 로컬 Linux에서 실행한 CI 스크립트 | 46건 통과 |
 | PostgreSQL ERD 검사 | 193건 통과 |
 | API·OpenAPI 계약 검사 | 24개 경로·26개 operation·61개 스키마 통과 |
 | Docker·Compose | 이미지 빌드, 비루트 FFmpeg 디코딩, 앱·DB 기동 및 health UP 확인 |
+
+### PR #122의 Backend CI 기록
+
+[Backend CI](https://github.com/DodamDodam-Capstone/backend/actions/runs/52751421019/job/163269070944)는 Ubuntu 26.04에서 PR HEAD `49329ee`와 대상 `bf444602`의 병합 검사용 커밋 `018351a25c767437b2acd1084a6d7bbe19801283`으로 `./gradlew clean check --no-daemon`을 통과했다.
+해당 실행의 로그와 공개된 산출물에서 JUnit 테스트 합계와 건너뜀 건수는 확인되지 않았다. 현재 테스트에는 OS별 제외 조건이 있다.
 
 ### 미실행 및 후속 검증
 
 - 실제 AI 서버 인증·호출·토큰 계수 검증
 - 브라우저 녹음·재생 검증
 - 자동 만료 및 서버 재시작 복구 검증
-- 원격 GitHub Actions 및 PR 리뷰
+- 위 CI 실행 이후 변경 사항의 원격 GitHub Actions 검증 및 PR 리뷰
 - 원문 자료 부재에 따른 명세 원문 해시·버전 간 스키마 대조
 
 환경 설정 및 검증 재실행은 [개발 환경 §3.4](DEVELOPMENT_SETUP.md#34-음성-검증-도구)를 따른다.

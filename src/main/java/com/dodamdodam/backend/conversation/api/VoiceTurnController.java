@@ -89,7 +89,9 @@ class VoiceTurnController {
             var key = readKey(keyPart);
             var audio = readAudio(audioPart);
             var result = submissions.submit(session, sessionId, child, conversation, key, audio, () -> {
-                if (!hasMediaType(audioPart.getContentType(), WEBM_AUDIO)) {
+                // 신규 음성은 서블릿이 노출한 Content-Type 값이 하나일 때만 검증한다.
+                var types = audioPart.getHeaders(HttpHeaders.CONTENT_TYPE);
+                if (types.size() != 1 || !hasMediaType(types.iterator().next(), WEBM_AUDIO)) {
                     throw ConversationException.audioUnsupported();
                 }
                 voice.validate(audio);
