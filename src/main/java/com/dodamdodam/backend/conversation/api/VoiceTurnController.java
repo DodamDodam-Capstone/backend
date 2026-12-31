@@ -181,13 +181,16 @@ class VoiceTurnController {
         return !directory.isDirectory() || !Files.isWritable(directory.toPath());
     }
 
-    /** 중복과 텍스트·파일 종류를 확인한 뒤 원본 헤더의 타입과 필드명을 검증한다. */
+    /** 중복 파트와 종류를 확인한 뒤 원본 헤더의 선언 개수·타입·필드명을 검증한다. */
     private Part requirePart(Collection<Part> parts, String name, boolean file) {
         var matches = parts.stream().filter(part -> part.getName().equals(name)).toList();
         if (matches.size() != 1 || (matches.getFirst().getSubmittedFileName() != null) != file) {
             throw ConversationException.validation(name);
         }
         var part = matches.getFirst();
+        if (part.getHeaders(HttpHeaders.CONTENT_DISPOSITION).size() > 1) {
+            throw ConversationException.validation(name);
+        }
         var raw = part.getHeader(HttpHeaders.CONTENT_DISPOSITION);
         if (raw == null) {
             throw ConversationException.validation("body");

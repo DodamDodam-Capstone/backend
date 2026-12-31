@@ -1393,6 +1393,57 @@ class VoiceTurnPostTests {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
+            "clientRequestId|form-data; name=\"other\"|false",
+            "clientRequestId|form-data; name=\"other\"|true",
+            "clientRequestId|form-data; name=\"clientRequestId\"; filename=\"key.txt\"|false",
+            "clientRequestId|form-data; name=\"clientRequestId\"; filename=\"key.txt\"|true",
+            "audio|form-data; name=\"other\"; filename=\"test.webm\"|false",
+            "audio|form-data; name=\"other\"; filename=\"test.webm\"|true",
+            "audio|form-data; name=\"audio\"|false",
+            "audio|form-data; name=\"audio\"|true",
+            "audio|form-data; name=\"audio\"; filename=\"other.webm\"|false",
+            "audio|form-data; name=\"audio\"; filename=\"other.webm\"|true"
+    })
+    void rejectsConflictingDispositionsInEitherOrderAndAllowsRetry(String field, String conflicting, boolean conflictFirst)
+            throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var filesAtRelease = uploadFilesAtSlotRelease();
+        boolean keyPart = "clientRequestId".equals(field);
+        var normal = keyPart ? KEY_DISPOSITION : AUDIO_DISPOSITION;
+        var nextHeader = "\r\ncOnTeNt-DiSpOsItIoN: ";
+        var dispositions = conflictFirst ? conflicting + nextHeader + normal : normal + nextHeader + conflicting;
+        var invalid = keyPart ? multipartWithDispositions(key, dispositions, null)
+                : multipartWithDispositions(key, null, dispositions);
+
+        var rejected = send(fixture, invalid, token, true);
+
+        error(rejected, 400, "VALIDATION_FAILED");
+        var fields = JSON.readTree(rejected.body()).path("error").path("fields");
+        assertThat(fields.size()).isEqualTo(1);
+        assertThat(fields.path(0).path("field").stringValue()).isEqualTo(field);
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, turns, context, gateway);
+        assertThat(filesAtRelease.get(5, TimeUnit.SECONDS)).isZero();
+        verify(uploads).acquire();
+        verify(uploads).release();
+
+        var valid = multipart(key, audio, "audio/webm", "");
+        var first = accepted(send(fixture, valid, token, true), fixture, key);
+        var firstDeadline = deadline(fixture);
+        doReturn(NOW.plusSeconds(4)).when(conversations).currentTime();
+        assertThat(accepted(send(fixture, valid, token, true), fixture, key)).isEqualTo(first);
+        assertThat(deadline(fixture)).isEqualTo(firstDeadline);
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(audio);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(3)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
             "FoRm-DaTa; name=\"clientRequestId\"|FoRm-DaTa; name=\"audio\"; filename=\"t.webm\"",
             "form-data \t; \tname=\"clientRequestId\"|form-data\t ;\t name=\"audio\" \t;\tfilename=\"t.webm\"",
             "|form-data; filename=\"t.webm\"; name=\"audio\""
@@ -1511,19 +1562,7 @@ class VoiceTurnPostTests {
         var key = UUID.randomUUID();
         var csrf = csrf(fixture);
         var body = multipart(key.toString(), audio, "audio/webm", "", "; broken");
-        var filesAtRelease = new CompletableFuture<Long>();
-        doAnswer(invocation -> {
-            long fileCount;
-            // 요청 회수 전에 실제 슬롯을 반환하는 순간의 폴더를 기록한다.
-            try (var files = Files.list(uploadRoot.resolve("multipart"))) {
-                fileCount = files.count();
-            }
-            finally {
-                invocation.callRealMethod();
-            }
-            filesAtRelease.complete(fileCount);
-            return null;
-        }).when(uploads).release();
+        var filesAtRelease = uploadFilesAtSlotRelease();
 
         assertBodyValidationError(send(fixture, body, csrf, true));
         assertThat(filesAtRelease.get(5, TimeUnit.SECONDS)).isZero();
@@ -1935,6 +1974,24 @@ class VoiceTurnPostTests {
             Thread.currentThread().interrupt();
             throw new AssertionError("발화 검증 대기가 중단되었습니다.", failure);
         }
+    }
+
+    private CompletableFuture<Long> uploadFilesAtSlotRelease() {
+        var filesAtRelease = new CompletableFuture<Long>();
+        doAnswer(invocation -> {
+            long fileCount;
+            // 요청 회수 전에 실제 슬롯을 반환하는 순간의 폴더를 기록한다.
+            try (var multipart = Files.list(uploadRoot.resolve("multipart"));
+                 var decoder = Files.list(uploadRoot.resolve("decoder"))) {
+                fileCount = multipart.count() + decoder.count();
+            }
+            finally {
+                invocation.callRealMethod();
+            }
+            filesAtRelease.complete(fileCount);
+            return null;
+        }).when(uploads).release();
+        return filesAtRelease;
     }
 
     private void assertUploadFilesCleaned() {
