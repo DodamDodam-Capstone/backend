@@ -1855,6 +1855,29 @@ class VoiceTurnPostTests {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void ignoresInlineBoundaryMarkersInPreamble(boolean chunked) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var marker = "--" + BOUNDARY;
+        var text = new String(multipart(key, audio, "audio/webm", ""), StandardCharsets.ISO_8859_1);
+        // 줄 중간의 가짜 시작·종료 경계는 첫 파트를 열거나 본문을 끝내지 않는다.
+        var inline = ("note " + marker + "\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nvalue\r\n"
+                + text).getBytes(StandardCharsets.ISO_8859_1);
+        var padded = ("note " + marker + "--\r\n" + marker + " \t" + text.substring(marker.length()))
+                .getBytes(StandardCharsets.ISO_8859_1);
+
+        var first = accepted(sendVoiceUpload(fixture, inline, token, chunked), fixture, key);
+        assertThat(accepted(sendVoiceUpload(fixture, padded, token, chunked), fixture, key)).isEqualTo(first);
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(audio);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void checksOpeningAndClosingDelimiterLinesBeforeAcceptance(boolean chunked) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
@@ -1887,7 +1910,8 @@ class VoiceTurnPostTests {
         var file = "--" + inner + "\r\nContent-Disposition: " + AUDIO_DISPOSITION
                 + "\r\nContent-Type: audio/webm\r\n\r\n" + new String(audio, StandardCharsets.ISO_8859_1) + "\r\n";
         var extra = "--" + inner + "\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nother\r\n";
-        for (var payload : List.of(file, file + extra)) {
+        var withLength = file.replace("Content-Type: audio/webm", "Content-Length: 18000000\r\nContent-Type: audio/webm");
+        for (var payload : List.of(file, file + extra, withLength)) {
             var nested = (payload + "--" + inner + "--\r\n").getBytes(StandardCharsets.ISO_8859_1);
             var body = multipart(key.toString(), nested, "multipart/mixed; boundary=" + inner, "",
                     KEY_DISPOSITION, "form-data; name=\"audio\"", "");
@@ -1895,7 +1919,7 @@ class VoiceTurnPostTests {
         }
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(validator, context, gateway);
-        verify(uploads, timeout(5000).times(2)).release();
+        verify(uploads, timeout(5000).times(3)).release();
         assertUploadFilesCleaned();
     }
 
@@ -2124,7 +2148,8 @@ class VoiceTurnPostTests {
             "text/plain; charset='UTF-8'|", "text/plain; charset='US-ASCII'|",
             "text/plain; charset =UTF-8|", "text/plain; charset= US-ASCII|",
             "application/json|", "application/octet-stream|", "text/*|", "text/plain; charset=|",
-            "text/plain, application/json|", "''|", "text/plain|application/json", "text/plain|TeXt/PLAIN"
+            "text/plain, application/json|", "''|", "text/plain|application/json", "text/plain|TeXt/PLAIN",
+            "text/plain|multipart/mixed"
     })
     void rejectsInvalidKeyPartContentTypeBeforeReadingAudioAndAllowsRetry(String type, String secondType) throws Exception {
         var fixture = fixture(true);
@@ -2153,6 +2178,7 @@ class VoiceTurnPostTests {
     @ParameterizedTest
     @NullSource
     @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/ogg\r\ncontent-type: audio/webm",
+            "audio/webm\r\nContent-Type: multipart/mixed",
             "audio/webm; codecs=vorbis", "audio/webm; codecs=\"opus,vorbis\"", "audio/webm; codecs=\"\"",
             "audio/webm; codecs =opus", "audio/webm; codecs= opus",
             "audio/webm; codecs=\"opus\\\"", "audio/webm" + THREE_BACKSLASHES, "audio/webm; ext='a/b'"})
@@ -2218,12 +2244,39 @@ class VoiceTurnPostTests {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void ignoresPartContentLengthAndChecksActualAudioSize(boolean chunked) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        // 파트별 길이 선언과 무관하게 실제 음성 바이트에만 파일 한도를 적용한다.
+        var oversized = multipart(key.toString(), new byte[VoiceAudioValidator.MAX_BYTES + 1], "audio/webm", "",
+                "\r\nContent-Length: 1");
+        error(sendVoiceUpload(fixture, oversized, token, chunked), 413, "AUDIO_TOO_LARGE");
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+
+        var claim = "\r\ncOnTeNt-LeNgTh: " + (VoiceAudioValidator.MAX_BYTES + 1);
+        var keyClaim = multipartWithDispositions(key, KEY_DISPOSITION + claim, null);
+        var audioClaim = multipartWithDispositions(key, null, AUDIO_DISPOSITION + claim);
+        var first = accepted(sendVoiceUpload(fixture, keyClaim, token, chunked), fixture, key);
+        assertThat(accepted(sendVoiceUpload(fixture, audioClaim, token, chunked), fixture, key)).isEqualTo(first);
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(audio);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(3)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void distinguishesPartHeaderLimitFromAudioAndRequestSize(boolean chunked) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
         var token = csrf(fixture);
         // 헤더 종료 CRLF까지 포함해 Tomcat 파트별 기본 한도인 512바이트에 맞춘다.
-        var keyHeader = KEY_DISPOSITION + "\r\nX-Note: ";
+        var keyHeader = KEY_DISPOSITION + "\r\nContent-Length: 99999999\r\nX-Note: ";
         var audioHeader = AUDIO_DISPOSITION + "\r\nX-Note: ";
         int available = 512 - "Content-Disposition: \r\n\r\n".length();
         var keyLimit = keyHeader + "k".repeat(available - keyHeader.length());
@@ -2313,17 +2366,22 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 1})
-    void countsTransportPaddingTowardChunkedRequestLimit(int excessBytes) throws Exception {
+    @CsvSource({"false, 0", "false, 1", "true, 0", "true, 1"})
+    void countsPreambleAndTransportPaddingTowardChunkedRequestLimit(boolean preamble, int excessBytes) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
         var token = csrf(fixture);
         var body = multipart(key, audio, "audio/webm", "");
-        int offset = ("--" + BOUNDARY).length();
+        int offset = preamble ? 0 : ("--" + BOUNDARY).length();
         var padded = new byte[11 * 1024 * 1024 + excessBytes];
+        int resume = padded.length - body.length + offset;
         System.arraycopy(body, 0, padded, 0, offset);
-        Arrays.fill(padded, offset, padded.length - body.length + offset, (byte) ' ');
-        System.arraycopy(body, offset, padded, padded.length - body.length + offset, body.length - offset);
+        Arrays.fill(padded, offset, resume, (byte) ' ');
+        if (preamble) {
+            padded[resume - 2] = '\r';
+            padded[resume - 1] = '\n';
+        }
+        System.arraycopy(body, offset, padded, resume, body.length - offset);
 
         var response = sendVoiceUpload(fixture, padded, token, true);
         if (excessBytes == 0) {

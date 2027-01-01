@@ -83,11 +83,12 @@ class VoiceTurnController {
 
         try {
             var parts = readParts(request);
-            var keyPart = requirePart(parts, "clientRequestId", false);
-            var audioPart = requirePart(parts, "audio", true);
+            // 줄 중간의 잘못된 첫 경계가 설명문으로 제외된 경우에도 먼저 본문 구조를 확인한다.
             if (parts.size() != 2) {
                 throw ConversationException.validation("body");
             }
+            var keyPart = requirePart(parts, "clientRequestId", false);
+            var audioPart = requirePart(parts, "audio", true);
             var key = readKey(keyPart);
             var audio = readAudio(audioPart);
             var result = submissions.submit(session, sessionId, child, conversation, key, audio, () -> {

@@ -42,7 +42,7 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
             @Override
             public void invoke(Request request, Response response) throws IOException, ServletException {
                 if (StringUtils.startsWithIgnoreCase(request.getContentType(), "multipart/")) {
-                    request.setAttribute(REQUEST_BODY, request.getCoyoteRequest());
+                    request.setAttribute(REQUEST_BODY, request);
                 }
                 getNext().invoke(request, response);
             }
@@ -54,10 +54,11 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
         if (!(request.getAttribute(VoiceMultipartHeaders.BOUNDARY_ATTRIBUTE) instanceof String boundary)) {
             throw ConversationException.validation("body");
         }
-        return new PartCounter((org.apache.coyote.Request) request.getAttribute(REQUEST_BODY), boundary);
+        var source = (Request) request.getAttribute(REQUEST_BODY);
+        return new PartCounter(source.getCoyoteRequest(), boundary, source.getConnector().getMaxPartHeaderSize());
     }
 
-    /** Tomcat이 필드명 없는 파트를 버리기 전에 경계를 세고 구분자 뒤 전송 공백만 제거한다. */
+    /** Tomcat이 파트를 읽기 전에 구분자와 파트 헤더를 정규화하고 원본 바이트를 센다. */
     final class PartCounter implements InputBuffer, AutoCloseable {
         private final org.apache.coyote.Request request;
         private final InputBuffer original;
@@ -66,12 +67,12 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
         private long rawBytes;
 
         /** 확인된 경계값을 원본 검사와 Tomcat 파싱에 함께 전달한다. */
-        PartCounter(org.apache.coyote.Request request, String boundary) {
+        PartCounter(org.apache.coyote.Request request, String boundary, int maxHeaderSize) {
             this.request = request;
             this.original = request.getInputBuffer();
             this.rawBytes = request.getBytesRead();
             this.originalContentType = request.contentType();
-            this.body = new VoiceMultipartBody(boundary);
+            this.body = new VoiceMultipartBody(boundary, maxHeaderSize);
             // 원래 문자셋을 먼저 확정한다. Tomcat 내부 파서에는 메일 헤더 디코딩을 거치지 않는 경계만 전달한다.
             request.getCharsetHolder();
             var parserType = MessageBytes.newInstance();
@@ -98,7 +99,7 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
                     handler.setByteBuffer(bytes);
                     return bytes.remaining();
                 }
-                // 조각 전체가 구분자 공백이면 다음 조각의 줄바꿈까지 계속 읽는다.
+                // 설명문, 구분자 공백 또는 미완성 헤더만 읽었으면 다음 조각을 확인한다.
             }
         }
 
