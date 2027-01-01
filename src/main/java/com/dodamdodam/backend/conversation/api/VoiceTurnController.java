@@ -24,11 +24,12 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
-import org.apache.tomcat.util.http.fileupload.impl.FileCountLimitExceededException;
+import org.apache.tomcat.util.http.fileupload.impl.FileSizeLimitExceededException;
 import org.apache.tomcat.util.http.parser.HttpParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -37,7 +38,6 @@ import org.springframework.security.authentication.InsufficientAuthenticationExc
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.MultipartHttpServletRequest;
 import org.springframework.web.util.WebUtils;
@@ -123,20 +123,20 @@ class VoiceTurnController {
                 }
             }
             var parts = request.getParts();
-            requestLimit.verifyRemainingBody(request);
-            if (!counter.matches(parts.size())) {
-                throw ConversationException.validation("body");
-            }
+            counter.verify(request, parts);
             return parts;
         }
-        catch (MaxUploadSizeExceededException failure) {
-            // Spring은 Tomcat의 파트 개수 제한도 같은 용량 예외로 감싼다.
-            if (failure.contains(FileCountLimitExceededException.class)) {
-                throw ConversationException.validation("body");
-            }
-            throw ConversationException.audioTooLarge();
-        }
         catch (MultipartException | IOException | ServletException failure) {
+            // 원본 요청 초과와 잘못된 구분자는 Spring이 감싸기 전의 판정을 유지한다.
+            var cause = NestedExceptionUtils.getMostSpecificCause(failure);
+            if (cause instanceof ConversationException error) {
+                throw error;
+            }
+            // 파트 헤더·개수·폼 필드 제한도 Spring에서는 용량 초과로 분류될 수 있다.
+            if (cause instanceof FileSizeLimitExceededException file
+                    && file.getFileName() != null && "audio".equals(file.getFieldName())) {
+                throw ConversationException.audioTooLarge();
+            }
             if (multipartStorageFailed(request, failure)) {
                 throw new VoiceValidationException(TEMP_STORAGE_FAILED);
             }

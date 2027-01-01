@@ -53,6 +53,10 @@ multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 
 `Accept`와 각 `Content-Type`의 매개변수는 [RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6)에 따라 등호 앞뒤에 공백이나 탭을 두지 않는다. 인용 문자열 안의 공백과 등호는 값의 일부다.
 인용된 `boundary`는 큰따옴표와 이스케이프를 처리한 값을 본문 경계와 직접 비교한다. 메일 헤더 형식으로 디코딩하지 않으며 본문 경계가 다르면 `400 VALIDATION_FAILED`를 반환한다.
 
+두 필드는 중첩 없이 보낸다. 구분자는 줄 시작에 두며 종료 표시 `--`는 경계값에 바로 붙인다.
+구분자 줄 끝의 공백과 탭은 허용하며 전체 요청 크기에 포함한다. 종료 줄 뒤에 데이터를 보내려면 먼저 줄을 바꾼다.
+파트 헤더 또는 비파일 폼 필드의 파서 한도를 넘으면 `400 VALIDATION_FAILED`를 반환한다. 음성 파일이나 전체 요청의 크기 한도를 넘으면 `413 AUDIO_TOO_LARGE`를 반환한다.
+
 | HTTP | 본문·오류 코드 |
 | --- | --- |
 | 400 | VALIDATION_FAILED · VALIDATION_FAILED; 발생 조건 및 재시도는 operation 설명과 기능 명세 참조. |

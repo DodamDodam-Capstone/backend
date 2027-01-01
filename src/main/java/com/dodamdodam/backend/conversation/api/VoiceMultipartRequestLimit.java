@@ -4,9 +4,10 @@ import com.dodamdodam.backend.conversation.exception.ConversationException;
 import jakarta.servlet.MultipartConfigElement;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.Part;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Collection;
 import org.apache.catalina.connector.Request;
 import org.apache.catalina.connector.Response;
 import org.apache.catalina.valves.ValveBase;
@@ -16,8 +17,6 @@ import org.apache.tomcat.util.net.ApplicationBufferHandler;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.tomcat.servlet.TomcatServletWebServerFactory;
 import org.springframework.boot.web.server.WebServerFactoryCustomizer;
-import org.springframework.core.io.buffer.DataBufferMatcher;
-import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.util.UriUtils;
@@ -58,41 +57,21 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
         return new PartCounter((org.apache.coyote.Request) request.getAttribute(REQUEST_BODY), boundary);
     }
 
-    /** 파싱 완료 후 마지막 multipart 경계 뒤까지 고정 버퍼로 읽어 전체 한도를 검사한다. */
-    void verifyRemainingBody(HttpServletRequest request) throws IOException {
-        if (maxRequestSize < 0 || request.getContentLengthLong() >= 0) {
-            return;
-        }
-        var body = (org.apache.coyote.Request) request.getAttribute(REQUEST_BODY);
-        var input = request.getInputStream();
-        var buffer = new byte[8192];
-        // Tomcat은 파서가 미리 읽어 둔 바이트도 이미 집계하므로 별도로 더하지 않는다.
-        while (body.getBytesRead() <= maxRequestSize) {
-            if (input.read(buffer) == -1) {
-                return;
-            }
-        }
-        throw ConversationException.audioTooLarge();
-    }
-
-    /** Tomcat이 필드명 없는 파트를 버리기 전, 본문을 복사하지 않고 경계만 관찰한다. */
-    static final class PartCounter implements InputBuffer, AutoCloseable {
+    /** Tomcat이 필드명 없는 파트를 버리기 전에 경계를 세고 구분자 뒤 전송 공백만 제거한다. */
+    final class PartCounter implements InputBuffer, AutoCloseable {
         private final org.apache.coyote.Request request;
         private final InputBuffer original;
         private final MessageBytes originalContentType;
-        private final DataBufferMatcher following;
-        private DataBufferMatcher matcher;
-        private int count;
-        private boolean closed;
+        private final VoiceMultipartBody body;
+        private long rawBytes;
 
-        /** 첫 경계에는 앞줄이 필요 없고 이후 경계는 CRLF 다음에서만 시작한다. */
+        /** 확인된 경계값을 원본 검사와 Tomcat 파싱에 함께 전달한다. */
         PartCounter(org.apache.coyote.Request request, String boundary) {
             this.request = request;
             this.original = request.getInputBuffer();
+            this.rawBytes = request.getBytesRead();
             this.originalContentType = request.contentType();
-            var marker = "--" + boundary;
-            this.matcher = delimiters(marker);
-            this.following = delimiters("\r\n" + marker);
+            this.body = new VoiceMultipartBody(boundary);
             // 원래 문자셋을 먼저 확정한다. Tomcat 내부 파서에는 메일 헤더 디코딩을 거치지 않는 경계만 전달한다.
             request.getCharsetHolder();
             var parserType = MessageBytes.newInstance();
@@ -102,14 +81,25 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
             request.setInputBuffer(this);
         }
 
-        /** 컨테이너가 읽은 바이트만 관찰하며 별도 선행 읽기를 하지 않는다. */
+        /** Coyote에는 공백 제거 후 길이가 집계되므로 원본 크기를 먼저 검사한다. */
         @Override
         public int doRead(ApplicationBufferHandler handler) throws IOException {
-            int read = original.doRead(handler);
-            if (read > 0 && !closed) {
-                observe(handler.getByteBuffer());
+            while (true) {
+                int read = original.doRead(handler);
+                if (read <= 0) {
+                    return read;
+                }
+                rawBytes += read;
+                if (maxRequestSize >= 0 && rawBytes > maxRequestSize) {
+                    throw ConversationException.audioTooLarge();
+                }
+                var bytes = body.normalize(handler.getByteBuffer(), rawBytes);
+                if (bytes.hasRemaining()) {
+                    handler.setByteBuffer(bytes);
+                    return bytes.remaining();
+                }
+                // 조각 전체가 구분자 공백이면 다음 조각의 줄바꿈까지 계속 읽는다.
             }
-            return read;
         }
 
         /** 읽기 가능 여부는 기존 커넥터의 판단을 유지한다. */
@@ -118,31 +108,21 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
             return original.available();
         }
 
-        /** Tomcat이 허용하는 두 줄바꿈과 종료 경계를 버퍼 사이에서도 구별한다. */
-        private static DataBufferMatcher delimiters(String marker) {
-            return DataBufferMatcher.of((marker + "\r\n").getBytes(StandardCharsets.ISO_8859_1),
-                    (marker + "\n").getBytes(StandardCharsets.ISO_8859_1),
-                    (marker + "--").getBytes(StandardCharsets.ISO_8859_1));
-        }
-
-        /** 원래 입력의 위치는 유지하고 종료 경계 이후의 epilogue는 제외한다. */
-        private void observe(ByteBuffer bytes) {
-            var data = DefaultDataBufferFactory.sharedInstance.wrap(bytes);
-            int end;
-            while ((end = matcher.match(data)) >= 0) {
-                if (data.getByte(end) == '-') {
-                    closed = true;
-                    return;
+        /** 청크 요청은 전체 크기를, 고정 길이 요청도 파서가 남긴 종료 줄까지는 확인한다. */
+        void verify(HttpServletRequest servletRequest, Collection<Part> parts) throws IOException {
+            boolean checkEpilogue = maxRequestSize >= 0 && servletRequest.getContentLengthLong() < 0;
+            if (checkEpilogue || body.needsClosingLine()) {
+                var input = servletRequest.getInputStream();
+                var buffer = new byte[8192];
+                while (checkEpilogue || body.needsClosingLine()) {
+                    if (input.read(buffer) == -1) {
+                        break;
+                    }
                 }
-                count++;
-                matcher = following;
-                data.readPosition(end + 1);
             }
-        }
-
-        /** 원본과 파서가 반환한 파트 수가 같은지 확인한다. */
-        boolean matches(int parsed) {
-            return closed && count == parsed;
+            if (!body.matches(parts)) {
+                throw ConversationException.validation("body");
+            }
         }
 
         /** 파싱 실패 시에도 원래 Content-Type과 입력 버퍼를 복구한다. */

@@ -1805,6 +1805,100 @@ class VoiceTurnPostTests {
         assertVoiceUploadAcceptedAndReplayed(fixture, key, token, valid, 4);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void acceptsTransportPaddingWithoutChangingAudioOrReplay(boolean chunked) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var bytes = paddedAudio(audio.length + 128);
+        // 줄 시작이 아닌 음성 내부의 같은 문자열은 해시에 그대로 포함한다.
+        var marker = "--" + BOUNDARY;
+        var embedded = (marker + " \t\r\n").getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(embedded, 0, bytes, audio.length + 10, embedded.length);
+        var plain = multipart(key, bytes, "audio/webm", "");
+        var padded = new String(plain, StandardCharsets.ISO_8859_1)
+                .replace(marker + "\r\n", marker + " \t\r\n")
+                .replace(marker + "--\r\n", marker + "-- \t\r\n").getBytes(StandardCharsets.ISO_8859_1);
+        var request = voiceUploadRequest(fixture, padded, token, chunked);
+        if (chunked) {
+            var chunks = IntStream.range(0, padded.length).mapToObj(i -> new byte[] {padded[i]}).toList();
+            request.POST(HttpRequest.BodyPublishers.ofByteArrays(chunks));
+        }
+
+        var first = accepted(send(request), fixture, key);
+        assertThat(accepted(sendVoiceUpload(fixture, plain, token, false), fixture, key)).isEqualTo(first);
+        verify(validator).validate(bytes);
+        verify(gateway).request(any());
+        assertThat(count(fixture)).isOne();
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @Test
+    void rejectsPaddingBeforeClosingDashesAndDiscardedPaddedParts() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var marker = "--" + BOUNDARY;
+        var invalid = new String(multipart(key, audio, "audio/webm", ""), StandardCharsets.ISO_8859_1)
+                .replace(marker + "--", marker + " --").getBytes(StandardCharsets.ISO_8859_1);
+        var extra = marker + "\t\r\nContent-Type: text/plain\r\n\r\nextra\r\n";
+
+        assertBodyValidationError(sendVoiceUpload(fixture, invalid, token, true));
+        assertBodyValidationError(sendVoiceUpload(fixture, multipart(key, audio, "audio/webm", extra), token, false));
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void checksOpeningAndClosingDelimiterLinesBeforeAcceptance(boolean chunked) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var text = new String(multipart(key, audio, "audio/webm", ""), StandardCharsets.ISO_8859_1);
+        var end = text.substring(0, text.length() - 2);
+        // 종료 줄이 파서의 마지막 읽기 버퍼보다 길어도 줄바꿈 앞의 문자는 epilogue가 아니다.
+        var space = " \t".repeat(10_000);
+        for (var invalid : List.of("prefix" + text, end + "oops\r\n", end + space + "x", end + "\r")) {
+            assertBodyValidationError(sendVoiceUpload(fixture, invalid.getBytes(StandardCharsets.ISO_8859_1), token, chunked));
+        }
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+        var valid = ("preamble\r\n" + end + space + "\r\nepilogue").getBytes(StandardCharsets.ISO_8859_1);
+        accepted(sendVoiceUpload(fixture, valid, token, chunked), fixture, key);
+        accepted(sendVoiceUpload(fixture, (end + "\t").getBytes(StandardCharsets.ISO_8859_1), token, chunked), fixture, key);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(6)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsNestedMixedPartsFlattenedByTomcat(boolean chunked) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        // Tomcat은 같은 길이의 내부 경계를 만나면 바깥 헤더를 버리고 내부 파일을 audio로 반환한다.
+        var inner = "n".repeat(BOUNDARY.length());
+        var file = "--" + inner + "\r\nContent-Disposition: " + AUDIO_DISPOSITION
+                + "\r\nContent-Type: audio/webm\r\n\r\n" + new String(audio, StandardCharsets.ISO_8859_1) + "\r\n";
+        var extra = "--" + inner + "\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nother\r\n";
+        for (var payload : List.of(file, file + extra)) {
+            var nested = (payload + "--" + inner + "--\r\n").getBytes(StandardCharsets.ISO_8859_1);
+            var body = multipart(key.toString(), nested, "multipart/mixed; boundary=" + inner, "",
+                    KEY_DISPOSITION, "form-data; name=\"audio\"", "");
+            assertBodyValidationError(sendVoiceUpload(fixture, body, token, chunked));
+        }
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+    }
+
     @Test
     void ignoresBoundaryTextInsideAudioAndAfterClosingDelimiter() throws Exception {
         var fixture = fixture(true);
@@ -2123,6 +2217,47 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void distinguishesPartHeaderLimitFromAudioAndRequestSize(boolean chunked) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        // 헤더 종료 CRLF까지 포함해 Tomcat 파트별 기본 한도인 512바이트에 맞춘다.
+        var keyHeader = KEY_DISPOSITION + "\r\nX-Note: ";
+        var audioHeader = AUDIO_DISPOSITION + "\r\nX-Note: ";
+        int available = 512 - "Content-Disposition: \r\n\r\n".length();
+        var keyLimit = keyHeader + "k".repeat(available - keyHeader.length());
+        var audioLimit = audioHeader + "a".repeat(available - audioHeader.length() - "Content-Type: audio/webm\r\n".length());
+
+        var oversizedKey = multipartWithDispositions(key, keyLimit + "k", null);
+        var oversizedAudio = multipartWithDispositions(key, null, audioLimit + "a");
+        assertBodyValidationError(sendVoiceUpload(fixture, oversizedKey, token, chunked));
+        assertBodyValidationError(sendVoiceUpload(fixture, oversizedAudio, token, chunked));
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, turns, context, gateway);
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+
+        accepted(sendVoiceUpload(fixture, multipartWithDispositions(key, keyLimit, audioLimit), token, chunked), fixture, key);
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(3)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 10})
+    void rejectsOversizedFormFieldAsInvalidStructure(int sizeMebibytes) throws Exception {
+        var fixture = fixture(true);
+        // 폼 합계 제한과 더 큰 개별 파트 제한 모두 UUID 필드에서는 구조 오류다.
+        var body = multipart("k".repeat(sizeMebibytes * 1024 * 1024 + 1), audio, "audio/webm", "");
+        assertBodyValidationError(sendVoiceUpload(fixture, body, csrf(fixture), true));
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, context, gateway);
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {48, 49})
     void rejectsBothFiftyAndFiftyOnePartsAsInvalidStructure(int extraPartCount) throws Exception {
         var fixture = fixture(true);
@@ -2175,6 +2310,34 @@ class VoiceTurnPostTests {
         assertUploadFilesCleaned();
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(validator, context, gateway);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void countsTransportPaddingTowardChunkedRequestLimit(int excessBytes) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var body = multipart(key, audio, "audio/webm", "");
+        int offset = ("--" + BOUNDARY).length();
+        var padded = new byte[11 * 1024 * 1024 + excessBytes];
+        System.arraycopy(body, 0, padded, 0, offset);
+        Arrays.fill(padded, offset, padded.length - body.length + offset, (byte) ' ');
+        System.arraycopy(body, offset, padded, padded.length - body.length + offset, body.length - offset);
+
+        var response = sendVoiceUpload(fixture, padded, token, true);
+        if (excessBytes == 0) {
+            accepted(response, fixture, key);
+            verify(validator).validate(audio);
+            verify(gateway).request(any());
+        }
+        else {
+            error(response, 413, "AUDIO_TOO_LARGE");
+            assertThat(count(fixture)).isZero();
+            verifyNoInteractions(validator, context, gateway);
+        }
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
     }
 
     @ParameterizedTest
