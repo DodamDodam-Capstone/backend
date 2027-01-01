@@ -56,6 +56,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyAdvice;
 import tools.jackson.databind.json.JsonMapper;
@@ -82,7 +83,8 @@ class ConversationCreationContractTests {
     private static final OffsetDateTime OPEN_AT = OffsetDateTime.parse("2026-10-03T08:00:00.123456+09:00");
     @Autowired private MockMvc mockMvc;
     @Autowired private JdbcTemplate jdbc;
-    @Autowired private JdbcIndexedSessionRepository sessions;
+    @Autowired private TransactionTemplate transaction;
+    @MockitoSpyBean private JdbcIndexedSessionRepository sessions;
     @Autowired private SessionSecurityRepository security;
     @Autowired private ConversationClosureCoordinator closure;
     @Autowired private ResponseGate responseGate;
@@ -94,6 +96,8 @@ class ConversationCreationContractTests {
     @BeforeEach
     void clearDatabase() {
         responseGate.reset();
+        // 같은 IP로 수행하는 다른 HTTP 테스트의 요청 횟수를 이어받지 않는다.
+        jdbc.update("DELETE FROM auth_rate_limits WHERE action = 'API_IP'");
         jdbc.update("DELETE FROM conversation_session_links");
         jdbc.update("DELETE FROM conversation_turns");
         jdbc.update("DELETE FROM conversations");
@@ -362,18 +366,74 @@ class ConversationCreationContractTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"MIDNIGHT", "ENDED"})
+    @ValueSource(booleans = {false, true})
     @Timeout(25)
-    void realHttpResponseDiscardsDelayedSuccessWithoutTruncatingError(String change) throws Exception {
+    void rechecksStartAfterCookieRenewalLookup(boolean replay) throws Exception {
         var current = authenticated();
         var childId = child(current.accountId());
+        var key = UUID.randomUUID();
+        if (replay) {
+            mockMvc.perform(request(current, childId, key)).andExpect(status().isCreated());
+        }
+        var response = CookieRenewalGate.send(sessions, current.sessionId(), httpStart(current, childId, key), _ -> {
+            var storedId = jdbc.queryForObject("SELECT id FROM conversations WHERE child_id = ?", UUID.class, childId);
+            doReturn(OPEN_AT.plusSeconds(1)).when(repository).currentTime();
+            closure.reconcile(current.accountId(), childId, storedId, ConversationClosureCoordinator.Trigger.REQUEST_END);
+        });
+        assertThat(response.statusCode()).isEqualTo(409);
+        assertThat(response.body()).contains("CONVERSATION_ENDED").doesNotContain("startedAt", "conversationId");
+        assertThat(response.headers().firstValue("Location")).isEmpty();
+        assertThat(response.headers().allValues("Set-Cookie")).noneMatch(value -> value.startsWith("JSESSIONID="));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,NONE", "false,MIDNIGHT", "true,MIDNIGHT", "false,ENDED", "true,ENDED"})
+    void discardsCreatedResponseWhenStoredSessionDisappearsDuringRenewal(boolean replay, String change) throws Exception {
+        var current = authenticated();
+        var childId = child(current.accountId());
+        var key = UUID.randomUUID();
+        if (replay) {
+            mockMvc.perform(request(current, childId, key)).andExpect(status().isCreated());
+        }
+        var response = CookieRenewalGate.send(sessions, current.sessionId(), httpStart(current, childId, key), _ -> {
+            sessions.deleteById(current.sessionId());
+            if ("MIDNIGHT".equals(change)) {
+                doReturn(OPEN_AT.plusDays(1).withHour(0)).when(repository).currentTime();
+            } else if ("ENDED".equals(change)) {
+                var id = jdbc.queryForObject("SELECT id FROM conversations WHERE child_id = ?", UUID.class, childId);
+                doReturn(OPEN_AT.plusSeconds(1)).when(repository).currentTime();
+                closure.reconcile(current.accountId(), childId, id, ConversationClosureCoordinator.Trigger.REQUEST_END);
+            }
+        });
+        assertThat(response.statusCode()).isEqualTo(401);
+        assertThat(response.body()).contains("AUTHENTICATION_REQUIRED").doesNotContain("conversationId");
+        assertThat(response.headers().firstValue("Location")).isEmpty();
+        assertThat(response.headers().allValues("Set-Cookie")).noneMatch(value -> value.contains("Max-Age=31536000"));
+        assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE child_id = ?", String.class, childId))
+                .isEqualTo("ENDED".equals(change) ? "ENDED" : "ACTIVE");
+        assertCounts(1, 1);
+    }
+
+    private HttpRequest httpStart(Fixture current, UUID childId, UUID key) throws Exception {
         var csrf = csrf(current.cookie());
-        var call = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path(childId)))
+        return HttpRequest.newBuilder(URI.create("http://localhost:" + port + path(childId)))
                 .timeout(Duration.ofSeconds(15)).header("Content-Type", "application/json")
                 .header("Origin", "http://localhost:5173")
                 .header("X-XSRF-TOKEN", csrf.token())
                 .header("Cookie", "JSESSIONID=" + current.cookie().getValue() + "; XSRF-TOKEN=" + csrf.cookie().getValue())
-                .POST(HttpRequest.BodyPublishers.ofString(body(UUID.randomUUID()))).build();
+                .POST(HttpRequest.BodyPublishers.ofString(body(key))).build();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"MIDNIGHT,NONE,403,SERVICE_HOURS_CLOSED", "ENDED,NONE,409,CONVERSATION_ENDED",
+            "MIDNIGHT,CONVERSATION,401,AUTHENTICATION_REQUIRED", "ENDED,CONVERSATION,401,AUTHENTICATION_REQUIRED",
+            "MIDNIGHT,LINK,401,AUTHENTICATION_REQUIRED", "DELETED,CONVERSATION,401,AUTHENTICATION_REQUIRED"})
+    @Timeout(25)
+    void realHttpResponseDiscardsDelayedSuccessWithoutTruncatingError(String change, String lock,
+            int status, String code) throws Exception {
+        var current = authenticated();
+        var childId = child(current.accountId());
+        var call = httpStart(current, childId, UUID.randomUUID());
         var pause = responseGate.pauseNext();
         UUID storedId;
         HttpResponse<String> response;
@@ -386,9 +446,23 @@ class ConversationCreationContractTests {
                 if (change.equals("MIDNIGHT")) {
                     doReturn(OPEN_AT.plusDays(1).withHour(0)).when(repository).currentTime();
                 }
-                else {
+                else if (change.equals("ENDED")) {
                     doReturn(OPEN_AT.plusSeconds(1)).when(repository).currentTime();
                     closure.reconcile(current.accountId(), childId, storedId, ConversationClosureCoordinator.Trigger.REQUEST_END);
+                }
+                if (!"NONE".equals(lock)) {
+                    transaction.executeWithoutResult(_ -> {
+                        var sql = "LINK".equals(lock)
+                                ? "SELECT conversation_id FROM conversation_session_links WHERE conversation_id = ? FOR UPDATE"
+                                : "SELECT id FROM conversations WHERE id = ? FOR UPDATE";
+                        assertThat(jdbc.queryForObject(sql, UUID.class, storedId)).isEqualTo(storedId);
+                        pause.resume.countDown();
+                        deleteSessionWhileBlocked(current.sessionId());
+                        if ("DELETED".equals(change)) {
+                            jdbc.update("DELETE FROM conversation_session_links WHERE conversation_id = ?", storedId);
+                            jdbc.update("DELETE FROM conversations WHERE id = ?", storedId);
+                        }
+                    });
                 }
             }
             finally {
@@ -396,12 +470,17 @@ class ConversationCreationContractTests {
             }
             response = pending.get(15, TimeUnit.SECONDS);
         }
-        assertThat(response.statusCode()).isEqualTo(change.equals("MIDNIGHT") ? 403 : 409);
+        if (status == 401 && !"DELETED".equals(change)) {
+            assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?", String.class, storedId))
+                    .isEqualTo("ENDED".equals(change) ? "ENDED" : "ACTIVE");
+            assertThat(response.headers().allValues("Set-Cookie")).noneMatch(value -> value.contains("Max-Age=31536000"));
+        }
+        assertThat(response.statusCode()).isEqualTo(status);
         Map<String, Object> envelope = JsonPath.read(response.body(), "$");
         Map<String, Object> detail = JsonPath.read(response.body(), "$.error");
         assertThat(envelope).containsOnlyKeys("error");
         assertThat(detail).containsOnlyKeys("code", "message", "requestId", "fields")
-                .containsEntry("code", change.equals("MIDNIGHT") ? "SERVICE_HOURS_CLOSED" : "CONVERSATION_ENDED");
+                .containsEntry("code", code);
         assertThat(detail.get("requestId")).isEqualTo(response.headers().firstValue("X-Request-ID").orElseThrow());
         assertThat(response.body()).doesNotContain("\"data\"", "startedAt", storedId.toString());
         assertThat(response.headers().firstValue("Location")).isEmpty();
@@ -409,7 +488,23 @@ class ConversationCreationContractTests {
                 assertThat(length).isEqualTo(response.body().getBytes(StandardCharsets.UTF_8).length));
         assertThat(response.headers().firstValue("Cache-Control").orElseThrow()).contains("no-store");
         assertThat(response.headers().firstValue("Access-Control-Allow-Origin")).contains("http://localhost:5173");
-        assertCounts(1, 1);
+        int count = "DELETED".equals(change) ? 0 : 1;
+        assertCounts(count, count);
+    }
+
+    private void deleteSessionWhileBlocked(String sessionId) {
+        // 응답 재검사가 대화 또는 연결 행을 기다린 뒤에만 저장 세션을 삭제한다.
+        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+                    """, Boolean.class))) {
+                sessions.deleteById(sessionId);
+                return;
+            }
+        }
+        throw new AssertionError("시작 응답이 대화 또는 연결 행의 잠금을 기다리지 않았습니다.");
     }
 
     @Test
@@ -765,7 +860,7 @@ class ConversationCreationContractTests {
         var response = new MockHttpServletResponse();
         cookies.writeCookieValue(new CookieSerializer.CookieValue(new MockHttpServletRequest(), response, session.getId()));
         var setCookie = Objects.requireNonNull(response.getHeader("Set-Cookie"), "테스트 세션 쿠키가 발급되어야 합니다.");
-        return new Fixture(accountId, contextId, MockCookie.parse(setCookie));
+        return new Fixture(accountId, contextId, session.getId(), MockCookie.parse(setCookie));
     }
 
     private void markClosing(UUID childId) {
@@ -815,7 +910,7 @@ class ConversationCreationContractTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM conversation_session_links", Integer.class)).isEqualTo(links);
     }
 
-    private record Fixture(UUID accountId, UUID contextId, Cookie cookie) { }
+    private record Fixture(UUID accountId, UUID contextId, String sessionId, Cookie cookie) { }
     private record Csrf(Cookie cookie, String token) { }
 
     static class Pause {

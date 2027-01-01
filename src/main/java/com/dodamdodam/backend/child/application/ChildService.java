@@ -65,7 +65,16 @@ public class ChildService {
     /** 계정·보안 문맥 잠금을 먼저 획득한 호출자의 트랜잭션에서 소유 자녀를 잠근다. */
     @Transactional(propagation = Propagation.MANDATORY)
     public ChildView requireChildAccessForUpdate(UUID accountId, UUID childId) {
-        return repository.findOwnedForUpdate(accountId, childId).orElseThrow(ChildException::notFound);
+        return requireChildAccessForUpdate(accountId, childId, () -> { });
+    }
+
+    /** 자녀 잠금을 기다리는 동안 인증이 만료됐다면 미존재·미소유 오류보다 먼저 처리한다. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public ChildView requireChildAccessForUpdate(UUID accountId, UUID childId, Runnable recheckOnMissing) {
+        return repository.findOwnedForUpdate(accountId, childId).orElseThrow(() -> {
+            recheckOnMissing.run();
+            return ChildException.notFound();
+        });
     }
 
     /** requireAuthenticatedSession → requireChildAccess 순서로 검증한 뒤 호출하는 내부 조회다. */

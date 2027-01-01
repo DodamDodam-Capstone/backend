@@ -3,6 +3,7 @@ package com.dodamdodam.backend.home.api;
 import com.dodamdodam.backend.auth.session.AuthStateUnavailableException;
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
 import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
+import com.dodamdodam.backend.auth.session.SessionCookieRenewalFilter;
 import com.dodamdodam.backend.auth.session.SessionCookieRenewalFilter.InvalidSessionException;
 import com.dodamdodam.backend.child.api.ChildExceptionHandler;
 import com.dodamdodam.backend.child.exception.ChildException;
@@ -89,23 +90,20 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
             var access = request.getAttribute(RESPONSE_ACCESS);
             // 표식은 재조회 전에 소비하며 서비스를 Java로 호출하므로 요청을 재디스패치하지 않는다.
             request.removeAttribute(RESPONSE_ACCESS);
+            boolean head = HttpMethod.HEAD.matches(request.getMethod());
             if (cached.getStatus() == 200 && access instanceof ResponseAccess expected) {
+                String sessionId;
                 try {
-                    var body = latestBody(request, expected);
-                    cached.resetBuffer();
-                    cached.setCharacterEncoding(StandardCharsets.UTF_8.name());
-                    cached.setContentType(MediaType.APPLICATION_JSON_VALUE);
-                    cached.setContentLength(body.length);
-                    cached.getOutputStream().write(body);
+                    sessionId = currentSessionId(request, expected);
                 }
                 catch (RuntimeException rejection) {
                     reject(cached, rejection);
+                    send(cached, head);
+                    return;
                 }
-            }
-            if (HttpMethod.HEAD.matches(request.getMethod())) {
-                completeHead(response, cached);
+                SessionCookieRenewalFilter.afterRenewal(cached, () -> writeLatest(cached, expected, sessionId, head));
             } else {
-                cached.copyBodyToResponse();
+                send(cached, head);
             }
         }
         catch (ServletException | IOException | RuntimeException failure) {
@@ -119,8 +117,13 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
         }
     }
 
-    /** 서블릿 반환 뒤에는 HEAD의 성공·오류 JSON을 복사하지 않고 최종 표현의 길이만 전달한다. */
-    private void completeHead(HttpServletResponse response, ContentCachingResponseWrapper cached) {
+    /** HEAD는 최종 표현의 길이만 전달하고 GET은 보류한 본문도 전송한다. */
+    private void send(ContentCachingResponseWrapper cached, boolean head) throws IOException {
+        if (!head) {
+            cached.copyBodyToResponse();
+            return;
+        }
+        var response = (HttpServletResponse) cached.getResponse();
         if (response.isCommitted() || response.getHeader(HttpHeaders.TRANSFER_ENCODING) != null) {
             return;
         }
@@ -132,8 +135,8 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
         }
     }
 
-    /** 요청·저장 세션을 검증한 뒤 서비스 프록시의 별도 Tx로 재조회하여 최신 상태를 직렬화한다. */
-    private byte[] latestBody(HttpServletRequest request, ResponseAccess expected) {
+    /** 보안 체인이 반환되기 전에 최초 로그인과 일치하는 요청의 세션 ID를 확보한다. */
+    private String currentSessionId(HttpServletRequest request, ResponseAccess expected) {
         var current = authentication.requireAuthenticatedSession(request);
         if (!expected.session().equals(current)) {
             throw new InsufficientAuthenticationException("로그인이 필요합니다.");
@@ -142,9 +145,27 @@ public class ChildHomeResponseFilter extends OncePerRequestFilter implements Ord
         if (session == null) {
             throw new InsufficientAuthenticationException("로그인이 필요합니다.");
         }
-        // 요청 캐시에만 남은 세션으로 발화 만료·대화 종료 정리 Tx가 실행되지 않게 한다.
-        authentication.requireCurrentStoredSession(session.getId(), current);
-        return json.writeValueAsBytes(Map.of("data", homes.getHome(current, expected.childId(), session.getId())));
+        return session.getId();
+    }
+
+    /** 쿠키 갱신 중 달라진 대화와 연결 상태를 홈 본문과 HEAD 길이에 반영한다. */
+    private void writeLatest(ContentCachingResponseWrapper cached, ResponseAccess expected, String sessionId,
+                             boolean head) throws IOException {
+        try {
+            // 요청 캐시에만 남은 세션으로 발화 만료·대화 종료 정리 Tx가 실행되지 않게 한다.
+            authentication.requireCurrentStoredSession(sessionId, expected.session());
+            var latest = homes.getHome(expected.session(), expected.childId(), sessionId);
+            var body = json.writeValueAsBytes(Map.of("data", latest));
+            cached.resetBuffer();
+            cached.setCharacterEncoding(StandardCharsets.UTF_8.name());
+            cached.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            cached.setContentLength(body.length);
+            cached.getOutputStream().write(body);
+        }
+        catch (RuntimeException rejection) {
+            reject(cached, rejection);
+        }
+        send(cached, head);
     }
 
     /** 인증 실패는 기존 외곽 필터로 넘기고 업무·직렬화 실패는 기존 오류 envelope로 처리한다. */

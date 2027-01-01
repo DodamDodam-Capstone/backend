@@ -20,6 +20,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.security.autoconfigure.web.servlet.SecurityFilterProperties;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.mock.web.MockHttpSession;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -51,6 +52,7 @@ class ConversationStartResponseFilterTests {
         filter = new ConversationStartResponseFilter(properties, authentication, conversations,
                 new ConversationExceptionHandler(), new ChildExceptionHandler(), JsonMapper.builder().build());
         request = new MockHttpServletRequest("POST", PATH);
+        request.setSession(new MockHttpSession(null, "current"));
         response = new MockHttpServletResponse();
         response.setHeader("X-Request-ID", "test-request-id");
         response.setHeader("Cache-Control", "no-store");
@@ -61,7 +63,8 @@ class ConversationStartResponseFilterTests {
     @ParameterizedTest
     @ValueSource(strings = {"CONTENT_LENGTH", "WRITER", "FLUSH_BUFFER", "NO_FLUSH"})
     void rejectsBeforeEveryCommitPathAndBeforeAnUncommittedReturn(String mode) throws Exception {
-        doThrow(ConversationException.serviceHoursClosed()).when(conversations).verifyStartResponse(SESSION, CHILD, KEY, CONVERSATION);
+        doThrow(ConversationException.serviceHoursClosed()).when(conversations)
+                .verifyStartResponse(SESSION, CHILD, KEY, CONVERSATION, "current");
         filter.doFilter(request, response, successfulResponse(mode));
 
         assertThat(response.getStatus()).isEqualTo(403);
@@ -82,7 +85,7 @@ class ConversationStartResponseFilterTests {
         assertThat(response.getStatus()).isEqualTo(201);
         assertThat(response.getContentAsString()).isEqualTo(BODY);
         assertThat(response.getHeader("Location")).isEqualTo(PATH + "/" + CONVERSATION);
-        verify(conversations, atLeastOnce()).verifyStartResponse(SESSION, CHILD, KEY, CONVERSATION);
+        verify(conversations, atLeastOnce()).verifyStartResponse(SESSION, CHILD, KEY, CONVERSATION, "current");
     }
 
     @ParameterizedTest

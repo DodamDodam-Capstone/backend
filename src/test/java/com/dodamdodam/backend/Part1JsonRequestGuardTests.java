@@ -51,7 +51,8 @@ class Part1JsonRequestGuardTests {
     @ParameterizedTest
     @NullSource
     @ValueSource(strings = {"text/plain", "application/problem+json", "application/*", "*/*", "not a media type",
-            "application/json;charset=ISO-8859-1", "application/json;charset=unknown-charset", ""})
+            "application/json;charset=ISO-8859-1", "application/json;charset=unknown-charset",
+            "application/json;charset='UTF-8'", ""})
     void unsupportedMediaTypeRejected(String type) throws Exception {
         for (var path : new String[]{CHILDREN, LOGOUT}) {
             var request = request(path, "{}");

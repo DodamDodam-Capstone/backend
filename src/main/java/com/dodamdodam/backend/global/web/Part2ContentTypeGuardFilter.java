@@ -8,7 +8,6 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpHeaders;
@@ -92,8 +91,7 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
                 return type.equalsTypeAndSubtype(MediaType.MULTIPART_FORM_DATA)
                         && VoiceMultipartHeaders.hasValidMultipartParameters(type);
             }
-            return type.equalsTypeAndSubtype(MediaType.APPLICATION_JSON)
-                    && (type.getCharset() == null || StandardCharsets.UTF_8.equals(type.getCharset()));
+            return HttpMediaTypes.isUtf8Json(type);
         }
         catch (IllegalArgumentException invalid) {
             return false;

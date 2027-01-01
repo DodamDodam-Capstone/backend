@@ -26,7 +26,7 @@ class Part2ContentTypeGuardFilterTests {
     @NullSource
     @ValueSource(strings = {"text/plain", "application/xml", "application/octet-stream", "application/problem+json",
             "application/*", "*/*", "not a media type", "", "application/json;charset=ISO-8859-1",
-            "application/json;charset=unknown-charset"})
+            "application/json;charset=unknown-charset", "application/json;charset='UTF-8'"})
     void rejectsUnsupportedContentTypesBeforeCallingNextFilter(String type) throws Exception {
         var request = request("POST", START, "{}");
         request.setContentType(type);

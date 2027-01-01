@@ -1,6 +1,7 @@
 package com.dodamdodam.backend.conversation.application;
 
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
+import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
 import com.dodamdodam.backend.child.application.ChildService;
 import com.dodamdodam.backend.child.exception.ChildException;
@@ -13,6 +14,7 @@ import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository
 import com.dodamdodam.backend.conversation.infrastructure.ConversationRepository.StoredConversation;
 import java.util.Objects;
 import java.util.UUID;
+import org.jspecify.annotations.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -21,15 +23,18 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class ConversationService {
 
     private final SessionSecurityRepository security;
+    private final AuthenticatedSessionService authentication;
     private final ChildService children;
     private final ConversationRepository repository;
     private final ConversationClosureCoordinator closure;
     private final TransactionTemplate transaction;
 
     /** 공통 보안·자녀 정책과 대화 저장소를 같은 업무 트랜잭션에서 사용한다. */
-    public ConversationService(SessionSecurityRepository security, ChildService children, ConversationRepository repository,
-            ConversationClosureCoordinator closure, PlatformTransactionManager transactions) {
+    public ConversationService(SessionSecurityRepository security, AuthenticatedSessionService authentication,
+            ChildService children, ConversationRepository repository, ConversationClosureCoordinator closure,
+            PlatformTransactionManager transactions) {
         this.security = security;
+        this.authentication = authentication;
         this.children = children;
         this.repository = repository;
         this.closure = closure;
@@ -47,20 +52,25 @@ public class ConversationService {
     }
 
     /** 생성 Tx 이후 새 Tx에서 반환 대상만 재검사하며 대화 생성·암묵적 연결은 수행하지 않는다. */
-    public void verifyStartResponse(AuthenticatedSession session, UUID childId, UUID clientRequestId, UUID conversationId) {
+    public void verifyStartResponse(AuthenticatedSession session, UUID childId, UUID clientRequestId, UUID conversationId,
+                                    String sessionId) {
         ConversationException rejection = transaction.execute(_ -> {
             // 기존 변경 경로와 같은 상위 잠금 순서로 재조회해 종료·소유권 변경과 직렬화한다.
             security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-            children.requireChildAccessForUpdate(session.accountId(), childId);
-            var current = repository.findRequestForUpdate(childId, clientRequestId)
-                    .filter(row -> row.conversationId().equals(conversationId)).orElseThrow(ChildException::notFound);
-            security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
+            Runnable recheck = () -> authentication.requireCurrentStoredSession(sessionId, session);
+            children.requireChildAccessForUpdate(session.accountId(), childId, recheck);
+            var requested = repository.findRequestForUpdate(childId, clientRequestId);
+            // 자녀·대화 잠금 중 세션이 삭제되면 자정 정리나 대화 상태 판정보다 인증 실패가 우선한다.
+            recheck.run();
+            var current = requested.filter(row -> row.conversationId().equals(conversationId))
+                    .orElseThrow(ChildException::notFound);
             var checkedAt = repository.currentTime();
             if (current.status().equals("CLOSING") || !checkedAt.isBefore(current.scheduledEndAt())) {
-                closure.reconcile(session.accountId(), childId, conversationId, ConversationClosureCoordinator.Trigger.OBSERVE);
+                closure.reconcile(session.accountId(), childId, conversationId,
+                        ConversationClosureCoordinator.Trigger.OBSERVE, recheck);
                 current = repository.findRequestForUpdate(childId, clientRequestId)
                         .filter(row -> row.conversationId().equals(conversationId)).orElseThrow(ChildException::notFound);
-                security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
+                recheck.run();
                 checkedAt = repository.currentTime();
             }
             // start의 이용시간 우선순위를 유지하며 종료 정리는 정상 거부 전에 커밋한다.
@@ -70,7 +80,7 @@ public class ConversationService {
             if (!current.status().equals("ACTIVE")) {
                 return conflictFor(current);
             }
-            replay(session, current, ConversationServiceHours.requireOpen(checkedAt));
+            replay(session, current, ConversationServiceHours.requireOpen(checkedAt), sessionId);
             return null;
         });
         if (rejection != null) {
@@ -107,7 +117,7 @@ public class ConversationService {
             if (!requested.get().status().equals("ACTIVE")) {
                 return new StartDecision(null, conflictFor(requested.get()));
             }
-            return new StartDecision(replay(session, requested.get(), window), null);
+            return new StartDecision(replay(session, requested.get(), window, null), null);
         }
         if (unended.isPresent()) {
             return new StartDecision(null, conflictFor(unended.get()));
@@ -132,13 +142,17 @@ public class ConversationService {
     }
 
     /** 당일 ACTIVE의 현재 연결이 있을 때만 기존 시작 정보를 반환하며 암묵적으로 연결하지 않는다. */
-    private StartOutcome replay(AuthenticatedSession session, StoredConversation conversation, ServiceWindow window) {
+    private StartOutcome replay(AuthenticatedSession session, StoredConversation conversation, ServiceWindow window,
+                                @Nullable String sessionId) {
         if (!"ACTIVE".equals(conversation.status()) || !conversation.serviceDate().equals(window.serviceDate())) {
             throw conflictFor(conversation);
         }
         var linked = repository.hasLinkForUpdate(session.securityContextId(), conversation.conversationId());
         // 연결 행 잠금 대기 중의 문맥 만료·자정 경계도 성공 응답 전에 다시 검사한다.
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
+        if (sessionId != null) {
+            authentication.requireCurrentStoredSessionWithKeyShare(sessionId, session);
+        }
         var finalWindow = ConversationServiceHours.requireOpen(repository.currentTime());
         if (!finalWindow.serviceDate().equals(conversation.serviceDate())) {
             throw ConversationException.serviceHoursClosed();

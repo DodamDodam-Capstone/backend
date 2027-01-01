@@ -112,6 +112,7 @@ class ConversationResumeContractTests {
 
     @BeforeEach
     void prepare() throws Exception {
+        jdbc.update("DELETE FROM auth_rate_limits WHERE action = 'API_IP'");
         doReturn(NOW).when(repository).currentTime();
         accountId = createAccount();
         childId = createChild(accountId);
@@ -536,6 +537,53 @@ class ConversationResumeContractTests {
             }
         } finally {
             responseGate.reset();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ENDED,409,CONVERSATION_ENDED", "CLOSING,409,CONVERSATION_CLOSING",
+            "MIDNIGHT,403,SERVICE_HOURS_CLOSED", "DELETED,401,AUTHENTICATION_REQUIRED",
+            "LINK,403,CHILD_SESSION_REQUIRED"})
+    @Timeout(30)
+    void rechecksResumeAfterCookieRenewalLookup(String change, int status, String code) throws Exception {
+        saveVisibleTurn(LARGE_TEXT);
+        if ("CLOSING".equals(change)) {
+            acceptTurn();
+        }
+        var call = httpResume(HttpRequest.BodyPublishers.noBody());
+        var response = CookieRenewalGate.send(sessions, sessionId, call, client -> {
+            assertThat(linkCount()).isEqualTo(2);
+            if ("MIDNIGHT".equals(change)) {
+                doReturn(NOW.plusDays(1).withHour(0).withNano(0)).when(repository).currentTime();
+                return;
+            }
+            if ("DELETED".equals(change)) {
+                sessions.deleteById(sessionId);
+                return;
+            }
+            if ("LINK".equals(change)) {
+                jdbc.update("DELETE FROM conversation_session_links WHERE session_security_id = ?", login.securityContextId());
+                return;
+            }
+            // 두 연결이 모두 커밋된 뒤 대화를 시작한 세션에서 종료한다.
+            doReturn(NOW.plusSeconds(2)).when(repository).currentTime();
+            var owner = cookieFor(storeSession(original));
+            var end = HttpRequest.newBuilder(call.uri().resolve("end")).timeout(Duration.ofSeconds(5))
+                    .header("Cookie", "JSESSIONID=" + owner.getValue() + "; XSRF-TOKEN=" + csrf.getValue())
+                    .header("X-XSRF-TOKEN", token).POST(HttpRequest.BodyPublishers.noBody()).build();
+            var ended = client.sendAsync(end, HttpResponse.BodyHandlers.ofString()).join();
+            assertThat(ended.statusCode()).as(ended.body()).isEqualTo("ENDED".equals(change) ? 200 : 202);
+            assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?",
+                    String.class, conversationId)).isEqualTo(change);
+        });
+
+        assertThat(response.statusCode()).isEqualTo(status);
+        assertErrorBody(response.body(), response.headers().firstValue("X-Request-ID").orElseThrow(), code);
+        assertThat(response.body()).doesNotContain("known-test-text", conversationId.toString(), "\"turns\"");
+        assertThat(response.headers().allValues("Set-Cookie").stream().filter(value -> value.startsWith("JSESSIONID="))
+                .map(MockCookie::parse)).allSatisfy(cookie -> assertThat(cookie.getMaxAge()).isZero());
+        if ("LINK".equals(change)) {
+            assertThat(linkCount()).isOne();
         }
     }
 

@@ -147,16 +147,8 @@ public class TurnAcceptanceService {
     private StoredConversation lockOwnedConversation(AuthenticatedSession session, @Nullable String sessionId,
                                                      UUID childId, UUID conversationId) {
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-        try {
-            children.requireChildAccessForUpdate(session.accountId(), childId);
-        }
-        catch (ChildException failure) {
-            // 자녀가 없거나 미소유여도 잠금 대기 중 사라진 저장 세션을 먼저 판정한다.
-            if ("RESOURCE_NOT_FOUND".equals(failure.code())) {
-                requireStoredSessionIfHttp(session, sessionId);
-            }
-            throw failure;
-        }
+        children.requireChildAccessForUpdate(session.accountId(), childId,
+                () -> requireStoredSessionIfHttp(session, sessionId));
         var conversation = conversations.findForUpdate(childId, conversationId);
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
         requireStoredSessionIfHttp(session, sessionId);
@@ -210,13 +202,14 @@ public class TurnAcceptanceService {
     private Optional<TurnView> checkResponse(AuthenticatedSession session, String sessionId, UUID childId,
                                              UUID conversationId, UUID turnId, boolean afterExpiration) {
         var conversation = lockAcceptingConversation(session, sessionId, childId, conversationId);
-        var stored = turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound);
-        boolean linked = conversations.hasLinkForUpdate(session.securityContextId(), conversationId);
+        var turn = turns.findForUpdate(conversationId, turnId);
+        boolean linked = turn.isPresent() && conversations.hasLinkForUpdate(session.securityContextId(), conversationId);
         if (afterExpiration) {
             authentication.requireCurrentStoredSessionWithKeyShare(sessionId, session);
         } else {
             authentication.requireCurrentStoredSession(sessionId, session);
         }
+        var stored = turn.orElseThrow(ConversationException::notFound);
         var checkedAt = conversations.currentTime();
         requireAccepting(conversation, checkedAt);
         if (!linked) {

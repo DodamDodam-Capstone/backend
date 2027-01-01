@@ -285,8 +285,11 @@ class VoiceTurnPostTests {
     @ValueSource(strings = {"audio/wav", "application/xml", "text/plain", "application/json;q=0",
             "application/json;profile=\"urn:example:v2\"", "application/json;q=1;version=2, application/json;q=0",
             "application/json;charset=UTF-8;profile=v1, application/json;q=0",
+            "application/json;charset='UTF-8';q=1, application/json;q=0",
+            "application/json;charset=\"UTF\\-8\";q=0, */*",
             "application/*;level=1, */*;q=0", "*/*;version=2", "application/*+json, application/*;q=0",
-            "", ", ,", "application/json;q=1e0", "application/json;q=0.0001", "application/json;q=0;q=1",
+            "", ", ,", "*", "*;q=1", "text/plain, *, application/json",
+            "application/json;q=1e0", "application/json;q=0.0001", "application/json;q=0;q=1",
             "application/json;q=0, */*;q=0.5", "application/*;q=0, */*;q=0.5", "application/*+json;q=0",
             "application/json;charset=ISO-8859-1", "application/json;charset=UTF-8;q=0, application/json"})
     void rejectsUnacceptableResponseBeforeAcceptingTurn(String accept) throws Exception {
@@ -311,8 +314,11 @@ class VoiceTurnPostTests {
     @ParameterizedTest
     @ValueSource(strings = {"application/json", "*/*", "application/*", "application/json;q=0.5, */*;q=0",
             "application/json;profile=\"a,b\";q=0, */*;q=0.1",
+            "application/json;profile=\"a,*,b\";q=0, */*;q=0.1",
             "application/json;charset=UTF-8;v=2;q=0, application/json;q=0.5",
             "application/json;CHARSET=\"utf-8\";Q=0.001, application/json;q=0",
+            "application/json;charset='UTF-8';q=0, */*",
+            "application/json;charset=\"UTF\\-8\";q=1, application/json;q=0",
             "application/json;q=0, application/*+json;q=0, application/json;charset=UTF-8;q=1.000",
             "application/json;charset=UTF-8", "application/json;charset=ISO-8859-1, application/json;q=0.5",
             "application/json;charset=ISO-8859-1;q=0, application/json",
@@ -1548,6 +1554,34 @@ class VoiceTurnPostTests {
         verify(gateway, times(2)).request(any());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rechecksSessionBeforeReturningMissingTurn(boolean deleteSession) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        accepted(post(fixture, key, audio), fixture, key);
+        var turn = turnId(fixture);
+        var deletion = new TransactionTemplate(transactions);
+        deletion.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        doAnswer(invocation -> {
+            // 대화 확인을 마친 뒤 재전송 대상 발화를 읽기 전에 별도 트랜잭션에서 삭제한다.
+            deletion.executeWithoutResult(_ -> {
+                jdbc.update("DELETE FROM conversation_turns WHERE id = ?", turn);
+                if (deleteSession) {
+                    sessions.deleteById(fixture.sessionId());
+                }
+            });
+            return invocation.callRealMethod();
+        }).when(AopTestUtils.<ConversationTurnRepository>getUltimateTargetObject(turns))
+                .findForUpdate(fixture.conversationId(), turn);
+
+        var response = post(fixture, key, audio);
+        error(response, deleteSession ? 401 : 404, deleteSession ? "AUTHENTICATION_REQUIRED" : "RESOURCE_NOT_FOUND");
+        assertThat(response.body()).doesNotContain(turn.toString(), "statusUrl");
+        assertThat(count(fixture)).isZero();
+        verify(gateway).request(any());
+    }
+
     @Test
     void rechecksLinkAfterTimeoutCommitBeforeReturningTurn() throws Exception {
         var fixture = fixture(true);
@@ -1946,6 +1980,7 @@ class VoiceTurnPostTests {
     @CsvSource(delimiter = '|', value = {
             "text/plain" + UNCLOSED_PARAMETER + "|", "text/plain" + THREE_BACKSLASHES + "|", "text/plain; ext='a/b'|",
             "text/plain; charset=UTF-16LE|", "text/plain; charset=ISO-8859-1|", "text/plain; charset=UTF-32BE|",
+            "text/plain; charset='UTF-8'|", "text/plain; charset='US-ASCII'|",
             "application/json|", "application/octet-stream|", "text/*|", "text/plain; charset=|",
             "text/plain, application/json|", "''|", "text/plain|application/json", "text/plain|TeXt/PLAIN"
     })

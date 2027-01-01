@@ -797,11 +797,11 @@ order 값부터 진행하며, `H`는 `Ordered.HIGHEST_PRECEDENCE`(`Integer.MIN_V
 | [SessionCookieRenewalFilter](../src/main/java/com/dodamdodam/backend/auth/session/SessionCookieRenewalFilter.java) | `H + 2` | Spring Session 저장 후, 실제 전송 전에 인증을 재검증하고 지속 쿠키를 기록합니다. |
 | Spring Session `SessionRepositoryFilter` | `H + 50` | 요청의 HttpSession을 JDBC 세션으로 연결하고 응답 커밋 시 native 세션을 저장합니다. |
 | Spring Security 위임 필터 (`springSecurityFilterChain`) | `-100` | [SecurityConfig](../src/main/java/com/dodamdodam/backend/global/config/SecurityConfig.java)의 보안 필터 체인을 실행합니다. |
-| [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 보안 체인이 다음 서블릿 필터를 호출하는 동안 인증 문맥을 유지한 채 대화 시작 성공 응답을 전송 전에 재검사합니다. |
-| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문과 응답 접근 권한을 확인합니다. 발화 POST는 MVC 진입부터 서블릿 파트 정리까지 업로드 슬롯으로 보호하고, 쿠키 갱신 뒤 최종 접근 판정과 전송을 수행합니다. |
-| [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Security 위임 필터 order + 2, 기본 `-98` | Home 성공 본문을 보류하고 별도 업무 Tx로 인증·현재 상태를 재검사해 최신 Home으로 교체합니다. |
+| [ConversationStartResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationStartResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 대화 시작 성공 응답을 보류하고 쿠키 갱신 후 생성·재전송 대상과 권한을 확인합니다. |
+| [ConversationActionResponseFilter](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationActionResponseFilter.java) | Security 위임 필터 order + 1, 기본 `-99` | 이어하기·종료 POST의 빈 본문을 확인하고 발화 POST는 서블릿 파트 정리까지 업로드 슬롯으로 보호합니다. 세 경로 모두 쿠키 갱신 뒤에 응답 권한과 상태를 확인합니다. |
+| [ChildHomeResponseFilter](../src/main/java/com/dodamdodam/backend/home/api/ChildHomeResponseFilter.java) | Security 위임 필터 order + 2, 기본 `-98` | 쿠키 갱신 후 별도 업무 Tx로 인증·현재 상태를 재검사해 최신 Home 본문과 길이를 반환합니다. |
 
-`H + 50`과 `-100`은 현재 Spring Session 4.1.1·Spring Boot 4.1.2의 기본값을 사용합니다.
+`H + 50`과 `-100`은 각각 `SessionRepositoryFilter.DEFAULT_ORDER`와 `SecurityFilterProperties.DEFAULT_FILTER_ORDER`의 기본값입니다.
 프레임워크 버전이나 필터 등록 설정을 변경할 때도 이 관계를 다시 확인합니다.
 
 앞단 필터가 응답을 감싼 뒤 다음 필터를 호출하므로, 정상 응답의 관련 처리는 안쪽부터
@@ -810,22 +810,22 @@ order 값부터 진행하며, `H`는 `Ordered.HIGHEST_PRECEDENCE`(`Integer.MIN_V
 ```text
 Spring Session native 저장
 → SessionCookieRenewalFilter의 저장 상태 재조회·쿠키 갱신
-→ 보관된 발화 POST 성공 응답의 대화·접근 권한 최종 검사
+→ 보관된 대화 시작·이어하기·종료·발화 POST 및 Home GET·HEAD의 최종 업무 검사
 → AuthStateErrorFilter의 로그인 최종 검증(로그인 요청일 때)
 → AuthStateErrorFilter의 보호자 권한 재조회(검사 성공 표식이 있는 400 미만 응답)
 → AuthStateErrorFilter의 이메일 발급 상태·PIN 문맥 재조회(발급 표식이 있는 400 미만 응답)
 → 실제 HTTP 응답 전송
 ```
 
-대화 시작 POST에는 위 응답 흐름 앞에 Part 2 전용 전송 검사가 추가됩니다.
-`ConversationStartResponseFilter`는 `SecurityFilterProperties`의 실제 order + 1로 서블릿에 한 번 등록합니다.
-별도의 Security 체인 등록이나 Part 1 필터 변경은 없습니다. 보안 체인의 하위 서블릿 필터이므로
-callback과 미커밋 반환 검사 중에도 기존 `AuthenticatedSessionService`를 사용할 수 있습니다.
-Controller가 실제 201/200 성공 후 기록한 서버 문맥·시작 키·대화 ID만 재검사하며,
-Part 1·다른 Part 2 경로·400 이상 응답에는 적용하지 않습니다.
+대화와 Home 필터는 보안 체인이 반환되기 전에 요청의 로그인 문맥과 세션 ID를 확인합니다.
+성공 본문은 `ContentCachingResponseWrapper`에 보관하고, `SessionCookieRenewalFilter.afterRenewal`로
+세션 저장과 갱신 조회가 끝난 뒤에 업무 검사를 실행합니다. 이때 같은 캐시를 외곽 응답에 연결해
+안쪽 필터의 커밋 콜백을 반복하지 않습니다. 일반 세션도 갱신 쿠키 발급 여부와 무관하게 같은 검사를 거칩니다.
 
-첫 본문 전송/flush/Content-Length 충족 직전과 미커밋 반환 시 현재 로그인을 먼저 확인한 뒤,
-새 업무 Tx에서 계정 → 현재 보안 문맥 → 소유 아이 → 반환 대상 대화 → 기존 link를 잠가 다시 읽습니다.
+**대화 시작 POST**
+
+생성 201과 재전송 200은 새 업무 Tx에서 계정 → 현재 보안 문맥 → 소유 아이 → 반환 대상 대화 → 기존 link를 잠가 다시 읽습니다.
+마지막으로 JDBC 저장 세션을 `FOR KEY SHARE`로 잠그고 최초 로그인 문맥과 대조합니다.
 잠금 대기 뒤 DB `clock_timestamp()`로 start의 시간 우선순위, 당일 ACTIVE, 현재 연결을 확인합니다.
 자정/기존 CLOSING 정리가 필요하면 기존 공통 조정기를 사용하며 새 대화나 link는 만들지 않습니다.
 정상 종료 정리는 커밋한 뒤 403/409를 전달하고, 생성 Tx는 이미 커밋됐으므로 전송 거부로 되돌리지 않습니다.
@@ -837,12 +837,19 @@ Part 1·다른 Part 2 경로·400 이상 응답에는 적용하지 않습니다.
 DB 판정과 네트워크 전송을 하나의 원자적 작업으로 보장하는 기능은 아닙니다.
 현재 시작 API의 동기 MVC 응답에 적용하며, 후속 스트리밍/비동기 API는 별도 계약 검증이 필요합니다.
 
+**이어하기·종료 POST**
+
+이어하기는 갱신 중 대화가 CLOSING 또는 ENDED로 바뀌면 기존 발화 본문을 버리고 409를 반환합니다.
+이용 시간이 끝나면 403입니다. 종료는 최신 확인서를 다시 조회해 처리가 끝났으면 202를 200으로 교체하고
+`Retry-After`를 제거합니다. 종료 복구 기한에 도달하면 403을 반환합니다. 응답을 거절해도 앞서 커밋한 업무 결과는 유지합니다.
+
 **음성 발화 POST 응답의 최종 검사**
 
 `ConversationActionResponseFilter`는 음성 발화 POST에서만 인증과 슬롯 확보 뒤, multipart 파싱 전에 `Accept`를 확인합니다.
 여러 헤더를 함께 읽고 UTF-8 JSON과 일치하는 범위 중 구체성이 높은 것을 우선합니다. 구체성이 같으면 높은 `q`를 사용합니다.
-JDK가 지원하지 않는 문자셋이 있더라도 다른 범위는 계속 검사합니다.
-빈 목록이나 잘못된 가중치, 허용되는 범위가 없는 요청은 본문 없는 `406`으로 거절하고 슬롯을 반환합니다.
+문자셋 이름은 큰따옴표 안의 이스케이프를 해석하며 작은따옴표는 이름에 포함합니다. 이 규칙은 JSON 요청과 발화 키 파트에도 적용합니다.
+지원하지 않는 문자셋이 있더라도 다른 응답 범위는 계속 검사합니다.
+빈 목록, 단독 `*`, 잘못된 가중치, 허용되는 범위가 없는 요청은 본문 없는 `406`으로 거절하고 슬롯을 반환합니다.
 허용되면 MVC와 예외 처리기 모두 선택한 JSON을 사용하므로 다른 후보의 문자셋이나 프로필이 오류 응답에 섞이지 않습니다.
 
 `ConversationActionResponseFilter`는 보안 체인이 인증 문맥을 유지하는 동안 요청의 로그인 문맥을 확인하고 성공 본문을 보관합니다.
@@ -863,7 +870,7 @@ Spring Session이 필터 반환 시 JDBC 세션을 저장하고 `SessionCookieRe
 2. Controller의 최초 조회 Tx가 끝나고 체인이 반환하면 성공 표식을 소비합니다.
    HTTP 200과 서버가 기록한 로그인 문맥·childId 표식이 모두 있을 때만 다시 조회합니다.
 3. `AuthenticatedSessionService`로 요청 세션의 인증을 확인하고 최초 로그인 문맥과 대조합니다.
-   현재 세션 ID로 JDBC 저장 세션을 검증한 뒤 `ChildHomeService.getHome` 서비스 프록시를 호출합니다.
+   쿠키 갱신 후 현재 세션 ID로 JDBC 저장 세션을 검증한 뒤 `ChildHomeService.getHome` 서비스 프록시를 호출합니다.
    최초 조회와 분리된 쓰기 가능 Tx에서 소유권·현재 DB 시각·미종료 대화·기존 연결 및 필요한 조건부 정리를 다시 확인합니다.
 4. 새 `data` envelope를 UTF-8 JSON 바이트로 직렬화한 뒤 이전 캐시를 비우고 본문과
    `Content-Length`를 새 바이트 길이로 교체합니다. 자정 경과·CLOSING·ENDED·연결 소실은
@@ -902,13 +909,13 @@ DB 판정과 네트워크 전송이 원자적이라고 가정하지 않습니다
 
 Spring Security **내부** 필터는 `HttpSecurity.addFilterBefore/After`의 상대 위치로 관리합니다.
 `SecurityConfig`는 [Part1JsonRequestGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part1JsonRequestGuardFilter.java)를
-`CsrfFilter` 바로 앞에 등록합니다. 해당 필터는 이 체인에 한 번 등록하며,
+`Part2ContentTypeGuardFilter` 바로 앞에 등록합니다. 두 필터는 이 체인에 각각 한 번 등록하며,
 `@Component`나 별도 서블릿 필터 등록을 추가하면 중복 등록 여부를 확인해야 합니다.
-검사 대상은 `POST /api/v1/auth/signup`, `POST /api/v1/auth/logout`, `POST /api/v1/children`,
+Part 1 검사 대상은 `POST /api/v1/auth/signup`, `POST /api/v1/auth/logout`, `POST /api/v1/children`,
 `POST /api/v1/auth/email-verifications`, `POST /api/v1/auth/email-verifications/verify`,
 `POST /api/v1/auth/login`, `POST /api/v1/auth/password-resets`, `POST /api/v1/guardian/pin`,
-`POST /api/v1/guardian/unlock`, `POST /api/v1/guardian/lock`입니다. 이 경로들은
-실제 스트림을 최대 16,385바이트까지 읽어 16,384바이트 초과를 413으로 거부합니다.
+`POST /api/v1/guardian/pin/reset`, `POST /api/v1/guardian/unlock`, `POST /api/v1/guardian/lock`입니다. 이 경로들은
+실제 스트림을 최대 16,385바이트까지 읽어 16,384바이트 초과를 형식 검사 전에 `413 REQUEST_TOO_LARGE`로 거부합니다.
 Content-Length 누락·허위 값과 관계없이 실제 바이트를 기준으로 하며, `application/json`과
 UTF-8만 허용합니다. 이 중 로그아웃과 보호자 잠금은 Content-Type 없는 0바이트 요청을 허용합니다.
 
@@ -924,14 +931,13 @@ UTF-8만 허용합니다. 이 중 로그아웃과 보호자 잠금은 Content-Ty
 기존 세션 전략과 외곽 필터를 재사용하며 필터 순서는 변경하지 않습니다.
 
 [Part2ContentTypeGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilter.java)는
-전역 요청량과 Part 1 전송 검사 뒤에 등록하며 대화 시작과 음성 발화 제출 POST의 최상위 Content-Type을 확인합니다.
+Part 1 전송 검사 뒤, `CsrfFilter` 바로 앞에서 대화 시작과 음성 발화 제출 POST의 최상위 Content-Type을 확인합니다.
 대화 시작은 `application/json`과 생략 또는 UTF-8인 charset을 허용하고, 음성 발화 제출은 `multipart/form-data`를 허용합니다.
-Part 1 전송 검사 대상 POST는 실제 본문을 제한 읽기하여 16,384바이트 초과를 먼저 `413 REQUEST_TOO_LARGE`로 거부합니다.
-정확한 대화 이어하기·종료 POST의 본문은 CSRF·로그인 뒤 기존 빈 본문 검사에서 확인합니다.
+대화 이어하기·종료 POST는 Part 2 전송 검사를 건너뛰고 CSRF·로그인 뒤 `ConversationActionResponseFilter`에서 본문이 비어 있는지 확인합니다.
 이 경로의 비어 있지 않은 본문은 multipart 파싱 없이 `400 VALIDATION_FAILED`로 거부합니다.
 그 외 미지원 multipart 요청은 OAuth와 MVC가 파라미터·파트를 읽기 전에 `415 UNSUPPORTED_MEDIA_TYPE`으로 거부합니다.
 공유 임시 공간에는 업로드 슬롯을 확보한 발화 요청만 multipart 원본을 저장할 수 있습니다.
-Content-Type 누락·미지원·문법 오류에는 CSRF·로그인보다 먼저 공통 형식의 415를 반환합니다.
+대화 시작과 음성 발화 제출 POST의 Content-Type 누락·미지원·문법 오류에는 CSRF·로그인 전에 415를 반환합니다.
 오류 코드는 대화 시작 `UNSUPPORTED_MEDIA_TYPE`, 음성 발화 제출 `AUDIO_FORMAT_UNSUPPORTED`입니다.
 음성 발화 제출의 `Content-Length`가 `spring.servlet.multipart.max-request-size`를 초과하면
 본문을 읽지 않고 CSRF 검사 전에 `413 AUDIO_TOO_LARGE`를 반환합니다. 길이를 알 수 없는 요청은 CSRF·인증과 업로드 슬롯 검사 후
@@ -1031,7 +1037,7 @@ flowchart TB
         COOKIE["SessionCookieRenewalFilter · H + 2<br/>응답 전 갱신 wrapper"]
         SESSION["SessionRepositoryFilter · H + 50<br/>HttpSession ↔ JDBC"]
         PROXY["springSecurityFilterChain · -100"]
-        START_RESPONSE["ConversationStartResponseFilter · 기본 -99<br/>대화 시작 성공 응답 전 보호"]
+        CONVERSATION["대화 필터 · 모두 기본 -99<br/>ConversationStartResponseFilter · 시작 응답 보호<br/>ConversationActionResponseFilter<br/>이어하기·종료 빈 본문 검사 / 발화 업로드 슬롯"]
         HOME_RESPONSE["ChildHomeResponseFilter · 기본 -98<br/>Home 본문 캐싱 · 최신 상태 교체"]
         HEADERS --> ERROR --> COOKIE --> SESSION --> PROXY
     end
@@ -1039,8 +1045,8 @@ flowchart TB
         INITIAL["1 DisableEncodeUrlFilter<br/>2 WebAsyncManagerIntegrationFilter<br/>3 SecurityContextHolderFilter<br/>4 HeaderWriterFilter"]
         CORS["5 CorsFilter"]
         RATE["6 GlobalApiRateLimitFilter<br/>API/OAuth IP 예산 별도 커밋 · 429/503"]
-        GUARD["7 Part1JsonRequestGuardFilter<br/>로그아웃·자녀·이메일·로그인 크기 413 · 형식 415<br/>UTF-8 본문 보관 · 로그아웃 EMPTY_BODY"]
-        PART2["8 Part2ContentTypeGuardFilter<br/>형식·미지원 multipart 415 · 음성 요청 길이 413<br/>이어하기·종료 POST는 인증 뒤 빈 본문 확인"]
+        GUARD["7 Part1JsonRequestGuardFilter<br/>Part 1 대상 POST 크기 413 · 형식 415<br/>UTF-8 본문 보관 · 로그아웃·보호자 잠금 EMPTY_BODY"]
+        PART2["8 Part2ContentTypeGuardFilter<br/>형식·미지원 multipart 415 · 음성 요청 길이 413<br/>이어하기·종료 POST 제외"]
         CSRF["9 CsrfFilter<br/>실패 403 CSRF_INVALID"]
         OAUTH["10 OAuth2AuthorizationRequestRedirectFilter<br/>11 OAuth2LoginAuthenticationFilter"]
         INTERMEDIATE["12 SecurityContextHolderAwareRequestFilter<br/>13 AnonymousAuthenticationFilter<br/>14 SessionManagementFilter<br/>15 ExceptionTranslationFilter"]
@@ -1049,8 +1055,8 @@ flowchart TB
     end
     CLIENT --> HEADERS
     PROXY --> INITIAL
-    AUTHZ -->|허용| START_RESPONSE
-    START_RESPONSE --> HOME_RESPONSE --> MVC["DispatcherServlet → Controller"]
+    AUTHZ -->|허용| CONVERSATION
+    CONVERSATION --> HOME_RESPONSE --> MVC["DispatcherServlet → Controller"]
     MVC -->|POST /api/v1/auth/logout| LOGOUT["AuthLogoutController<br/>공통 인증 재확인 → 0바이트 검사<br/>업무 폐기 커밋 → 표준 세션·CSRF 정리 → 204"]
     MVC -->|POST /api/v1/auth/email-verifications| EMAIL["EmailVerificationController<br/>조건부 인증 → 닫힌 입력 → 제한 예약<br/>목적별 snapshot/발급 커밋 → SMTP/실패 보상"]
     EMAIL --> SAVE
@@ -1067,8 +1073,9 @@ flowchart TB
     FUTURE["후속 이메일 로그인 · SCRUM-78<br/>자격 검증 후 전략 호출·문맥 저장"] -. 연결 계약 .-> STRATEGY
     OAUTHCONFIG["OAuth2ClientConfig<br/>Google · Kakao ClientRegistration"] -. 공급자 설정 .-> OAUTH
     CONTEXT -->|로그인 성공 응답| SAVE
-    MVC -->|일반 응답| PART2_RECHECK["해당 성공 표식이 있을 때만<br/>시작 응답 재검사 / Home 최신 본문 교체"]
-    PART2_RECHECK --> SAVE
+    MVC -->|대화·Home 성공| PART2_CACHE["로그인 문맥·세션 ID 확인<br/>성공 본문 보관"]
+    PART2_CACHE --> SAVE
+    MVC -->|그 외 응답| SAVE
     LOGOUT --> SAVE
 
     subgraph DATA["검증 서비스와 PostgreSQL 저장소"]
@@ -1107,11 +1114,11 @@ flowchart TB
     subgraph RESPONSE["응답: 안쪽에서 바깥쪽, 실제 전송 전"]
         SAVE["1 Spring Session native 저장·쿠키 기록"]
         RENEW["2 SessionCookieRenewalFilter<br/>저장 상태 재검사 → 유효한 인증 쿠키 365일 갱신<br/>로그아웃 Max-Age=0 우선"]
-        TURN_VERIFY["발화 POST 응답<br/>대화·접근 권한 최종 검사 후 업무 Tx 종료"]
+        FINAL_CHECK["대화 POST 및 Home GET·HEAD<br/>접근 권한과 최신 상태 확인 후 업무 Tx 종료"]
         VERIFY["3 AuthStateErrorFilter<br/>로그인 최종 검증 · guardian/이메일 응답 재검사"]
         WIRE["4 HTTP 응답 전송"]
         SAVE --> RENEW
-        RENEW -->|보관된 발화 성공 응답| TURN_VERIFY --> VERIFY
+        RENEW -->|보관된 대화·Home 성공 응답| FINAL_CHECK --> VERIFY
         RENEW -->|그 외| VERIFY
         VERIFY --> WIRE
     end

@@ -21,6 +21,8 @@ class VoiceTurnJsonRequestTests {
             offers.add(new Offer("application/*;charset=UTF-8", 4, weight));
             offers.add(new Offer("application/json", 5, weight));
             offers.add(new Offer("Application/JSON;CHARSET=\"utf-8\"", 6, weight));
+            offers.add(new Offer("application/json;charset=\"UTF\\-8\"", 6, weight));
+            offers.add(new Offer("application/json;charset='UTF-8'", 0, weight));
             offers.add(new Offer("application/json;profile=\"urn:x,y\"", 0, weight));
             offers.add(new Offer("application/json;charset=UTF-8;version=2", 0, weight));
             offers.add(new Offer("application/*;level=1", 0, weight));
@@ -47,9 +49,11 @@ class VoiceTurnJsonRequestTests {
         assertNegotiation(true, "application/json;charset=\"UTF\\-7\", application/json;q=0.5");
         assertNegotiation(true, "text/plain;charset=not!known", "application/json");
         assertNegotiation(false, "text/plain;charset=not!known, application/json;charset=\"UTF\\-8\";q=0, */*");
-        // Spring이 인식한 UTF-8 제외 범위는 다른 후보의 지원 여부와 무관하게 유지한다.
-        assertNegotiation(false, "application/json;charset='UTF-8';q=0, */*");
-        assertNegotiation(false, "application/json;charset='UTF-8';q=0, */*, text/plain;charset=x-unknown");
+        // 작은따옴표는 토큰의 일부이므로 UTF-8에 대한 제외 범위로 적용하지 않는다.
+        assertNegotiation(true, "application/json;charset='UTF-8';q=0, */*");
+        assertNegotiation(true, "application/json;charset='UTF-8';q=0, */*, text/plain;charset=x-unknown");
+        assertNegotiation(false, "application/json;charset='UTF-8';q=1, application/json;q=0");
+        assertNegotiation(false, "application/json;charset=\"'UTF-8'\";q=1", "application/json;q=0");
         assertNegotiation(false, "text/plain;charset=\"UTF\\\\-7\", application/json");
         assertNegotiation(false, "text/plain;charset=\"\", application/json");
         assertNegotiation(false, "text/plain;charset=bad/name, application/json");

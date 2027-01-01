@@ -94,9 +94,7 @@ public class Part1JsonRequestGuardFilter extends OncePerRequestFilter {
             return emptyBody && BODYLESS_POST.matches(request);
         }
         try {
-            var type = MediaType.parseMediaType(request.getContentType());
-            return type.getType().equals("application") && type.getSubtype().equals("json")
-                    && (type.getCharset() == null || StandardCharsets.UTF_8.equals(type.getCharset()));
+            return HttpMediaTypes.isUtf8Json(MediaType.parseMediaType(request.getContentType()));
         }
         catch (IllegalArgumentException invalid) {
             return false;

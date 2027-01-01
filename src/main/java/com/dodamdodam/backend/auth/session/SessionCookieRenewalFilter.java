@@ -17,6 +17,7 @@ import org.springframework.session.Session;
 import org.springframework.session.web.http.CookieSerializer;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.ContentCachingResponseWrapper;
 import org.springframework.web.util.WebUtils;
 
 @Component
@@ -34,17 +35,21 @@ public class SessionCookieRenewalFilter extends OncePerRequestFilter {
         this.authentication = authentication;
     }
 
-    /** 보관된 성공 응답을 Spring Session 저장과 쿠키 갱신이 끝난 뒤 쓰도록 등록한다. */
-    public static boolean deferUntilRenewed(HttpServletResponse response, DeferredResponse writer) {
-        var renewal = WebUtils.getNativeResponse(response, RenewalResponse.class);
+    /** 보관한 본문을 세션 저장과 쿠키 갱신 뒤에 검증한다. 갱신 필터가 없으면 바로 검증한다. */
+    public static void afterRenewal(ContentCachingResponseWrapper cached, DeferredResponse writer) throws IOException {
+        var renewal = WebUtils.getNativeResponse(cached, RenewalResponse.class);
         if (renewal == null) {
-            return false;
+            writer.write();
+            return;
         }
         if (renewal.deferred != null) {
             throw new IllegalStateException("이미 보류한 응답이 있습니다.");
         }
-        renewal.deferred = writer;
-        return true;
+        renewal.deferred = () -> {
+            // 이미 반환한 보안·세션 필터의 커밋 콜백을 다시 실행하지 않고 같은 본문 캐시를 사용한다.
+            cached.setResponse(renewal.response);
+            writer.write();
+        };
     }
 
     /** 일반 응답은 커밋 콜백에서, 보관된 응답은 하위 필터 반환 후 갱신한다. */
@@ -56,8 +61,7 @@ public class SessionCookieRenewalFilter extends OncePerRequestFilter {
         if (!response.isCommitted()) {
             renew(request, response);
             if (wrapped.deferred != null) {
-                // Spring Session의 반환 경로가 저장을 마쳤으므로 안쪽 커밋 래퍼를 다시 호출하지 않는다.
-                wrapped.deferred.write(response);
+                wrapped.deferred.write();
             }
         }
     }
@@ -95,7 +99,7 @@ public class SessionCookieRenewalFilter extends OncePerRequestFilter {
     /** 갱신 후 바깥 응답에 최종 검증 결과만 쓴다. */
     @FunctionalInterface
     public interface DeferredResponse {
-        void write(HttpServletResponse response) throws IOException;
+        void write() throws IOException;
     }
 
     /** 일반 응답의 커밋 콜백과 보관 응답의 요청별 전송 작업을 유지한다. */

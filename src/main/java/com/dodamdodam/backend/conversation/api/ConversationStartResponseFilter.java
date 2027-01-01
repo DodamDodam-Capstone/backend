@@ -3,6 +3,7 @@ package com.dodamdodam.backend.conversation.api;
 import com.dodamdodam.backend.auth.session.AuthStateUnavailableException;
 import com.dodamdodam.backend.auth.session.AuthenticatedSession;
 import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
+import com.dodamdodam.backend.auth.session.SessionCookieRenewalFilter;
 import com.dodamdodam.backend.auth.session.SessionCookieRenewalFilter.InvalidSessionException;
 import com.dodamdodam.backend.child.api.ChildExceptionHandler;
 import com.dodamdodam.backend.child.exception.ChildException;
@@ -18,7 +19,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 import org.jspecify.annotations.NullMarked;
-import org.jspecify.annotations.Nullable;
 import org.springframework.boot.security.autoconfigure.web.servlet.SecurityFilterProperties;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpMethod;
@@ -26,10 +26,10 @@ import org.springframework.http.MediaType;
 import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
-import org.springframework.security.web.util.OnCommittedResponseWrapper;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.ContentCachingResponseWrapper;
 import tools.jackson.databind.json.JsonMapper;
 
 /** 인증 문맥이 유지되는 보안 체인의 하위에서 시작 성공 응답만 전송 전에 보호한다. */
@@ -78,74 +78,65 @@ public class ConversationStartResponseFilter extends OncePerRequestFilter implem
         return !START.matches(request);
     }
 
-    /** 첫 전송 및 미커밋 반환 직전에 검사하고 실패한 성공 본문·헤더를 원자적으로 비운다. */
+    /** 보안 문맥이 남아 있을 때 로그인만 대조하고 시작 성공 본문은 쿠키 갱신까지 보류한다. */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
+        var cached = new ContentCachingResponseWrapper(response);
         try {
-            filterChain.doFilter(request, new OnCommittedResponseWrapper(response) {
-                /** MVC 직렬화·flush가 시작해도 거부된 성공 바이트를 그대로 내보내지 않는다. */
-                @Override
-                protected void onResponseCommitted() {
-                    disableOnResponseCommitted();
-                    verify(request, response);
+            filterChain.doFilter(request, cached);
+            if ((cached.getStatus() != 200 && cached.getStatus() != 201)
+                    || !(request.getAttribute(RESPONSE_ACCESS) instanceof ResponseAccess expected)) {
+                cached.copyBodyToResponse();
+                return;
+            }
+            String sessionId;
+            try {
+                var current = authentication.requireAuthenticatedSession(request);
+                var session = request.getSession(false);
+                if (!expected.session().equals(current) || session == null) {
+                    throw new InsufficientAuthenticationException("로그인이 필요합니다.");
                 }
+                sessionId = session.getId();
+            }
+            catch (RuntimeException rejection) {
+                reject(response, rejection);
+                return;
+            }
+            SessionCookieRenewalFilter.afterRenewal(cached, () -> {
+                try {
+                    conversations.verifyStartResponse(expected.session(), expected.childId(),
+                            expected.clientRequestId(), expected.conversationId(), sessionId);
+                }
+                catch (RuntimeException rejection) {
+                    reject((HttpServletResponse) cached.getResponse(), rejection);
+                    return;
+                }
+                cached.copyBodyToResponse();
             });
-            if (!response.isCommitted()) {
-                verify(request, response);
-            }
         }
-        catch (ServletException | IOException | RuntimeException failure) {
-            var rejection = findRejection(failure);
-            if (rejection == null || response.isCommitted()) {
-                throw failure;
-            }
-            clearSuccess(response);
-            if (rejection instanceof AuthenticationException) {
-                // 실제 세션 폐기·저장 확인과 401/503 변환은 기존 외곽 인증 필터가 수행한다.
-                throw new InvalidSessionException();
-            }
-            if (rejection instanceof AuthStateUnavailableException unavailable) {
-                throw unavailable;
-            }
-            var error = rejection instanceof ChildException child
-                    ? childErrors.handle(child, response)
-                    : conversationErrors.handle(rejection instanceof ConversationException conversation
-                            ? conversation : new ConversationException(rejection), response);
-            response.setStatus(error.getStatusCode().value());
-            response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-            json.writeValue(response.getOutputStream(), error.getBody());
+        finally {
+            request.removeAttribute(RESPONSE_ACCESS);
         }
     }
 
-    /** 기존 인증을 먼저 재사용하고 성공 대상의 현재 DB 권한·업무 상태를 확인한다. */
-    private void verify(HttpServletRequest request, HttpServletResponse response) {
-        if ((response.getStatus() != 200 && response.getStatus() != 201)
-                || !(request.getAttribute(RESPONSE_ACCESS) instanceof ResponseAccess expected)) {
-            return;
+    /** 생성·재전송의 성공 헤더와 본문을 버리고 기존 인증 또는 업무 오류로 응답한다. */
+    private void reject(HttpServletResponse response, RuntimeException rejection) throws IOException {
+        clearSuccess(response);
+        if (rejection instanceof AuthenticationException) {
+            throw new InvalidSessionException();
         }
-        try {
-            var current = authentication.requireAuthenticatedSession(request);
-            if (!expected.session().equals(current)) {
-                throw new InsufficientAuthenticationException("로그인이 필요합니다.");
-            }
-            conversations.verifyStartResponse(current, expected.childId(), expected.clientRequestId(), expected.conversationId());
+        if (rejection instanceof AuthStateUnavailableException unavailable) {
+            throw unavailable;
         }
-        catch (RuntimeException rejection) {
-            // MVC가 부분 직렬화 실패를 일반 500으로 소비하기 전에 이 필터까지 되돌린다.
-            throw new ResponseRejected(rejection);
-        }
-    }
-
-    /** MVC/서블릿 포장 안의 전송 거부만 찾고 무관한 기존 예외 처리에는 관여하지 않는다. */
-    private @Nullable RuntimeException findRejection(Throwable failure) {
-        for (@Nullable Throwable current = failure; current != null; current = current.getCause()) {
-            if (current instanceof ResponseRejected rejected) {
-                return rejected.rejection;
-            }
-        }
-        return null;
+        var error = rejection instanceof ChildException child
+                ? childErrors.handle(child, response)
+                : conversationErrors.handle(rejection instanceof ConversationException conversation
+                        ? conversation : new ConversationException(rejection), response);
+        response.setStatus(error.getStatusCode().value());
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        json.writeValue(response.getOutputStream(), error.getBody());
     }
 
     /** requestId·no-store·CORS는 유지하고 성공 길이·Location·인증 갱신 쿠키를 제거한다. */
@@ -165,15 +156,4 @@ public class ConversationStartResponseFilter extends OncePerRequestFilter implem
     }
 
     private record ResponseAccess(AuthenticatedSession session, UUID childId, UUID clientRequestId, UUID conversationId) { }
-
-    /** 업무 예외를 MVC가 먼저 출력하지 못하도록 원인을 별도 보관하는 내부 전송 신호다. */
-    static final class ResponseRejected extends RuntimeException {
-        private final RuntimeException rejection;
-
-        /** 고정 메시지만 가지며 실제 오류 변환은 성공 응답 초기화 뒤 수행한다. */
-        private ResponseRejected(RuntimeException rejection) {
-            super("대화 시작 응답을 다시 검증해야 합니다.", null, false, false);
-            this.rejection = rejection;
-        }
-    }
 }

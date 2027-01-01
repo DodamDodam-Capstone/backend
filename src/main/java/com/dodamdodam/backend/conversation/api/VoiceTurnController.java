@@ -7,6 +7,7 @@ import com.dodamdodam.backend.conversation.dto.StartConversationRequest;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import com.dodamdodam.backend.conversation.exception.VoiceValidationException;
 import com.dodamdodam.backend.conversation.infrastructure.VoiceAudioValidator;
+import com.dodamdodam.backend.global.web.HttpMediaTypes;
 import jakarta.servlet.MultipartConfigElement;
 import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
@@ -255,8 +256,12 @@ class VoiceTurnController {
                 return false;
             }
             if (expected.equals(MediaType.TEXT_PLAIN)) {
-                var charset = actual.getCharset();
-                return charset == null || StandardCharsets.UTF_8.equals(charset) || StandardCharsets.US_ASCII.equals(charset);
+                var value = actual.getParameter("charset");
+                if (value == null) {
+                    return true;
+                }
+                var charset = HttpMediaTypes.charset(value);
+                return StandardCharsets.UTF_8.equals(charset) || StandardCharsets.US_ASCII.equals(charset);
             }
             var codecs = actual.getParameter("codecs");
             return codecs == null || "opus".equalsIgnoreCase(HttpParser.unquote(codecs));
