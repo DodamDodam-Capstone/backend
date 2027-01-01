@@ -183,7 +183,7 @@ public class EmailVerificationService {
     private Challenge lockChallenge(PendingGrant pending, boolean lockRelatedProofs) {
         if (pending.current() != null) {
             lockPinContext(pending.current());
-            // 최초 설정은 대기 중 만료도 확인하도록 관련 증명을 먼저 ID 순서로 잠근다.
+            // PIN 설정·재설정은 대기 중 만료도 확인하도록 관련 증명을 먼저 ID 순서로 잠근다.
             if (lockRelatedProofs) {
                 repository.lockPinSetupProofs(pending.current().accountId(), pending.id());
             }
@@ -300,7 +300,7 @@ public class EmailVerificationService {
             requirePinBinding(initial, current);
         }
         var pending = PendingGrant.from(id, initial, pin ? current : null);
-        var challenge = lockChallenge(pending, expectedPurpose == Purpose.PIN_SETUP || expectedPurpose == Purpose.RESET_PASSWORD);
+        var challenge = lockChallenge(pending, pin || expectedPurpose == Purpose.RESET_PASSWORD);
         requireMatchingToken(challenge, expectedPurpose, hash);
         var now = pin ? checkPinContext(challenge, current) : repository.databaseNow();
         requireActiveToken(challenge, now);
