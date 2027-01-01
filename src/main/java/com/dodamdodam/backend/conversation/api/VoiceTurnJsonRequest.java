@@ -23,7 +23,7 @@ final class VoiceTurnJsonRequest extends HttpServletRequestWrapper {
     private static final String QUOTED = "\"(?:[^\"\\\\]++|\\\\.)*+\"";
     private static final Pattern RANGE_PART = Pattern.compile("(?i)" + QUOTED
             + "|(?:^|,)[ \\t]*(\\*)[ \\t]*(?=[,;]|$)"
-            + "|;[ \\t]*charset[ \\t]*=[ \\t]*(" + QUOTED + "|[^\",; \\t]++)(?=[ \\t]*(?:[,;]|$))");
+            + "|;[ \\t]*charset=(" + QUOTED + "|[^\",; \\t]++)(?=[ \\t]*(?:[,;]|$))");
     private static final Comparator<MediaType> PRECEDENCE = Comparator.comparing(MediaType::isConcrete)
             .thenComparing(type -> !type.isWildcardType())
             .thenComparing(type -> type.getCharset() != null)
@@ -52,8 +52,7 @@ final class VoiceTurnJsonRequest extends HttpServletRequestWrapper {
         MediaType best = null;
         for (var range : ranges) {
             var quality = range.getParameter("q");
-            if (!VoiceMultipartHeaders.hasValidParameters(range)
-                    || (quality != null && !QUALITY.matcher(quality).matches())) {
+            if (quality != null && !QUALITY.matcher(quality).matches()) {
                 return null;
             }
             if (matchesJson(range) && (best == null || PRECEDENCE.compare(range, best) > 0)) {
@@ -65,6 +64,7 @@ final class VoiceTurnJsonRequest extends HttpServletRequestWrapper {
 
     /** Spring이 단독 별표와 작은따옴표를 관대하게 해석하기 전에 원본 범위와 문자셋을 판정한다. */
     private static String normalizeRanges(String header) {
+        HttpMediaTypes.checkParameters(header);
         var matcher = RANGE_PART.matcher(header);
         var result = new StringBuilder();
         while (matcher.find()) {

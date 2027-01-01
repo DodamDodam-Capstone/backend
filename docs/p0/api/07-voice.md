@@ -50,6 +50,9 @@ multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 
 
 `boundary` 값은 [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)의 허용 문자로 1자 이상 70자 이하이며 마지막 문자는 공백일 수 없다. 잘못된 값은 `415 AUDIO_FORMAT_UNSUPPORTED`, 파라미터 누락은 `400 VALIDATION_FAILED`로 처리한다. `clientRequestId` 파트의 문자셋이나 UUID가 잘못되면 `400 VALIDATION_FAILED`와 함께 해당 필드를 표시한다.
 
+`Accept`와 각 `Content-Type`의 매개변수는 [RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6)에 따라 등호 앞뒤에 공백이나 탭을 두지 않는다. 인용 문자열 안의 공백과 등호는 값의 일부다.
+인용된 `boundary`는 큰따옴표와 이스케이프를 처리한 값을 본문 경계와 직접 비교한다. 메일 헤더 형식으로 디코딩하지 않으며 본문 경계가 다르면 `400 VALIDATION_FAILED`를 반환한다.
+
 | HTTP | 본문·오류 코드 |
 | --- | --- |
 | 400 | VALIDATION_FAILED · VALIDATION_FAILED; 발생 조건 및 재시도는 operation 설명과 기능 명세 참조. |

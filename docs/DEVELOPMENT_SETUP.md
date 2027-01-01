@@ -847,6 +847,8 @@ DB 판정과 네트워크 전송을 하나의 원자적 작업으로 보장하�
 
 `ConversationActionResponseFilter`는 음성 발화 POST에서만 인증과 슬롯 확보 뒤, multipart 파싱 전에 `Accept`를 확인합니다.
 여러 헤더를 함께 읽고 UTF-8 JSON과 일치하는 범위 중 구체성이 높은 것을 우선합니다. 구체성이 같으면 높은 `q`를 사용합니다.
+`Accept`와 `Content-Type`은 Spring 파싱 전에 매개변수의 원본 문법을 확인합니다. 등호 바로 앞뒤의 공백이나 탭은 거절하고
+큰따옴표 안의 공백·등호와 세미콜론 뒤의 공백은 허용합니다.
 문자셋 이름은 큰따옴표 안의 이스케이프를 해석하며 작은따옴표는 이름에 포함합니다. 이 규칙은 JSON 요청과 발화 키 파트에도 적용합니다.
 지원하지 않는 문자셋이 있더라도 다른 응답 범위는 계속 검사합니다.
 빈 목록, 단독 `*`, 잘못된 가중치, 허용되는 범위가 없는 요청은 본문 없는 `406`으로 거절하고 슬롯을 반환합니다.
@@ -933,6 +935,7 @@ UTF-8만 허용합니다. 이 중 로그아웃과 보호자 잠금은 Content-Ty
 [Part2ContentTypeGuardFilter](../src/main/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilter.java)는
 Part 1 전송 검사 뒤, `CsrfFilter` 바로 앞에서 대화 시작과 음성 발화 제출 POST의 최상위 Content-Type을 확인합니다.
 대화 시작은 `application/json`과 생략 또는 UTF-8인 charset을 허용하고, 음성 발화 제출은 `multipart/form-data`를 허용합니다.
+Part 1 JSON 요청과 대화 시작·음성 발화의 `Content-Type`을 여러 줄로 보내면 같은 값을 반복해도 415를 반환합니다.
 대화 이어하기·종료 POST는 Part 2 전송 검사를 건너뛰고 CSRF·로그인 뒤 `ConversationActionResponseFilter`에서 본문이 비어 있는지 확인합니다.
 이 경로의 비어 있지 않은 본문은 multipart 파싱 없이 `400 VALIDATION_FAILED`로 거부합니다.
 그 외 미지원 multipart 요청은 OAuth와 MVC가 파라미터·파트를 읽기 전에 `415 UNSUPPORTED_MEDIA_TYPE`으로 거부합니다.
@@ -942,6 +945,10 @@ Part 1 전송 검사 뒤, `CsrfFilter` 바로 앞에서 대화 시작과 음성 
 음성 발화 제출의 `Content-Length`가 `spring.servlet.multipart.max-request-size`를 초과하면
 본문을 읽지 않고 CSRF 검사 전에 `413 AUDIO_TOO_LARGE`를 반환합니다. 길이를 알 수 없는 요청은 CSRF·인증과 업로드 슬롯 검사 후
 multipart 파서에서 크기를 검사하며, 파싱을 마치면 마지막 경계 뒤의 본문까지 포함해 전체 한도를 확인합니다.
+음성 업로드는 원본 `boundary`의 인용 부호와 이스케이프를 처리한 뒤 같은 값을 파트 수 검사와 Tomcat 파서에 전달합니다.
+Tomcat이 메일 헤더 형식으로 다시 해석하는 일을 막기 위해 파싱하는 동안에만 내부 `boundary*`로 인코딩하고
+원래 `Content-Type`을 복원합니다. 클라이언트가 보낸 `boundary*`는 거절합니다.
+Tomcat 버전을 변경하면 `VoiceTurnPostTests`에서 경계값 일치·불일치와 확장 매개변수 사례를 다시 확인합니다.
 JSON 구조 검증과 multipart 파싱·음성 파일 읽기는 CSRF·로그인 이후에 수행합니다.
 [ConversationMediaTypeExceptionHandler](../src/main/java/com/dodamdodam/backend/conversation/api/ConversationMediaTypeExceptionHandler.java)는
 대화 시작 컨트롤러에서 발생한 MVC 미지원 미디어 타입 예외도 415로 변환하며,

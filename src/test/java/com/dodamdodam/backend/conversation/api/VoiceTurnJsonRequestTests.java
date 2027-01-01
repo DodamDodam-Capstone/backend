@@ -62,7 +62,11 @@ class VoiceTurnJsonRequestTests {
         assertNegotiation(false, unknown + ";broken, application/json");
         assertNegotiation(false, unknown + ";charset=UTF-8, application/json");
         assertNegotiation(false, "text/plain;charset=\"bad name\", application/json");
-        assertNegotiation(true, "text/plain;profile=\"a\\\",;charset=utf-8,$1\"; charset = \"x-unknown\", application/json");
+        assertNegotiation(true, "text/plain;profile=\"a\\\",;charset=utf-8,$1\"; charset=\"x-unknown\", application/json");
+        assertNegotiation(false, "text/plain; charset = \"x-unknown\"", "application/json");
+        assertNegotiation(false, "application/json; q = 1");
+        assertNegotiation(false, "text/plain;foo= bar", "application/json");
+        assertNegotiation(true, "text/plain;foo=\"a = b; charset = x\"", "application/json;\tq=1");
         assertNegotiation(false, unknown + ";profile=\"unterminated\\\"", "application/json");
 
         // 지원하지 않는 범위도 여러 Accept 헤더를 합한 50개 제한에 포함한다.

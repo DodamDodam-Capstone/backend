@@ -2309,6 +2309,8 @@ paths:
       description: >-
         당일ACTIVE·08~24·현재연결·CSRF필수. 대화잠금후최신DB시각이scheduled_end_at미만인때만접수;23:59업로드라도접수판정이00:00이면거부.
         최상위 전송 형식·크기와 CSRF·로그인을 검사한다. RFC 2046 §5.1.1을 위반한 boundary 값은 415 AUDIO_FORMAT_UNSUPPORTED다.
+        Accept와 각 Content-Type의 매개변수 등호 앞뒤에는 공백 또는 탭을 허용하지 않는다. 인용 문자열 안의 공백과 등호는 유지한다.
+        boundary는 인용 부호와 이스케이프를 처리한 값 그대로 사용하며 본문 경계와 다르면 400 VALIDATION_FAILED다.
         업로드 슬롯 확보 후 본문을 읽기 전에 Accept를 검사한다. 생략 시 UTF-8 JSON을 허용한다.
         지원하지 않는 문자셋의 범위는 제외한다. 실제 응답과 일치하는 가장 구체적인 범위의 q를 적용하며 구체성이 같으면 높은 q를 적용한다.
         경로·파트 구조·UUID·바이트 한도를 검사하고 원본 해시를 계산한다. boundary 누락 또는 clientRequestId의 잘못된 문자셋은 400 VALIDATION_FAILED다.

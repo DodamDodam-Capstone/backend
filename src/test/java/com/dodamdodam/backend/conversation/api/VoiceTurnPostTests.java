@@ -286,6 +286,8 @@ class VoiceTurnPostTests {
             "application/json;profile=\"urn:example:v2\"", "application/json;q=1;version=2, application/json;q=0",
             "application/json;charset=UTF-8;profile=v1, application/json;q=0",
             "application/json;charset='UTF-8';q=1, application/json;q=0",
+            "application/json;q =1", "application/json;q= 1", "application/json; q = 1", "application/json;q\t=\t1",
+            "application/json; charset = UTF-8;q=1, application/json;q=0", "text/plain;profile = v1, application/json",
             "application/json;charset=\"UTF\\-8\";q=0, */*",
             "application/*;level=1, */*;q=0", "*/*;version=2", "application/*+json, application/*;q=0",
             "", ", ,", "*", "*;q=1", "text/plain, *, application/json",
@@ -315,6 +317,7 @@ class VoiceTurnPostTests {
     @ValueSource(strings = {"application/json", "*/*", "application/*", "application/json;q=0.5, */*;q=0",
             "application/json;profile=\"a,b\";q=0, */*;q=0.1",
             "application/json;profile=\"a,*,b\";q=0, */*;q=0.1",
+            "application/json;profile=\"x\\\"; q = 0\";q=0, application/json; q=1",
             "application/json;charset=UTF-8;v=2;q=0, application/json;q=0.5",
             "application/json;CHARSET=\"utf-8\";Q=0.001, application/json;q=0",
             "application/json;charset='UTF-8';q=0, */*",
@@ -977,6 +980,7 @@ class VoiceTurnPostTests {
             VOICE_CONTENT_TYPE + UNCLOSED_PARAMETER, VOICE_CONTENT_TYPE + THREE_BACKSLASHES,
             VOICE_CONTENT_TYPE + "; ext='a/b'", "multipart/form-data; boundary=",
             VOICE_CONTENT_TYPE + "; BoUnDaRy=other",
+            "multipart/form-data; boundary = " + BOUNDARY, VOICE_CONTENT_TYPE + "; ext= value",
             "multipart/form-data; boundary*=UTF-8''" + BOUNDARY,
             "multipart/form-data; boundary=other-boundary; BoUnDaRy*=UTF-8''" + BOUNDARY,
             "multipart/form-data; boundary*=UTF-8''other-boundary; boundary=" + BOUNDARY
@@ -993,11 +997,21 @@ class VoiceTurnPostTests {
         assertVoiceUploadAcceptedAndReplayed(fixture, key, token, body, 2);
     }
 
-    @Test
-    void reportsMissingBoundaryAsInvalidBody() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"/api/v1/children", "/api/v1/children/33333333-3333-4333-8333-333333333333/conversations"})
+    void rejectsRepeatedJsonContentTypeBeforeCsrf(String path) throws Exception {
+        // 동일한 헤더 두 줄을 유지하도록 실제 HTTP 요청을 사용한다.
+        var request = HttpRequest.newBuilder(uri(path)).header(HttpHeaders.CONTENT_TYPE, "application/json")
+                .header(HttpHeaders.CONTENT_TYPE, "application/json").POST(HttpRequest.BodyPublishers.ofString("{}"));
+        error(send(request), 415, "UNSUPPORTED_MEDIA_TYPE");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"multipart/form-data", "multipart/form-data; ext=\"=?utf-8?B?x?=\""})
+    void reportsMissingBoundaryAsInvalidBody(String type) throws Exception {
         var fixture = fixture(true);
         var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
-        assertBodyValidationError(send(fixture, body, csrf(fixture), true, "multipart/form-data"));
+        assertBodyValidationError(send(fixture, body, csrf(fixture), true, type));
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(validator, turns, context, gateway);
     }
@@ -1014,7 +1028,7 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"", "\\\\", "\\\\\\\\", "\\\"", "; part=demo"})
+    @ValueSource(strings = {"", "\\\\", "\\\\\\\\", "\\\"", "; part=demo", "; q = 1"})
     void acceptsCompleteQuotedParametersOnRequestAndBothParts(String suffix) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
@@ -1045,7 +1059,9 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"A,B", "A B", "0123456789012345678901234567890123456789012345678901234567890123456789"})
+    @ValueSource(strings = {"A,B", "A B", "A+B'(x):?=,/z", "a =?utf-8?Q?hi?=",
+            "=?utf-8?Q?hello?=", "=?UTF-8?B?aGVsbG8=?=",
+            "=?utf-8?B?x?=", "0123456789012345678901234567890123456789012345678901234567890123456789"})
     void acceptsValidQuotedVoiceBoundary(String boundary) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
@@ -1055,6 +1071,35 @@ class VoiceTurnPostTests {
 
         verify(gateway).request(any());
         verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"=?utf-8?Q?hello?=", "=?UTF-8?B?aGVsbG8=?="})
+    void rejectsBodyUsingDecodedInsteadOfDeclaredBoundary(String boundary) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var body = multipart(key.toString(), audio, "audio/webm", "", KEY_DISPOSITION, AUDIO_DISPOSITION, "", "hello");
+        var response = send(fixture, body, csrf(fixture), true, "multipart/form-data; boundary=\"" + boundary + "\"");
+
+        error(response, 400, "VALIDATION_FAILED");
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, turns, context, gateway);
+        assertUploadFilesCleaned();
+        accepted(post(fixture, key, audio), fixture, key);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {VOICE_CONTENT_TYPE + "; ext=\"=?utf-8?B?x?=\"",
+            "multipart/form-data; boundary=\"scrum\\-87-test-boundary\""})
+    void preservesBoundaryAfterUnquotingOnlyTheDeclaredValue(String type) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var body = multipart(key, audio, "audio/webm", "");
+
+        accepted(send(fixture, body, csrf(fixture), true, type), fixture, key);
+        assertThat(count(fixture)).isOne();
+        verify(gateway).request(any());
         assertUploadFilesCleaned();
     }
 
@@ -1810,6 +1855,7 @@ class VoiceTurnPostTests {
             "audio||form-data-more; name=\"audio\"; filename=\"t.webm\"",
             "clientRequestId|form-data; name = \"clientRequestId\"|",
             "audio||form-data; name = \"audio\"; filename=\"t.webm\"",
+            "audio||form-data; name=\"audio\"; filename =t.webm",
             "clientRequestId||form-data; name=\"clientRequestId\"; filename=\"t.webm\"",
             "clientRequestId|form-data; name=\"other\"|",
             "audio||form-data; name=\"other\"; filename=\"t.webm\"",
@@ -1944,6 +1990,7 @@ class VoiceTurnPostTests {
             "|form-data; name=\"audio\"; filename=\"\"",
             "|form-data; name=\"audio\"; filename=\"녹음.webm\"",
             "|form-data; name=\"audio\"; filename=\"clip; name=demo.webm\"",
+            "|form-data; name=\"audio\"; filename=\"clip = demo.webm\"",
             "|form-data; name=\"audio\"; filename=\"clip\\\"; name=demo\\\\take.webm\"",
             "|form-data; name=\"audio\"; filename*=UTF-8''clip%3Btake.webm",
             "form-data; name*=UTF-8''other; name=clientRequestId|",
@@ -1981,6 +2028,7 @@ class VoiceTurnPostTests {
             "text/plain" + UNCLOSED_PARAMETER + "|", "text/plain" + THREE_BACKSLASHES + "|", "text/plain; ext='a/b'|",
             "text/plain; charset=UTF-16LE|", "text/plain; charset=ISO-8859-1|", "text/plain; charset=UTF-32BE|",
             "text/plain; charset='UTF-8'|", "text/plain; charset='US-ASCII'|",
+            "text/plain; charset =UTF-8|", "text/plain; charset= US-ASCII|",
             "application/json|", "application/octet-stream|", "text/*|", "text/plain; charset=|",
             "text/plain, application/json|", "''|", "text/plain|application/json", "text/plain|TeXt/PLAIN"
     })
@@ -2012,6 +2060,7 @@ class VoiceTurnPostTests {
     @NullSource
     @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/ogg\r\ncontent-type: audio/webm",
             "audio/webm; codecs=vorbis", "audio/webm; codecs=\"opus,vorbis\"", "audio/webm; codecs=\"\"",
+            "audio/webm; codecs =opus", "audio/webm; codecs= opus",
             "audio/webm; codecs=\"opus\\\"", "audio/webm" + THREE_BACKSLASHES, "audio/webm; ext='a/b'"})
     void rejectsInvalidAudioContentTypeBeforeDecodingAndAllowsRetry(String type) throws Exception {
         var fixture = fixture(true);

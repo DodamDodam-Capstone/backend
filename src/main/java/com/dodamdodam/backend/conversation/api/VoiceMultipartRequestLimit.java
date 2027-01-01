@@ -11,7 +11,7 @@ import org.apache.catalina.connector.Request;
 import org.apache.catalina.connector.Response;
 import org.apache.catalina.valves.ValveBase;
 import org.apache.coyote.InputBuffer;
-import org.apache.tomcat.util.http.fileupload.FileUpload;
+import org.apache.tomcat.util.buf.MessageBytes;
 import org.apache.tomcat.util.net.ApplicationBufferHandler;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.tomcat.servlet.TomcatServletWebServerFactory;
@@ -20,6 +20,7 @@ import org.springframework.core.io.buffer.DataBufferMatcher;
 import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
+import org.springframework.web.util.UriUtils;
 
 /** 지연 multipart 파싱 중 원본 파트 수와 길이 미지정 요청의 전체 바이트를 확인한다. */
 @Component
@@ -51,8 +52,7 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
 
     /** 로그인과 업로드 슬롯 확보 후 서블릿 파서와 같은 경계값으로 파트 수를 센다. */
     PartCounter observeParts(HttpServletRequest request) {
-        byte[] boundary = new FileUpload().getBoundary(request.getContentType());
-        if (boundary == null || boundary.length == 0) {
+        if (!(request.getAttribute(VoiceMultipartHeaders.BOUNDARY_ATTRIBUTE) instanceof String boundary)) {
             throw ConversationException.validation("body");
         }
         return new PartCounter((org.apache.coyote.Request) request.getAttribute(REQUEST_BODY), boundary);
@@ -79,18 +79,26 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
     static final class PartCounter implements InputBuffer, AutoCloseable {
         private final org.apache.coyote.Request request;
         private final InputBuffer original;
+        private final MessageBytes originalContentType;
         private final DataBufferMatcher following;
         private DataBufferMatcher matcher;
         private int count;
         private boolean closed;
 
         /** 첫 경계에는 앞줄이 필요 없고 이후 경계는 CRLF 다음에서만 시작한다. */
-        PartCounter(org.apache.coyote.Request request, byte[] boundary) {
+        PartCounter(org.apache.coyote.Request request, String boundary) {
             this.request = request;
             this.original = request.getInputBuffer();
-            var marker = "--" + new String(boundary, StandardCharsets.ISO_8859_1);
+            this.originalContentType = request.contentType();
+            var marker = "--" + boundary;
             this.matcher = delimiters(marker);
             this.following = delimiters("\r\n" + marker);
+            // 원래 문자셋을 먼저 확정한다. Tomcat 내부 파서에는 메일 헤더 디코딩을 거치지 않는 경계만 전달한다.
+            request.getCharsetHolder();
+            var parserType = MessageBytes.newInstance();
+            parserType.setString("multipart/form-data; boundary*=US-ASCII''"
+                    + UriUtils.encode(boundary, StandardCharsets.US_ASCII));
+            request.setContentType(parserType);
             request.setInputBuffer(this);
         }
 
@@ -137,10 +145,11 @@ class VoiceMultipartRequestLimit implements WebServerFactoryCustomizer<TomcatSer
             return closed && count == parsed;
         }
 
-        /** 파싱 실패 시에도 다음 요청에 관찰기가 남지 않도록 원복한다. */
+        /** 파싱 실패 시에도 원래 Content-Type과 입력 버퍼를 복구한다. */
         @Override
         public void close() {
             request.setInputBuffer(original);
+            request.setContentType(originalContentType);
         }
     }
 }

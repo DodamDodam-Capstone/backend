@@ -208,7 +208,8 @@ class VoiceTurnController {
         catch (IllegalArgumentException failure) {
             throw ConversationException.validation("body");
         }
-        if (!disposition.isFormData() || !name.equals(disposition.getName())
+        // 컨테이너와 Spring이 파일 여부를 다르게 해석한 파트는 접수하지 않는다.
+        if (!disposition.isFormData() || !name.equals(disposition.getName()) || (disposition.getFilename() != null) != file
                 || !VoiceMultipartHeaders.hasExpectedDispositionParameters(raw, file)) {
             throw ConversationException.validation(name);
         }
@@ -251,8 +252,8 @@ class VoiceTurnController {
             return false;
         }
         try {
-            var actual = MediaType.parseMediaType(contentType);
-            if (!actual.equalsTypeAndSubtype(expected) || !VoiceMultipartHeaders.hasValidParameters(actual)) {
+            var actual = HttpMediaTypes.parseContentType(contentType);
+            if (!actual.equalsTypeAndSubtype(expected)) {
                 return false;
             }
             if (expected.equals(MediaType.TEXT_PLAIN)) {

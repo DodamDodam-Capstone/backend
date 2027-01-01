@@ -9,8 +9,6 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import org.jspecify.annotations.NullMarked;
-import org.jspecify.annotations.Nullable;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
@@ -50,8 +48,7 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
         boolean voiceTurn = TURN.matches(request);
-        var contentType = voiceTurn ? singleContentType(request) : request.getContentType();
-        if (!supportsContentType(contentType, voiceTurn)) {
+        if (!supportsContentType(request, voiceTurn)) {
             if (voiceTurn) {
                 var error = ConversationException.audioUnsupported();
                 ApiErrorResponses.write(jsonMapper, response, 415, error.code(), error.getMessage());
@@ -70,26 +67,17 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
-    /** 발화의 Content-Type은 동일한 값의 반복을 포함해 정확히 한 줄이어야 한다. */
-    private @Nullable String singleContentType(HttpServletRequest request) {
-        var values = request.getHeaders(HttpHeaders.CONTENT_TYPE);
-        if (values == null || !values.hasMoreElements()) {
-            return null;
-        }
-        var value = values.nextElement();
-        return values.hasMoreElements() ? null : value;
-    }
-
     /** multipart/form-data는 발화 POST에만 허용하며 대화 시작에는 UTF-8 JSON을 허용한다. */
-    private boolean supportsContentType(@Nullable String contentType, boolean voiceTurn) {
-        if (contentType == null) {
-            return false;
-        }
+    private boolean supportsContentType(HttpServletRequest request, boolean voiceTurn) {
         try {
-            var type = MediaType.parseMediaType(contentType);
+            var contentType = HttpMediaTypes.singleContentType(request);
+            if (contentType == null) {
+                return false;
+            }
+            var type = HttpMediaTypes.parseContentType(contentType);
             if (voiceTurn) {
                 return type.equalsTypeAndSubtype(MediaType.MULTIPART_FORM_DATA)
-                        && VoiceMultipartHeaders.hasValidMultipartParameters(type);
+                        && VoiceMultipartHeaders.prepareBoundary(request, type);
             }
             return HttpMediaTypes.isUtf8Json(type);
         }

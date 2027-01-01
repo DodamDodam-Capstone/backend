@@ -26,7 +26,9 @@ class Part2ContentTypeGuardFilterTests {
     @NullSource
     @ValueSource(strings = {"text/plain", "application/xml", "application/octet-stream", "application/problem+json",
             "application/*", "*/*", "not a media type", "", "application/json;charset=ISO-8859-1",
-            "application/json;charset=unknown-charset", "application/json;charset='UTF-8'"})
+            "application/json;charset=unknown-charset", "application/json;charset='UTF-8'",
+            "application/json;charset =UTF-8", "application/json;charset= UTF-8",
+            "application/json;ext=\"abc\\\"", "application/json;ext='a/b'"})
     void rejectsUnsupportedContentTypesBeforeCallingNextFilter(String type) throws Exception {
         var request = request("POST", START, "{}");
         request.setContentType(type);
@@ -45,7 +47,8 @@ class Part2ContentTypeGuardFilterTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"application/json", "application/json;charset=UTF-8", "APPLICATION/JSON;charset=utf-8"})
+    @ValueSource(strings = {"application/json", "application/json;charset=UTF-8", "APPLICATION/JSON;charset=utf-8",
+            "application/json; ext=\"x = y\""})
     void acceptsUtf8JsonWithoutReadingOrApplyingPart1SizeLimit(String type) throws Exception {
         // Part 1의 16 KiB보다 큰 본문도 Part 2 필터에서 소비하거나 크기로 거부하지 않는다.
         var body = " ".repeat(16385) + "{\"nickname\":\"별이\"}";
