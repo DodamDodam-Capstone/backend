@@ -15,7 +15,7 @@
 <a id="section-9"></a>
 ## 9. 오류와 FE 복구
 
-오류 envelope는 closed ApiError다. ACTIVE_CONVERSATION_EXISTS만 별도 closed schema로 activeConversationId를 추가한다. 일반 ApiError에 임의 필드를 넣지 않는다. requestId는 서버 추적 UUID이며 clientRequestId와 다르다. 메시지/fields에 민감 원문을 복사하지 않는다.
+오류 본문은 closed ApiError를 따른다. 음성 발화 POST의 406에는 본문이 없다. ACTIVE_CONVERSATION_EXISTS만 별도 closed schema로 activeConversationId를 추가한다. 일반 ApiError에 임의 필드를 넣지 않는다. requestId는 서버 추적 UUID이며 clientRequestId와 다르다. 메시지/fields에 민감 원문을 복사하지 않는다.
 
 | 상태·코드 | 처리 |
 | --- | --- |
@@ -27,6 +27,7 @@
 |403 CHILD_SESSION_REQUIRED | 당일08\~24 ACTIVE만 명시 resume. ENDED는 새 세션 복구 불가 |
 |403 SERVICE_HOURS_CLOSED | 아이 입력/내용/음성 차단·Home 이용시간 표시 |
 |404 RESOURCE_NOT_FOUND | 부재·타인·리소스 조합 오류를 구분 노출하지 않음 |
+|406 본문 없음 | 음성 발화 POST에서 JSON 파싱을 생략하고 `X-Request-ID`로 추적한다. `Accept`를 생략하거나 `application/json`으로 바꿔 같은 키와 파일로 재시도한다. |
 |409 ACTIVE_CONVERSATION_EXISTS | activeConversationId로 당일 resume |
 |409 CONVERSATION_ENDED | 해당 종료 대화의 내용 복원·같은 시작 키 재사용 불가. 서비스 시간 안 새 키로 새 대화 가능 |
 |409 CONVERSATION_CLOSING | 입력·본문·음성 차단, 새 시작 대기. 기존 적격 연결은 동일 end 재확인, 새 로그인은 Home 재조회 |

@@ -90,6 +90,7 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.Ordered;
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.HttpHeaders;
@@ -123,6 +124,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -296,6 +298,9 @@ class VoiceTurnPostTests {
 
         // 406을 반환한 요청은 발화를 남기거나 재시도에서 기존 키로 취급되면 안 된다.
         assertThat(response.statusCode()).as("Accept=%s", accept).isEqualTo(406);
+        assertThat(response.body()).isEmpty();
+        assertThat(response.headers().firstValue(HttpHeaders.CACHE_CONTROL)).hasValue("no-store");
+        assertThat(response.headers().firstValue("X-Request-ID")).isPresent();
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(validator, turns, context, gateway);
         assertUploadFilesCleaned();
@@ -310,7 +315,9 @@ class VoiceTurnPostTests {
             "application/json;CHARSET=\"utf-8\";Q=0.001, application/json;q=0",
             "application/json;q=0, application/*+json;q=0, application/json;charset=UTF-8;q=1.000",
             "application/json;charset=UTF-8", "application/json;charset=ISO-8859-1, application/json;q=0.5",
-            "application/json;charset=ISO-8859-1;q=0, application/json"})
+            "application/json;charset=ISO-8859-1;q=0, application/json",
+            "text/plain;charset=ISO-8859-10, application/json", "application/json;charset=UTF-7, application/json;q=0.5",
+            "application/json;charset=\"UTF\\-7\", application/json;q=0.5", "text/plain;charset=not!known, application/json"})
     void acceptsCompatibleJsonResponse(String accept) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
@@ -322,8 +329,31 @@ class VoiceTurnPostTests {
         verify(gateway).request(any());
     }
 
+    @Test
+    void preservesRootPaddingInRequestHashAndGatewayAudio() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        // 이 테스트의 FFmpeg WebM 헤더는 크기를 한 바이트로 표시한다.
+        int segment = 5 + (audio[4] & 0x7f);
+        assertThat(ByteBuffer.wrap(audio).getInt(segment)).isEqualTo(0x18538067);
+        var padded = ByteBuffer.allocate(audio.length + 3).put(audio, 0, segment)
+                .put(new byte[] {(byte) 0xec, (byte) 0x81, 0}).put(audio, segment, audio.length - segment).array();
+        doAnswer(invocation -> {
+            AiTurnRequest request = invocation.getArgument(0);
+            var file = (ByteArrayResource) request.multipartBody().getFirst("audio").getBody();
+            assertThat(file.getByteArray()).isEqualTo(padded);
+            return invocation.callRealMethod();
+        }).when(gateway).request(any());
+
+        var first = accepted(post(fixture, key, padded), fixture, key);
+        assertThat(accepted(post(fixture, key, padded), fixture, key)).isEqualTo(first);
+        error(post(fixture, key, audio), 409, "IDEMPOTENCY_CONFLICT");
+        verify(gateway).request(any());
+        verify(validator).validate(any(byte[].class));
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/webm" + UNCLOSED_PARAMETER})
+    @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/webm" + UNCLOSED_PARAMETER, "audio/webm; codecs=vorbis"})
     void realUploadCommitsBeforeMockAndReplaysBeforeDecoding(String invalidType) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
@@ -955,6 +985,15 @@ class VoiceTurnPostTests {
     }
 
     @Test
+    void reportsMissingBoundaryAsInvalidBody() throws Exception {
+        var fixture = fixture(true);
+        var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+        assertBodyValidationError(send(fixture, body, csrf(fixture), true, "multipart/form-data"));
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, turns, context, gateway);
+    }
+
+    @Test
     void malformedVoiceParameterPrecedesSizeAndCsrf() throws Exception {
         var fixture = fixture(true);
         var accesses = multipartRequests.watchRequest(fixture.path());
@@ -981,13 +1020,29 @@ class VoiceTurnPostTests {
         assertUploadFilesCleaned();
     }
 
-    @Test
-    void acceptsQuotedVoiceBoundaryContainingAComma() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"A B ", "ABC;123", "", "01234567890123456789012345678901234567890123456789012345678901234567890"})
+    void rejectsInvalidBoundaryBeforeReadingMatchingBody(String boundary) throws Exception {
+        var fixture = fixture(true);
+        var token = csrf(fixture);
+        var key = UUID.randomUUID();
+        var body = multipart(key.toString(), audio, "audio/webm", "", KEY_DISPOSITION, AUDIO_DISPOSITION, "", boundary);
+        var accesses = multipartRequests.watchRequest(fixture.path());
+
+        var response = send(fixture, body, token, true, "multipart/form-data; boundary=\"" + boundary + "\"");
+
+        assertVoiceHeaderRejected(response, fixture, accesses);
+        accepted(post(fixture, key, audio), fixture, key);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"A,B", "A B", "0123456789012345678901234567890123456789012345678901234567890123456789"})
+    void acceptsValidQuotedVoiceBoundary(String boundary) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
-        var body = multipart(key.toString(), audio, "audio/webm", "", KEY_DISPOSITION, AUDIO_DISPOSITION, "", "A,B");
+        var body = multipart(key.toString(), audio, "audio/webm", "", KEY_DISPOSITION, AUDIO_DISPOSITION, "", boundary);
 
-        accepted(send(fixture, body, csrf(fixture), true, "multipart/form-data; boundary=\"A,B\""), fixture, key);
+        accepted(send(fixture, body, csrf(fixture), true, "multipart/form-data; boundary=\"" + boundary + "\""), fixture, key);
 
         verify(gateway).request(any());
         verify(uploads, timeout(5000)).release();
@@ -1422,6 +1477,45 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
+    @CsvSource({"true, false", "false, true", "true, true"})
+    void rechecksAccessAfterWaitingForTimeoutUpdate(boolean deleteSession, boolean closeHours) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var body = multipart(key, audio, "audio/webm", "");
+        accepted(send(fixture, body, token, true), fixture, key);
+        var turn = turnId(fixture);
+        var clock = new AtomicReference<>(NOW.plusSeconds(21));
+        doAnswer(_ -> clock.get()).when(conversations).currentTime();
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = new TransactionTemplate(transactions).execute(_ -> {
+                // SELECT FOR UPDATE는 통과시키고 만료 UPDATE만 대기시킨다.
+                jdbc.execute("LOCK TABLE conversation_turns IN SHARE MODE");
+                int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                var attempt = worker.submit(() -> send(fixture, body, token, true));
+                await().atMost(Duration.ofSeconds(10)).until(() -> jdbc.queryForObject("""
+                        SELECT EXISTS (SELECT FROM pg_locks WHERE relation = 'conversation_turns'::regclass
+                        AND mode = 'RowExclusiveLock' AND NOT granted AND ? = ANY(pg_blocking_pids(pid)))
+                        """, Boolean.class, blocker));
+                if (deleteSession) {
+                    sessions.deleteById(fixture.sessionId());
+                }
+                if (closeHours) {
+                    clock.set(OffsetDateTime.parse("2026-10-04T00:00:00+09:00"));
+                }
+                return attempt;
+            });
+            var response = pending.get(5, TimeUnit.SECONDS);
+            error(response, deleteSession ? 401 : 403, deleteSession ? "AUTHENTICATION_REQUIRED" : "SERVICE_HOURS_CLOSED");
+            assertThat(response.body()).doesNotContain(turn.toString(), "AI_TIMEOUT");
+            assertThat(response.headers().allValues("Set-Cookie")).noneMatch(value -> value.contains("Max-Age=31536000"));
+        }
+        assertThat(count(fixture)).isOne();
+        verify(gateway).request(any());
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"unlink", "close", "deleteSession", "closeAndDeleteSession"})
     void accessLossAfterCommitReplacesAcceptedBody(String change) throws Exception {
         var fixture = fixture(true);
@@ -1772,7 +1866,7 @@ class VoiceTurnPostTests {
 
     @ParameterizedTest
     @NullSource
-    @ValueSource(strings = {"text/plain", "TeXt/PLAIN; charset=UTF-8"})
+    @ValueSource(strings = {"text/plain", "TeXt/PLAIN; charset=UTF-8", "text/plain; charset=\"US-ASCII\""})
     void acceptsVoiceTurnWithAnOptionalPlainTextKeyPart(String type) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
@@ -1788,6 +1882,7 @@ class VoiceTurnPostTests {
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
             "text/plain" + UNCLOSED_PARAMETER + "|", "text/plain" + THREE_BACKSLASHES + "|", "text/plain; ext='a/b'|",
+            "text/plain; charset=UTF-16LE|", "text/plain; charset=ISO-8859-1|", "text/plain; charset=UTF-32BE|",
             "application/json|", "application/octet-stream|", "text/*|", "text/plain; charset=|",
             "text/plain, application/json|", "''|", "text/plain|application/json", "text/plain|TeXt/PLAIN"
     })
@@ -1818,6 +1913,7 @@ class VoiceTurnPostTests {
     @ParameterizedTest
     @NullSource
     @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/ogg\r\ncontent-type: audio/webm",
+            "audio/webm; codecs=vorbis", "audio/webm; codecs=\"opus,vorbis\"", "audio/webm; codecs=\"\"",
             "audio/webm; codecs=\"opus\\\"", "audio/webm" + THREE_BACKSLASHES, "audio/webm; ext='a/b'"})
     void rejectsInvalidAudioContentTypeBeforeDecodingAndAllowsRetry(String type) throws Exception {
         var fixture = fixture(true);
@@ -1845,7 +1941,7 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"audio/webm", "Audio/WebM; codecs=opus"})
+    @ValueSource(strings = {"audio/webm", "Audio/WebM; codecs=opus", "audio/webm; CODECS=\"opus\"", "audio/webm; codecs=\"o\\pus\""})
     void acceptsSingleWebmAudioContentType(String type) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();

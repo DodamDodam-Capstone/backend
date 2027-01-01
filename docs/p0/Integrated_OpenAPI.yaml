@@ -2308,7 +2308,10 @@ paths:
       - $ref: '#/components/parameters/P2CsrfToken'
       description: >-
         당일ACTIVE·08~24·현재연결·CSRF필수. 대화잠금후최신DB시각이scheduled_end_at미만인때만접수;23:59업로드라도접수판정이00:00이면거부.
-        최상위 전송 형식·크기와 CSRF·로그인을 검사한다. 업로드 슬롯 확보 후 경로·파트 구조·UUID·바이트 한도를 검사하고 원본 해시를 계산한다.
+        최상위 전송 형식·크기와 CSRF·로그인을 검사한다. RFC 2046 §5.1.1을 위반한 boundary 값은 415 AUDIO_FORMAT_UNSUPPORTED다.
+        업로드 슬롯 확보 후 본문을 읽기 전에 Accept를 검사한다. 생략 시 UTF-8 JSON을 허용한다.
+        지원하지 않는 문자셋의 범위는 제외한다. 실제 응답과 일치하는 가장 구체적인 범위의 q를 적용하며 구체성이 같으면 높은 q를 적용한다.
+        경로·파트 구조·UUID·바이트 한도를 검사하고 원본 해시를 계산한다. boundary 누락 또는 clientRequestId의 잘못된 문자셋은 400 VALIDATION_FAILED다.
         대화 잠금 후 세션·소유권·이용시간·상태·현재 연결을 확인한다.
         기존 키에 같은 해시이면 PROCESSING 202 또는 완료 200을 재사용하고, 해시가 다르면 409 IDEMPOTENCY_CONFLICT를 반환한다.
         새 키에 다른 PROCESSING 발화가 있으면 오디오 파트 MIME·파일 디코딩·재생 길이 검사 전에 409 TURN_IN_PROGRESS를 반환하며 기존 발화 ID와 기한을 유지한다.
@@ -2372,6 +2375,13 @@ paths:
                       message: 요청을 처리할 수 없습니다.
                       requestId: 99999999-9999-4999-8999-999999999999
                       fields: []
+        '406':
+          description: Accept가 유효하지 않거나 UTF-8 JSON을 허용하지 않아 본문 없이 반환한다. 발화 저장과 AI 호출은 없으며 Accept를 수정해 같은 키와 파일로 재시도할 수 있다.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/Cache-Control'
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
         '409':
           description: CONVERSATION_ENDED / CONVERSATION_CLOSING / IDEMPOTENCY_CONFLICT / TURN_IN_PROGRESS
           headers:
@@ -4459,11 +4469,12 @@ components:
         clientRequestId:
           type: string
           format: uuid
-          description: multipart text part. 전송 재시도는 같은 키·같은 파일, 새 녹음은 새 UUID.
+          description: UUID 문자열 파트. Content-Type은 생략하거나 text/plain을 사용한다. charset은 생략하거나 UTF-8 또는 US-ASCII를 사용한다. 재전송은 같은 키·같은 파일, 새 녹음은 새 UUID를 사용한다.
         audio:
           type: string
           format: binary
-          description: 필수 음성 파일. 텍스트/버튼 발화는 받지 않는다.
+          description: >-
+            필수 WebM/Opus 음성 파일. 파트 Content-Type은 audio/webm이며 codecs를 명시하면 대소문자를 구분하지 않고 opus 또는 "opus"만 허용한다. 텍스트/버튼 발화는 받지 않는다.
       required:
       - clientRequestId
       - audio

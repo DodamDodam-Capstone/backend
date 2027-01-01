@@ -30,7 +30,7 @@ class VoiceProcessRunnerTests {
     @Test
     void timesOutAndReapsHangingProcess() {
         var pid = new AtomicLong();
-        assertThatThrownBy(() -> runner.run(child("hang"), deadline(3), line -> pid.set(Long.parseLong(line))))
+        assertThatThrownBy(() -> runner.run(child("hang"), deadline(3), 1, line -> pid.set(Long.parseLong(line))))
                 .isInstanceOfSatisfying(VoiceValidationException.class,
                         error -> assertThat(error.reason()).isEqualTo(PROCESS_TIMEOUT));
         assertThat(pid.get()).isPositive();
@@ -45,7 +45,7 @@ class VoiceProcessRunnerTests {
         var interrupted = new AtomicBoolean();
         Thread worker = Thread.startVirtualThread(() -> {
             try {
-                runner.run(child("hang"), deadline(10), line -> {
+                runner.run(child("hang"), deadline(10), 1, line -> {
                     pid.set(Long.parseLong(line));
                     started.countDown();
                 });
@@ -71,7 +71,7 @@ class VoiceProcessRunnerTests {
 
     @Test
     void rejectsUnboundedLineWithoutIncludingItsContents() {
-        assertThatThrownBy(() -> runner.run(child("flood"), deadline(5), _ -> {}))
+        assertThatThrownBy(() -> runner.run(child("flood"), deadline(5), 1, _ -> {}))
                 .isInstanceOfSatisfying(VoiceValidationException.class, error -> {
                     assertThat(error.reason()).isEqualTo(PROCESS_OUTPUT_LIMIT);
                     assertThat(error).hasMessageNotContaining("sample-private-data").hasNoCause();
@@ -79,9 +79,20 @@ class VoiceProcessRunnerTests {
     }
 
     @Test
+    void scalesOnlyFrameOutputAndKeepsDiagnosticLimitFixed() {
+        assertThatThrownBy(() -> runner.run(child("frames"), deadline(5), 1, _ -> {}))
+                .isInstanceOfSatisfying(VoiceValidationException.class,
+                        error -> assertThat(error.reason()).isEqualTo(PROCESS_OUTPUT_LIMIT));
+        assertThat(runner.run(child("frames"), deadline(5), 2, _ -> {})).isTrue();
+        assertThatThrownBy(() -> runner.run(child("diagnostics"), deadline(5), 2, _ -> {}))
+                .isInstanceOfSatisfying(VoiceValidationException.class,
+                        error -> assertThat(error.reason()).isEqualTo(PROCESS_OUTPUT_LIMIT));
+    }
+
+    @Test
     void readsBothStreamsButOnlyDeliversStdout() {
         var lines = new ArrayList<String>();
-        assertThat(runner.run(child("stderr"), deadline(5), lines::add)).isFalse();
+        assertThat(runner.run(child("stderr"), deadline(5), 1, lines::add)).isFalse();
         assertThat(lines).containsExactly("public-result");
     }
 
@@ -96,7 +107,7 @@ class VoiceProcessRunnerTests {
     void detectsExit137BeforeValidatingTheFinalRecord(String output, @TempDir Path scratch) throws Exception {
         var pidFile = scratch.resolve("process-id");
         var lines = new ArrayList<String>();
-        assertThatThrownBy(() -> runner.run(child("exit", "137", output, pidFile.toString()), deadline(5), line -> {
+        assertThatThrownBy(() -> runner.run(child("exit", "137", output, pidFile.toString()), deadline(5), 1, line -> {
             if (!"public-result".equals(line)) {
                 throw new VoiceValidationException(INVALID_AUDIO);
             }
@@ -113,20 +124,20 @@ class VoiceProcessRunnerTests {
     @DisabledOnOs(OS.LINUX)
     @Test
     void keepsExit137AsAnOrdinaryFailureOutsideLinux() {
-        assertThat(runner.run(child("exit", "137", "", ""), deadline(5), _ -> {})).isFalse();
+        assertThat(runner.run(child("exit", "137", "", ""), deadline(5), 1, _ -> {})).isFalse();
     }
 
     @Test
     void validatesTheFinalRecordWithoutANewlineAfterSuccessfulExit() {
         var lines = new ArrayList<String>();
-        assertThat(runner.run(child("exit", "0", "public-result", ""), deadline(5), lines::add)).isTrue();
+        assertThat(runner.run(child("exit", "0", "public-result", ""), deadline(5), 1, lines::add)).isTrue();
         assertThat(lines).containsExactly("public-result");
     }
 
     @Test
     void reapsProcessAfterACompleteRecordFailsValidation() {
         var pid = new AtomicLong();
-        assertThatThrownBy(() -> runner.run(child("hang"), deadline(5), line -> {
+        assertThatThrownBy(() -> runner.run(child("hang"), deadline(5), 1, line -> {
             pid.set(Long.parseLong(line));
             throw new VoiceValidationException(TOO_LONG);
         })).isInstanceOfSatisfying(VoiceValidationException.class, error -> assertThat(error.reason()).isEqualTo(TOO_LONG));

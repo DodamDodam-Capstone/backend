@@ -1,6 +1,7 @@
 package com.dodamdodam.backend.conversation.infrastructure;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.when;
@@ -27,9 +28,9 @@ public final class VoiceDecoderCleanupFixture implements AutoCloseable {
         this.outcome = outcome;
         this.failDeletion = failDeletion;
         try (var runners = mockConstruction(VoiceProcessRunner.class, (runner, _) -> {
-            when(runner.run(any(), anyLong(), any())).thenAnswer(invocation -> {
+            when(runner.run(any(), anyLong(), anyInt(), any())).thenAnswer(invocation -> {
                 List<String> command = invocation.getArgument(0);
-                Consumer<String> output = invocation.getArgument(2);
+                Consumer<String> output = invocation.getArgument(3);
                 if (command.contains("-show_entries")) {
                     output.accept("codec_name=opus|codec_type=audio");
                     return true;

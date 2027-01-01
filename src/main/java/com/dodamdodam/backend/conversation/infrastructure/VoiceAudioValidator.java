@@ -87,15 +87,15 @@ public class VoiceAudioValidator {
 
     /** 원본과 프로브의 트랙 선언을 대조한 뒤 실제 디코딩을 검증한다. */
     private void validateContent(byte[] bytes) {
-        int declaredTracks = WebmHeader.declaredOpusTracks(bytes);
-        if (declaredTracks == 0) {
+        var header = WebmHeader.parse(bytes);
+        if (header.tracks() == 0) {
             throw new VoiceValidationException(INVALID_AUDIO);
         }
         try (var file = createTempFile()) {
-            write(file.path(), bytes);
+            write(file.path(), bytes, header);
             long deadline = System.nanoTime() + properties.timeout().toNanos();
-            probe(file.path(), deadline, declaredTracks);
-            decode(file.path(), deadline, declaredTracks);
+            probe(file.path(), deadline, header.tracks());
+            decode(file.path(), deadline, header.tracks());
         }
         catch (VoiceValidationException failure) {
             // 입력 오류와 함께 발생한 임시 파일 삭제 실패도 저장 장애로 전달한다.
@@ -127,7 +127,7 @@ public class VoiceAudioValidator {
         var tracks = new AtomicInteger();
         boolean success = processes.run(List.of(properties.ffprobe(), "-v", "error", "-max_alloc", MAX_ALLOCATION,
                 "-protocol_whitelist", "file", "-f", "matroska", "-show_entries", "stream=codec_name,codec_type",
-                "-of", "compact=p=0:nk=0", "-i", file.toString()), deadline, line -> {
+                "-of", "compact=p=0:nk=0", "-i", file.toString()), deadline, 1, line -> {
                     requireOpusAudioTrack(line);
                     tracks.incrementAndGet();
                 });
@@ -154,17 +154,18 @@ public class VoiceAudioValidator {
                 "-protocol_whitelist", "file", "-threads", "1", "-copyts", "-fflags", "+noparse+nofillin", "-f", "matroska",
                 "-i", file.toString(), "-map", "0:a", "-vn", "-sn", "-dn", "-c:a", "pcm_s16le", "-ar", "48000",
                 "-threads:a", "1", "-avoid_negative_ts", "disabled", "-f", "framecrc", "pipe:1"),
-                deadline, duration::accept);
+                deadline, tracks, duration::accept);
         if (!success) {
             throw new VoiceValidationException(INVALID_AUDIO);
         }
         duration.requireDecodedAudio();
     }
 
-    /** 서버 생성 경로에만 기록하며 파일 경로를 예외에 남기지 않는다. */
-    private void write(Path file, byte[] bytes) {
-        try {
-            Files.write(file, bytes);
+    /** FFmpeg의 SeekHead 위치 계산을 위해 검증용 사본에서만 Segment 바깥의 Void를 제외한다. */
+    private void write(Path file, byte[] bytes, WebmHeader header) {
+        try (var output = Files.newOutputStream(file)) {
+            output.write(bytes, 0, header.headerEnd());
+            output.write(bytes, header.segmentStart(), header.segmentEnd() - header.segmentStart());
         }
         catch (IOException | SecurityException ignored) {
             throw new VoiceValidationException(TEMP_STORAGE_FAILED);

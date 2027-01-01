@@ -26,6 +26,8 @@ class VoiceTurnJsonRequestTests {
             offers.add(new Offer("application/*;level=1", 0, weight));
             offers.add(new Offer("*/*;profile=v2", 0, weight));
             offers.add(new Offer("application/json;charset=UTF-16", 0, weight));
+            offers.add(new Offer("application/json;CHARSET=\"UTF-7\"", 0, weight));
+            offers.add(new Offer("text/plain;charset=ISO-8859-10", 0, weight));
             offers.add(new Offer("application/*+json", 0, weight));
             offers.add(new Offer("text/plain", 0, weight));
         }
@@ -36,6 +38,32 @@ class VoiceTurnJsonRequestTests {
                 assertNegotiation(allowed, first.header(), second.header());
             }
         }
+    }
+
+    @Test
+    void ignoresOnlyUnsupportedCharsetsWithoutRelaxingHeaderValidation() {
+        var unknown = "application/json;charset=x-unknown";
+        assertNegotiation(true, unknown + ";profile=\"x,y\", application/json;q=0.5");
+        assertNegotiation(true, "application/json;charset=\"UTF\\-7\", application/json;q=0.5");
+        assertNegotiation(true, "text/plain;charset=not!known", "application/json");
+        assertNegotiation(false, "text/plain;charset=not!known, application/json;charset=\"UTF\\-8\";q=0, */*");
+        // Spring이 인식한 UTF-8 제외 범위는 다른 후보의 지원 여부와 무관하게 유지한다.
+        assertNegotiation(false, "application/json;charset='UTF-8';q=0, */*");
+        assertNegotiation(false, "application/json;charset='UTF-8';q=0, */*, text/plain;charset=x-unknown");
+        assertNegotiation(false, "text/plain;charset=\"UTF\\\\-7\", application/json");
+        assertNegotiation(false, "text/plain;charset=\"\", application/json");
+        assertNegotiation(false, "text/plain;charset=bad/name, application/json");
+        assertNegotiation(false, unknown + ";q=1e0, application/json");
+        assertNegotiation(false, unknown + ";q=0;q=1, application/json");
+        assertNegotiation(false, unknown + ";broken, application/json");
+        assertNegotiation(false, unknown + ";charset=UTF-8, application/json");
+        assertNegotiation(false, "text/plain;charset=\"bad name\", application/json");
+        assertNegotiation(true, "text/plain;profile=\"a\\\",;charset=utf-8,$1\"; charset = \"x-unknown\", application/json");
+        assertNegotiation(false, unknown + ";profile=\"unterminated\\\"", "application/json");
+
+        // 지원하지 않는 범위도 여러 Accept 헤더를 합한 50개 제한에 포함한다.
+        assertNegotiation(true, (unknown + ",").repeat(49), "application/json");
+        assertNegotiation(false, (unknown + ",").repeat(50), "application/json");
     }
 
     private record Offer(String type, int rank, String weight) {

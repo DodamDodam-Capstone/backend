@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.tomcat.util.http.fileupload.impl.FileCountLimitExceededException;
+import org.apache.tomcat.util.http.parser.HttpParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -243,14 +244,22 @@ class VoiceTurnController {
         }
     }
 
-    /** 파트의 MIME 타입이 정확히 일치하고 모든 매개변수 값이 완전할 때만 허용한다. */
+    /** UUID는 ASCII 바이트로 읽고 오디오는 Opus로 디코딩하므로 상충하는 선언을 거부한다. */
     private boolean hasMediaType(String contentType, MediaType expected) {
         if (contentType == null) {
             return false;
         }
         try {
             var actual = MediaType.parseMediaType(contentType);
-            return actual.equalsTypeAndSubtype(expected) && VoiceMultipartHeaders.hasValidParameters(actual);
+            if (!actual.equalsTypeAndSubtype(expected) || !VoiceMultipartHeaders.hasValidParameters(actual)) {
+                return false;
+            }
+            if (expected.equals(MediaType.TEXT_PLAIN)) {
+                var charset = actual.getCharset();
+                return charset == null || StandardCharsets.UTF_8.equals(charset) || StandardCharsets.US_ASCII.equals(charset);
+            }
+            var codecs = actual.getParameter("codecs");
+            return codecs == null || "opus".equalsIgnoreCase(HttpParser.unquote(codecs));
         }
         catch (IllegalArgumentException failure) {
             return false;

@@ -4,6 +4,7 @@ import static com.dodamdodam.backend.conversation.exception.VoiceValidationExcep
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
@@ -85,6 +86,46 @@ class VoiceAudioValidatorIntegrationTests {
         assertThat(scratch).isEmptyDirectory();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void decodesSeekHeadAfterRootVoidsWithoutChangingUpload(boolean live) throws Exception {
+        byte[] clip = audio("webm", "libopus", 48_000, live);
+        // FFmpeg가 만든 Segment 앞에 길이가 다른 Void를 연속 삽입한다.
+        var buffer = ByteBuffer.wrap(clip);
+        int segment = 0;
+        while (segment <= clip.length - 4 && buffer.getInt(segment) != 0x18538067) {
+            segment++;
+        }
+        assertThat(segment).isLessThanOrEqualTo(clip.length - 4);
+        var padding = HexFormat.of().parseHex("ec80ec8100");
+        var padded = ByteBuffer.allocate(clip.length + padding.length).put(clip, 0, segment)
+                .put(padding).put(clip, segment, clip.length - segment).array();
+
+        assertThat(validator.validate(new ByteArrayInputStream(padded))).isEqualTo(padded);
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    @Test
+    void decodesSevenOpusTracksWithShortPacketsAtExactDuration() throws Exception {
+        byte[] clip = sevenShortPacketTracks(1_440_000);
+        assertThat(WebmHeader.parse(clip).tracks()).isEqualTo(7);
+        assertThat(validator.validate(new ByteArrayInputStream(clip))).isEqualTo(clip);
+        assertThat(scratch).isEmptyDirectory();
+    }
+
+    @Test
+    void rejectsOneExtraSampleEvenWithLargeFrameOutput() throws Exception {
+        rejected(sevenShortPacketTracks(1_440_001), TOO_LONG);
+    }
+
+    private byte[] sevenShortPacketTracks(int samples) throws Exception {
+        // 2.5ms 패킷의 framecrc 출력은 7개 트랙을 합치면 4 MiB를 넘는다.
+        return media("webm", false, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+                "-map", "0:a", "-map", "0:a", "-map", "0:a", "-map", "0:a",
+                "-map", "0:a", "-map", "0:a", "-map", "0:a",
+                "-af", "atrim=end_sample=" + samples, "-c:a", "libopus", "-frame_duration", "2.5");
+    }
+
     @Test
     void rejectsOneSampleOverDuration() throws Exception {
         rejected(audio("webm", "libopus", 1_440_001, true), TOO_LONG);
@@ -122,7 +163,7 @@ class VoiceAudioValidatorIntegrationTests {
         // libvorbis가 없는 배포판에서도 실제 Vorbis를 생성하도록 2채널 전용 내장 인코더를 사용한다.
         byte[] vorbis = media("webm", false, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
                 "-t", "0.1", "-c:a", "vorbis", "-strict", "experimental");
-        assertThat(WebmHeader.declaredOpusTracks(vorbis)).isZero();
+        assertThat(WebmHeader.parse(vorbis).tracks()).isZero();
         rejected(vorbis, INVALID_AUDIO);
     }
 
@@ -130,7 +171,7 @@ class VoiceAudioValidatorIntegrationTests {
     @ValueSource(booleans = {false, true})
     void acceptsWebmWithTwoOpusAudioTracks(boolean live) throws Exception {
         byte[] clip = twoOpusTracks(live);
-        assertThat(WebmHeader.declaredOpusTracks(clip)).isEqualTo(2);
+        assertThat(WebmHeader.parse(clip).tracks()).isEqualTo(2);
         assertThat(validator.validate(new ByteArrayInputStream(clip))).isEqualTo(clip);
         assertThat(scratch).isEmptyDirectory();
     }
@@ -140,9 +181,9 @@ class VoiceAudioValidatorIntegrationTests {
         byte[] clip = twoOpusTracks(false);
         // 정상 파일에 대해 도구 출력만 한 트랙으로 제한해 선언과의 불일치를 검증한다.
         try (var runners = mockConstruction(VoiceProcessRunner.class, (runner, _) -> {
-            when(runner.run(any(), anyLong(), any())).thenAnswer(invocation -> {
+            when(runner.run(any(), anyLong(), anyInt(), any())).thenAnswer(invocation -> {
                 List<String> command = invocation.getArgument(0);
-                Consumer<String> output = invocation.getArgument(2);
+                Consumer<String> output = invocation.getArgument(3);
                 if (command.contains("-show_entries")) {
                     var input = Path.of(command.get(command.indexOf("-i") + 1));
                     assertThat(input.getParent()).isEqualTo(scratch.toAbsolutePath());
@@ -159,7 +200,7 @@ class VoiceAudioValidatorIntegrationTests {
         })) {
             configureValidator();
             rejected(clip, INVALID_AUDIO);
-            verify(runners.constructed().getFirst()).run(any(), anyLong(), any());
+            verify(runners.constructed().getFirst()).run(any(), anyLong(), anyInt(), any());
         }
     }
 
@@ -185,7 +226,7 @@ class VoiceAudioValidatorIntegrationTests {
         byte[] mixed = media("webm", false, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
                 "-f", "lavfi", "-i", "color=c=black:s=32x32:r=10", "-map", "0:a", "-map", "1:v",
                 "-t", "0.2", "-c:a", "libopus", "-c:v", "libvpx");
-        assertThat(WebmHeader.declaredOpusTracks(mixed)).isZero();
+        assertThat(WebmHeader.parse(mixed).tracks()).isZero();
         rejected(mixed, INVALID_AUDIO);
         rejected(mixed, INVALID_AUDIO);
         byte[] valid = audio("webm", "libopus", 4_800, false);

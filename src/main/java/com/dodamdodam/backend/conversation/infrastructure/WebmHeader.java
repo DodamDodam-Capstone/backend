@@ -4,8 +4,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
 /** WebM DocType과 원본 Segment에 선언된 Opus 오디오 트랙을 검증한다. */
-final class WebmHeader {
+record WebmHeader(int tracks, int headerEnd, int segmentStart, int segmentEnd) {
 
+    private static final WebmHeader INVALID = new WebmHeader(0, 0, 0, 0);
     private static final int EBML = 0x1A45DFA3;
     private static final int DOC_TYPE = 0x4282;
     private static final int SEGMENT = 0x18538067;
@@ -26,23 +27,31 @@ final class WebmHeader {
     private static final byte[] OPUS_CODEC = "A_OPUS".getBytes(StandardCharsets.US_ASCII);
     private static final long UNKNOWN_SIZE = -2;
 
-    /** 하나의 WebM Segment에서 유효한 Opus 선언 수를 세고 검증 실패는 0으로 반환한다. */
-    static int declaredOpusTracks(byte[] bytes) {
+    /** 트랙과 검증한 원본 구간을 함께 반환한다. 유효하지 않은 파일의 트랙 수는 0이다. */
+    static WebmHeader parse(byte[] bytes) {
         var data = ByteBuffer.wrap(bytes);
-        if (!readWebmDocType(data) || !skipRootVoid(data) || readVint(data, true, 4) != SEGMENT) {
-            return 0;
+        if (!readWebmDocType(data)) {
+            return INVALID;
+        }
+        int headerEnd = data.position();
+        if (!skipRootVoid(data)) {
+            return INVALID;
+        }
+        int segmentStart = data.position();
+        if (readVint(data, true, 4) != SEGMENT) {
+            return INVALID;
         }
         long size = readVint(data, false, 8);
-        if (size == UNKNOWN_SIZE) {
-            return countSegmentTracks(data);
-        }
-        int end = elementEnd(data, size);
+        int end = size == UNKNOWN_SIZE ? data.limit() : elementEnd(data, size);
         if (end < 0) {
-            return 0;
+            return INVALID;
         }
         var segment = data.slice(data.position(), end - data.position());
         data.position(end);
-        return skipRootVoid(data) && !data.hasRemaining() ? countSegmentTracks(segment) : 0;
+        if (!skipRootVoid(data) || data.hasRemaining()) {
+            return INVALID;
+        }
+        return new WebmHeader(countSegmentTracks(segment), headerEnd, segmentStart, end);
     }
 
     /** Segment 앞뒤에서 크기가 명시된 루트 Void만 건너뛴다. */

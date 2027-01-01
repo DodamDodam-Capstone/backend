@@ -38,12 +38,12 @@
     "clientRequestId": {
       "type": "string",
       "format": "uuid",
-      "description": "multipart text part. 전송 재시도는 같은 키·같은 파일, 새 녹음은 새 UUID."
+      "description": "UUID 문자열 파트. Content-Type은 생략하거나 text/plain을 사용한다. charset은 생략하거나 UTF-8 또는 US-ASCII를 사용한다. 재전송은 같은 키·같은 파일, 새 녹음은 새 UUID를 사용한다."
     },
     "audio": {
       "type": "string",
       "format": "binary",
-      "description": "필수 음성 파일. 텍스트/버튼 발화는 받지 않는다."
+      "description": "필수 WebM/Opus 음성 파일. 파트 Content-Type은 audio/webm이며 codecs를 명시하면 대소문자를 구분하지 않고 opus 또는 \"opus\"만 허용한다. 텍스트/버튼 발화는 받지 않는다."
     }
   },
   "required": [

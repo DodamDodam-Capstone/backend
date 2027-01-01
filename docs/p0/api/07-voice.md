@@ -21,8 +21,8 @@ multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 
 
 | 필드 | 필수 | 타입·검증 |
 | --- | --- | --- |
-| clientRequestId | 예 | type="string"; format="uuid" multipart text part. 전송 재시도는 같은 키·같은 파일, 새 녹음은 새 UUID. |
-| audio | 예 | type="string"; format="binary" 필수 음성 파일. 현재 SCRUM-87 구현은 WebM/Opus 바이트와 파트 `Content-Type: audio/webm`을 사용한다. 텍스트/버튼 발화는 받지 않는다. |
+| clientRequestId | 예 | `string` 형식의 UUID. 파트의 `Content-Type`은 생략하거나 `text/plain`을 사용한다. `charset`은 생략하거나 UTF-8 또는 US-ASCII를 사용한다. 재전송은 같은 키·같은 파일, 새 녹음은 새 UUID를 사용한다. |
+| audio | 예 | 필수 WebM/Opus 바이너리 파일. 파트의 `Content-Type`은 `audio/webm`이며 `codecs`를 명시하면 대소문자를 구분하지 않고 `opus` 또는 `"opus"`만 허용한다. 텍스트/버튼 발화는 받지 않는다. |
 
 `audio`는 실제 파일 바이너리 파트, `clientRequestId`는 UUID 문자열 파트다. audio를 JSON/Base64 문자열로 바꾸지 않는다. 파일명·boundary·키는 해시에서 제외한다. MIME/codec/크기/길이 수치는 D13·D14 자료 대기다.
 
@@ -34,7 +34,7 @@ multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 
 
 당일ACTIVE·08\~24·현재연결·CSRF필수. 대화잠금후최신DB시각이scheduled_end_at미만인때만접수;23:59업로드라도접수판정이00:00이면거부. 신규완전성공201,접수후미완료202. STT무음첫동기422 STT_NO_SPEECH/FAILED,AI또는TTS장애502 AI_UPSTREAM_FAILED/FAILED,전체기한초과504 AI_TIMEOUT/FAILED. 이미202이면GET200의FAILED로확인. TTS실패도허용텍스트만보존/audio=null/topics=[]. 종료 경계 전에 접수한 작업만 CLOSING에서도 원래 deadline까지 허용 결과 저장 가능. 수동 종료와 자정 이후 모든 아이 본문·음성 전달은 차단한다. CLOSING은409 CONVERSATION_CLOSING. 응답 직전 현재 상태/시간/로그인/소유권/연결 재검사; GET·동일 키 재전송도 우회 불가.
 
-1. 최상위 전송 형식·크기와 CSRF·로그인을 검사한다. 업로드 슬롯을 확보한 뒤 경로·파트 구조·UUID·바이트 한도를 검증하고 원본 해시를 계산한다. 대화 잠금 후에는 세션·소유권·이용시간·상태·현재 연결을 확인한다.
+1. 최상위 전송 형식·크기와 CSRF·로그인을 검사한다. 업로드 슬롯을 확보한 뒤 본문을 읽기 전에 `Accept`를 확인한다. 경로·파트 구조·UUID·바이트 한도를 검증하고 원본 해시를 계산한다. 대화 잠금 후에는 세션·소유권·이용시간·상태·현재 연결을 확인한다.
 2. 기존 키의 해시가 같으면 기존 결과를 재사용한다. `PROCESSING`은 `202`, 완료 상태는 `200`이다. 같은 키에 다른 해시를 보내면 `409 IDEMPOTENCY_CONFLICT`를 반환한다.
 3. 새 키에 다른 `PROCESSING` 발화가 있으면 오디오 파트의 MIME·파일 디코딩·재생 길이 검사 전에 `409 TURN_IN_PROGRESS`를 반환한다. 기존 발화 ID와 기한을 유지한다.
 4. 충돌이 없으면 잠금 밖에서 오디오 파트를 검증한다. 미지원 MIME·손상 파일은 `415 AUDIO_FORMAT_UNSUPPORTED`, 길이 초과는 `400 VALIDATION_FAILED`를 반환한다. 검증을 통과하면 다시 잠근 뒤 접근·기존 키·충돌을 재검사한다.
@@ -44,8 +44,11 @@ multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 
 | path | childId | 예 | type="string"; format="uuid" 필수 UUID. null/형식 오류400. 서버에서 로그인 계정 소유권과 부모-자식 리소스 연결 검사. |
 | path | conversationId | 예 | type="string"; format="uuid" 필수 UUID. null/형식 오류400. 서버에서 로그인 계정 소유권과 부모-자식 리소스 연결 검사. |
 | header | X-XSRF-TOKEN | 예 | type="string"; minLength=1 로그인 쿠키와 함께 모든 POST에 전송. 누락/불일치403 CSRF_INVALID. GET은 변경용 CSRF 검사 없음. |
+| header | Accept | 아니요 | 생략하면 UTF-8 JSON을 허용한다. 지원하지 않는 문자셋의 범위는 제외한다. 응답과 일치하는 가장 구체적인 범위의 `q`를 적용하며 구체성이 같으면 높은 `q`를 적용한다. |
 
 요청 body: `multipart/form-data` [VoiceTurnRequest](schemas/voice.md#schema-voiceturnrequest)
+
+`boundary` 값은 [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)의 허용 문자로 1자 이상 70자 이하이며 마지막 문자는 공백일 수 없다. 잘못된 값은 `415 AUDIO_FORMAT_UNSUPPORTED`, 파라미터 누락은 `400 VALIDATION_FAILED`로 처리한다. `clientRequestId` 파트의 문자셋이나 UUID가 잘못되면 `400 VALIDATION_FAILED`와 함께 해당 필드를 표시한다.
 
 | HTTP | 본문·오류 코드 |
 | --- | --- |
@@ -55,6 +58,7 @@ multipart는 `audio`와 `clientRequestId` 두 필드만 허용한다. 해시는 
 | 429 | RATE_LIMITED · RATE_LIMITED; 발생 조건 및 재시도는 operation 설명과 기능 명세 참조. |
 | 503 | AUTH_STATE_UNAVAILABLE · AUTH_STATE_UNAVAILABLE; 발생 조건 및 재시도는 operation 설명과 기능 명세 참조. |
 | 403 | CHILD_SESSION_REQUIRED, CSRF_INVALID, SERVICE_HOURS_CLOSED · SERVICE_HOURS_CLOSED / CHILD_SESSION_REQUIRED / CSRF_INVALID |
+| 406 | 본문 없음. `Accept`가 유효하지 않거나 UTF-8 JSON을 허용하지 않으면 발화 저장과 AI 호출 전에 반환한다. 헤더를 수정해 같은 키와 파일로 재시도할 수 있다. |
 | 409 | CONVERSATION_CLOSING, CONVERSATION_ENDED, IDEMPOTENCY_CONFLICT, TURN_IN_PROGRESS · CONVERSATION_ENDED / CONVERSATION_CLOSING / IDEMPOTENCY_CONFLICT / TURN_IN_PROGRESS |
 | 413 | AUDIO_TOO_LARGE · 음성 최대 업로드 크기를 넘었습니다. 수치는 D13/D14 미정. |
 | 415 | AUDIO_FORMAT_UNSUPPORTED · 미지원/잘못된 음성 형식입니다. MIME/codec와 파일 검증 범위 D13/D14 미정. |

@@ -1,12 +1,31 @@
 package com.dodamdodam.backend.conversation.api;
 
+import java.util.regex.Pattern;
 import org.apache.tomcat.util.http.parser.HttpParser;
 import org.springframework.http.MediaType;
 
 /** 음성 요청과 각 파트에서 토큰과 인용 문자열의 끝을 같은 규칙으로 판정한다. */
 public final class VoiceMultipartHeaders {
 
+    // RFC 2046 §5.1.1. 공백은 마지막 문자를 제외한 위치에만 허용한다.
+    private static final Pattern BOUNDARY = Pattern.compile("[a-zA-Z0-9'()+_,./:=? -]{0,69}[a-zA-Z0-9'()+_,./:=?-]");
+
     private VoiceMultipartHeaders() { }
+
+    /** Tomcat이 boundary로 해석하는 확장 키는 거부하고 누락은 기존 본문 검증에 맡긴다. */
+    public static boolean hasValidMultipartParameters(MediaType type) {
+        if (type.getParameter("boundary*") != null || !hasValidParameters(type)) {
+            return false;
+        }
+        var boundary = type.getParameter("boundary");
+        if (boundary == null) {
+            return true;
+        }
+        if (boundary.startsWith("\"")) {
+            boundary = boundary.substring(1, boundary.length() - 1);
+        }
+        return BOUNDARY.matcher(boundary).matches();
+    }
 
     /** Spring이 보존한 Content-Type 값의 마지막 따옴표가 이스케이프된 경우도 거절한다. */
     public static boolean hasValidParameters(MediaType type) {

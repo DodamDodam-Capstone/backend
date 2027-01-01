@@ -1,6 +1,7 @@
 package com.dodamdodam.backend.conversation.infrastructure;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.when;
@@ -26,21 +27,21 @@ public final class VoiceToolExitFixture {
     public VoiceToolExitFixture(Path scratch, Stage faultStage, int exitCode, Output output) {
         var process = new VoiceProcessRunner();
         try (var runners = mockConstruction(VoiceProcessRunner.class, (runner, _) -> {
-            when(runner.run(any(), anyLong(), any())).thenAnswer(invocation -> {
+            when(runner.run(any(), anyLong(), anyInt(), any())).thenAnswer(invocation -> {
                 List<String> command = invocation.getArgument(0);
                 long deadline = invocation.getArgument(1);
-                Consumer<String> stdout = invocation.getArgument(2);
+                Consumer<String> stdout = invocation.getArgument(3);
                 boolean probe = command.contains("-show_entries");
                 var complete = probe ? "codec_name=opus|codec_type=audio\n" : "#tb 0: 1/48000\n0,0,0,960,0,0x00000000\n";
                 if (!failed || faultStage != (probe ? Stage.PROBE : Stage.DECODE)) {
-                    return process.run(child("exit", "0", complete, ""), deadline, stdout);
+                    return process.run(child("exit", "0", complete, ""), deadline, 1, stdout);
                 }
                 var text = switch (output) {
                     case NONE -> "";
                     case RECORD -> complete;
                     case TRUNCATED -> complete + (probe ? "codec_na" : "0,");
                 };
-                return process.run(child("exit", Integer.toString(exitCode), text, ""), deadline, stdout);
+                return process.run(child("exit", Integer.toString(exitCode), text, ""), deadline, 1, stdout);
             });
         })) {
             validator = new VoiceAudioValidator(new VoiceValidationProperties("ffmpeg", "ffprobe", scratch, Duration.ofSeconds(5), 1));
@@ -80,6 +81,14 @@ public final class VoiceToolExitFixture {
                     Thread.sleep(30_000);
                 }
                 case "flood" -> System.out.print("sample-private-data".repeat(100_000));
+                case "frames", "diagnostics" -> {
+                    // 5 MiB를 짧은 줄로 보내 줄 길이와 전체 출력 한도를 구분한다.
+                    var stream = args[0].equals("frames") ? System.out : System.err;
+                    var block = ("0".repeat(511) + "\n").repeat(128).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                    for (int i = 0; i < 80; i++) {
+                        stream.write(block);
+                    }
+                }
                 case "version" -> {
                     System.out.println("test-tool version 1");
                     System.out.println("build options ".repeat(100));

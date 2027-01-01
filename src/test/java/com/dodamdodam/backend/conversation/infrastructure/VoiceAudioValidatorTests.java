@@ -39,26 +39,26 @@ class VoiceAudioValidatorTests {
     @ValueSource(strings = {"92", "ff"})
     void readsOpusDeclarationsInSizedAndOpenSegments(String segmentSize) {
         byte[] audio = HexFormat.of().parseHex(WEBM_HEADER + "18538067" + segmentSize + OPUS_TRACKS);
-        assertThat(WebmHeader.declaredOpusTracks(audio)).isEqualTo(1);
+        assertThat(WebmHeader.parse(audio).tracks()).isEqualTo(1);
     }
 
     @Test
     void readsConsecutiveOpenClustersWithoutLosingTrackDeclarations() {
         byte[] audio = HexFormat.of().parseHex(WEBM_HEADER + "18538067ff" + OPUS_TRACKS + OPEN_CLUSTER + OPEN_CLUSTER);
-        assertThat(WebmHeader.declaredOpusTracks(audio)).isEqualTo(1);
+        assertThat(WebmHeader.parse(audio).tracks()).isEqualTo(1);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"92", "ff"})
     void permitsRootVoidBeforeSegment(String size) {
         var bytes = HexFormat.of().parseHex(WEBM_HEADER + "ec80ec8100" + "18538067" + size + OPUS_TRACKS);
-        assertThat(WebmHeader.declaredOpusTracks(bytes)).isOne();
+        assertThat(WebmHeader.parse(bytes).tracks()).isOne();
     }
 
     @Test
     void permitsTrailingVoidOutsideSizedSegment() {
         byte[] audio = HexFormat.of().parseHex(WEBM_HEADER + "1853806792" + OPUS_TRACKS + "ec8100");
-        assertThat(WebmHeader.declaredOpusTracks(audio)).isEqualTo(1);
+        assertThat(WebmHeader.parse(audio).tracks()).isEqualTo(1);
     }
 
     @ParameterizedTest
@@ -77,7 +77,7 @@ class VoiceAudioValidatorTests {
             WEBM_HEADER + "18538067ff" + OPUS_TRACKS + "1f43b675ffe78200"
     })
     void rejectsInvalidTrackDeclarationsAndContainerBoundaries(String header) {
-        assertThat(WebmHeader.declaredOpusTracks(HexFormat.of().parseHex(header))).isZero();
+        assertThat(WebmHeader.parse(HexFormat.of().parseHex(header)).tracks()).isZero();
     }
 
     @ParameterizedTest

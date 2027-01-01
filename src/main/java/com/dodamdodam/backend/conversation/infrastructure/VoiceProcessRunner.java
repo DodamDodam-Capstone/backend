@@ -24,22 +24,22 @@ final class VoiceProcessRunner {
     private static final int LINUX_TOOL_FAILURE_EXIT_CODE = 137;
     private static final boolean LINUX = "Linux".equals(System.getProperty("os.name"));
 
-    /** 고정 인자로 실행하며 stdout 소비자가 없으면 전체 출력을 제한된 크기로 읽어 버린다. */
-    boolean run(List<String> command, long deadline, Consumer<String> stdout) {
-        return run(command, deadline, stdout, false);
+    /** framecrc 출력량은 검증한 트랙 수에 비례한다. 진단 출력과 줄 길이는 고정 한도를 유지한다. */
+    boolean run(List<String> command, long deadline, int outputStreams, Consumer<String> stdout) {
+        return run(command, deadline, stdout, false, (long) MAX_OUTPUT * outputStreams);
     }
 
     /** 첫 줄로 도구를 확인하고 이후 빌드 정보는 기존 총출력 한도 안에서 버린다. */
     boolean runCheckingFirstLine(List<String> command, long deadline, Predicate<String> matches) {
         var matched = new AtomicBoolean();
-        return run(command, deadline, line -> matched.set(matches.test(line)), true) && matched.get();
+        return run(command, deadline, line -> matched.set(matches.test(line)), true, MAX_OUTPUT) && matched.get();
     }
 
     /** 전체 스트림을 기한 안에 소비하고 종료 상태와 stderr를 확인한다. */
-    private boolean run(List<String> command, long deadline, Consumer<String> stdout, boolean firstLineOnly) {
+    private boolean run(List<String> command, long deadline, Consumer<String> stdout, boolean firstLineOnly, long stdoutLimit) {
         Process process = start(command, deadline);
-        var output = new FutureTask<>(() -> readOutput(process.getInputStream(), stdout, firstLineOnly));
-        var errors = new FutureTask<>(() -> readOutput(process.getErrorStream(), null, false));
+        var output = new FutureTask<>(() -> readOutput(process.getInputStream(), stdout, firstLineOnly, stdoutLimit));
+        var errors = new FutureTask<>(() -> readOutput(process.getErrorStream(), null, false, MAX_OUTPUT));
         try {
             process.getOutputStream().close();
             Thread.startVirtualThread(output);
@@ -105,13 +105,13 @@ final class VoiceProcessRunner {
     }
 
     /** 완료된 stdout 줄을 전달하고, 줄바꿈 없이 끝난 마지막 줄은 종료 상태 확인까지 보류한다. */
-    private StreamOutput readOutput(InputStream stream, Consumer<String> consumer, boolean firstLineOnly) throws IOException {
+    private StreamOutput readOutput(InputStream stream, Consumer<String> consumer, boolean firstLineOnly, long limit) throws IOException {
         try (var input = new BufferedInputStream(stream)) {
             byte[] line = consumer == null ? null : new byte[MAX_LINE];
             int length = 0;
-            int total = 0;
+            long total = 0;
             for (int value; (value = input.read()) != -1;) {
-                if (++total > MAX_OUTPUT) {
+                if (++total > limit) {
                     throw new VoiceValidationException(PROCESS_OUTPUT_LIMIT);
                 }
                 if (line == null) {

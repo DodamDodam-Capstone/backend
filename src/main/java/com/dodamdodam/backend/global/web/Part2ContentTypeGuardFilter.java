@@ -89,9 +89,8 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
         try {
             var type = MediaType.parseMediaType(contentType);
             if (voiceTurn) {
-                // Tomcat은 boundary*를 boundary와 같은 키로 해석한다.
                 return type.equalsTypeAndSubtype(MediaType.MULTIPART_FORM_DATA)
-                        && type.getParameter("boundary*") == null && VoiceMultipartHeaders.hasValidParameters(type);
+                        && VoiceMultipartHeaders.hasValidMultipartParameters(type);
             }
             return type.equalsTypeAndSubtype(MediaType.APPLICATION_JSON)
                     && (type.getCharset() == null || StandardCharsets.UTF_8.equals(type.getCharset()));

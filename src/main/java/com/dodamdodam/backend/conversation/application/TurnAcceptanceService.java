@@ -209,7 +209,10 @@ public class TurnAcceptanceService {
         }
         if (stored.view().status() == TurnStatus.PROCESSING && !checkedAt.isBefore(stored.processingDeadlineAt())) {
             closure.expireProcessing(conversationId, checkedAt);
-            return turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound).view();
+            stored = turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound);
+            // 만료 갱신도 대기할 수 있다. 마지막 업무 쿼리 뒤 세션 삭제와 순서를 확정하고 시각을 다시 읽는다.
+            authentication.requireCurrentStoredSessionWithKeyShare(sessionId, session);
+            requireAccepting(conversation, conversations.currentTime());
         }
         return stored.view();
     }
