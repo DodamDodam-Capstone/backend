@@ -456,6 +456,9 @@ class VoiceTurnPostTests {
         assertThatThrownBy(() -> transaction.execute(_ -> submissions.submit(session, fixture.sessionId(), fixture.childId(),
                 fixture.conversationId(), UUID.randomUUID(), audio, () -> validator.validate(audio))))
                 .isInstanceOf(IllegalTransactionStateException.class);
+        assertThatThrownBy(() -> transaction.execute(_ -> acceptance.verifyResponse(session, fixture.sessionId(),
+                fixture.childId(), fixture.conversationId(), UUID.randomUUID())))
+                .isInstanceOf(IllegalTransactionStateException.class);
 
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(validator, turns, context, gateway);
@@ -1480,6 +1483,7 @@ class VoiceTurnPostTests {
     @CsvSource({"true, false", "false, true", "true, true"})
     void rechecksAccessAfterWaitingForTimeoutUpdate(boolean deleteSession, boolean closeHours) throws Exception {
         var fixture = fixture(true);
+        var peer = linkedSession(fixture);
         var key = UUID.randomUUID();
         var token = csrf(fixture);
         var body = multipart(key, audio, "audio/webm", "");
@@ -1512,6 +1516,65 @@ class VoiceTurnPostTests {
             assertThat(response.headers().allValues("Set-Cookie")).noneMatch(value -> value.contains("Max-Age=31536000"));
         }
         assertThat(count(fixture)).isOne();
+        assertThat(state(fixture)).isEqualTo("FAILED");
+        assertThat(turnError(fixture)).isEqualTo("AI_TIMEOUT");
+        assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
+        assertThat(jdbc.queryForObject("SELECT completed_at FROM conversation_turns WHERE id = ?",
+                OffsetDateTime.class, turn)).isEqualTo(NOW.plusSeconds(21));
+        verify(gateway).request(any());
+
+        // 다른 세션이 원래 키를 재전송하지 않아도 바로 다음 발화를 접수할 수 있어야 한다.
+        var nextKey = UUID.randomUUID();
+        var next = post(peer, nextKey, audio);
+        if (closeHours) {
+            error(next, 403, "SERVICE_HOURS_CLOSED");
+            assertThat(count(fixture)).isOne();
+            verify(gateway).request(any());
+            return;
+        }
+        assertThat(next.statusCode()).as(next.body()).isEqualTo(202);
+        var data = JSON.readTree(next.body()).path("data");
+        assertThat(data.path("clientRequestId").stringValue()).isEqualTo(nextKey.toString());
+        assertThat(data.path("status").stringValue()).isEqualTo("PROCESSING");
+        var nextTurn = UUID.fromString(data.path("turnId").stringValue());
+        assertThat(nextTurn).isNotEqualTo(turn);
+        assertThat(jdbc.queryForList("""
+                SELECT id FROM conversation_turns WHERE conversation_id = ? AND
+                  ((sequence = 1 AND status = 'FAILED' AND error_code = 'AI_TIMEOUT')
+                  OR (sequence = 2 AND status = 'PROCESSING' AND client_request_id = ?))
+                ORDER BY sequence
+                """, UUID.class, fixture.conversationId(), nextKey)).containsExactly(turn, nextTurn);
+        assertThat(count(fixture)).isEqualTo(2);
+        verify(gateway, times(2)).request(any());
+    }
+
+    @Test
+    void rechecksLinkAfterTimeoutCommitBeforeReturningTurn() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        accepted(post(fixture, key, audio), fixture, key);
+        var turn = turnId(fixture);
+        doReturn(NOW.plusSeconds(21)).when(conversations).currentTime();
+        var unlink = new TransactionTemplate(transactions);
+        unlink.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        doAnswer(invocation -> {
+            var result = invocation.callRealMethod();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    unlink.executeWithoutResult(_ -> jdbc.update(
+                            "DELETE FROM conversation_session_links WHERE conversation_id = ?", fixture.conversationId()));
+                }
+            });
+            return result;
+        }).doCallRealMethod().when(AopTestUtils.<ConversationTurnRepository>getUltimateTargetObject(turns))
+                .findForUpdate(fixture.conversationId(), turn);
+
+        var response = post(fixture, key, audio);
+        error(response, 403, "CHILD_SESSION_REQUIRED");
+        assertThat(response.body()).doesNotContain(turn.toString(), "AI_TIMEOUT");
+        assertThat(state(fixture)).isEqualTo("FAILED");
+        assertThat(turnError(fixture)).isEqualTo("AI_TIMEOUT");
         verify(gateway).request(any());
     }
 

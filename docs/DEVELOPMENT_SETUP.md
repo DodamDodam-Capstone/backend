@@ -159,7 +159,7 @@ Java toolchain이 25를 선택하지만, 혼동을 줄이려면 IntelliJ Gradle 
 
 ### 3.4 음성 검증 도구
 
-로컬 실행과 테스트에는 FFmpeg 6 이상과 같은 배포판의 ffprobe가 필요합니다.
+로컬 실행과 테스트에는 FFmpeg 6 이상 및 해당 배포판의 ffprobe가 필요합니다.
 Windows에서는 [FFmpeg 다운로드 안내](https://ffmpeg.org/download.html)의 빌드를 풀고
 `bin`을 터미널·IDE의 PATH에 추가합니다. Ubuntu에서는 `sudo apt-get install ffmpeg`,
 macOS에서는 `brew install ffmpeg`를 사용할 수 있습니다.
@@ -210,10 +210,10 @@ Windows PowerShell에서는 `./gradlew`를 `.\gradlew.bat`로 바꿉니다. [Bac
 
 ## 4. 최초 설정
 
-저장소 루트에서 다음 순서로 진행합니다.
+저장소 루트에 `.env`가 없으면 `cp .env.example .env`로 만듭니다. 실행 전에 [§6](#6-환경변수와-비밀값)에 따라
+`SUMMARY_PROCESSING_TIMEOUT`과 `TURN_PROCESSING_TIMEOUT`을 양수로 설정합니다.
 
 ```bash
-cp .env.example .env
 ./gradlew clean check
 ./gradlew bootRun
 ```
@@ -848,7 +848,8 @@ JDK가 지원하지 않는 문자셋이 있더라도 다른 범위는 계속 검
 `ConversationActionResponseFilter`는 보안 체인이 인증 문맥을 유지하는 동안 요청의 로그인 문맥을 확인하고 성공 본문을 보관합니다.
 Spring Session이 필터 반환 시 JDBC 세션을 저장하고 `SessionCookieRenewalFilter`가 저장 세션을 조회한 뒤,
 `TurnAcceptanceService.verifyResponse()`가 기존 대화 잠금으로 저장 세션·소유권·이용시간·대화 상태·연결을 판정합니다.
-처리 기한이 지난 발화의 만료 갱신과 재조회가 끝난 뒤에는 저장 세션을 `FOR KEY SHARE`로 잠그고 세션과 이용 시간을 다시 확인합니다.
+처리 기한이 지난 발화는 `FAILED/AI_TIMEOUT`으로 먼저 커밋합니다. 이때만 새 트랜잭션에서 소유권·대화 상태·원래 발화·연결을
+다시 조회하고 저장 세션을 `FOR KEY SHARE`로 잠근 뒤 세션과 이용 시간을 확인합니다. 응답이 거절돼도 만료 결과는 유지됩니다.
 이 판정은 종료 요청의 대화 상태 전이와 같은 잠금을 사용합니다. 검증 트랜잭션이 끝난 뒤 외곽 응답에 최종 JSON을 써서
 응답 전송 중 DB 잠금을 해제한 상태를 유지합니다. 검증에 실패하면 기존 오류 형식을 사용하고 성공 본문과 인증 갱신 쿠키를 제거합니다.
 
@@ -1449,7 +1450,9 @@ REST API key를 client ID에 넣었는지, client secret 기능을 활성화했�
 - [ ] `./gradlew javaToolchains`에서 Java 25 JDK를 찾는다.
 - [ ] IntelliJ 자체 JBR은 변경하지 않았다.
 - [ ] Docker daemon과 Compose 명령이 정상이다.
+- [ ] `ffmpeg -version`과 `ffprobe -version`으로 FFmpeg 6 이상 및 해당 배포판의 ffprobe를 확인했다.
 - [ ] `.env.example`을 `.env`로 복사했다.
+- [ ] 요약과 발화 처리 기한을 양수로 설정했다.
 - [ ] 실제 Google 값(기존 Kakao 연동을 별도로 사용할 때만 Kakao 값)을 `.env`에 넣고 Git 추적 대상이 아님을 확인했다.
 - [ ] `./gradlew clean check`가 통과한다.
 - [ ] `/actuator/health`가 `UP`이다.

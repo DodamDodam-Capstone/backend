@@ -21,12 +21,13 @@ AWS 배포와 RAG·벡터 검색 구성은 현재 범위에 포함하지 않습�
 
 ## 빠른 시작
 
-필수 도구는 JDK 25와 Docker Desktop입니다. Oracle OpenJDK 25도 사용할 수 있으며,
-별도 Gradle 설치는 필요하지 않습니다. IntelliJ의 Project SDK와 Gradle JVM은 모두
-JDK 25로 맞춥니다.
+로컬 실행과 테스트에는 JDK 25, Docker Desktop, [FFmpeg 6 이상 및 해당 배포판의 ffprobe](docs/DEVELOPMENT_SETUP.md#34-음성-검증-도구)가 필요합니다.
+IntelliJ의 Project SDK와 Gradle JVM은 모두 JDK 25로 맞춥니다. Gradle은 저장소의 Wrapper를 사용합니다.
+
+`.env`가 없으면 `cp .env.example .env`로 만듭니다. [환경변수와 키 파일 안내](docs/DEVELOPMENT_SETUP.md#6-환경변수와-비밀값)에 따라
+두 처리 기한을 양수로 설정하고 API 호출에 필요한 키 파일을 준비합니다. P0 음성 발화 검증에는 `TURN_PROCESSING_TIMEOUT=20s`를 사용합니다.
 
 ```bash
-cp .env.example .env
 ./gradlew bootRun
 ```
 

@@ -193,28 +193,42 @@ public class TurnAcceptanceService {
         return Optional.empty();
     }
 
-    /** 전송 직전에 저장 세션·소유권·현재 연결을 확인하고 기한이 지난 대상만 조건부 만료한다. */
-    @Transactional
+    /** 전송이 거절돼도 이미 확인한 만료가 취소되지 않도록 갱신을 커밋한 뒤 접근 권한을 다시 확인한다. */
+    @Transactional(propagation = Propagation.NEVER)
     public TurnView verifyResponse(AuthenticatedSession session, String sessionId, UUID childId, UUID conversationId,
                                    UUID turnId) {
-        var conversation = lockOwnedConversation(session, sessionId, childId, conversationId);
-        requireAccepting(conversation, conversations.currentTime());
+        var response = Objects.requireNonNull(transaction.execute(_ ->
+                checkResponse(session, sessionId, childId, conversationId, turnId, false)));
+        if (response.isPresent()) {
+            return response.orElseThrow();
+        }
+        return Objects.requireNonNull(transaction.execute(_ ->
+                checkResponse(session, sessionId, childId, conversationId, turnId, true))).orElseThrow();
+    }
+
+    /** 원래 발화와 현재 연결을 잠그고, 만료를 갱신한 경우에만 응답 판정을 다음 트랜잭션으로 넘긴다. */
+    private Optional<TurnView> checkResponse(AuthenticatedSession session, String sessionId, UUID childId,
+                                             UUID conversationId, UUID turnId, boolean afterExpiration) {
+        var conversation = lockAcceptingConversation(session, sessionId, childId, conversationId);
         var stored = turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound);
         boolean linked = conversations.hasLinkForUpdate(session.securityContextId(), conversationId);
-        authentication.requireCurrentStoredSession(sessionId, session);
+        if (afterExpiration) {
+            authentication.requireCurrentStoredSessionWithKeyShare(sessionId, session);
+        } else {
+            authentication.requireCurrentStoredSession(sessionId, session);
+        }
         var checkedAt = conversations.currentTime();
         requireAccepting(conversation, checkedAt);
         if (!linked) {
             throw ConversationException.childSessionRequired();
         }
         if (stored.view().status() == TurnStatus.PROCESSING && !checkedAt.isBefore(stored.processingDeadlineAt())) {
-            closure.expireProcessing(conversationId, checkedAt);
-            stored = turns.findForUpdate(conversationId, turnId).orElseThrow(ConversationException::notFound);
-            // 만료 갱신도 대기할 수 있다. 마지막 업무 쿼리 뒤 세션 삭제와 순서를 확정하고 시각을 다시 읽는다.
-            authentication.requireCurrentStoredSessionWithKeyShare(sessionId, session);
-            requireAccepting(conversation, conversations.currentTime());
+            if (afterExpiration || closure.expireProcessing(conversationId, checkedAt) != 1) {
+                throw new IllegalStateException("잠근 발화의 만료를 확정할 수 없습니다.");
+            }
+            return Optional.empty();
         }
-        return stored.view();
+        return Optional.of(stored.view());
     }
 
     /** 아이 내용 경로의 ENDED→이용시간→CLOSING/날짜 경계 우선순위를 유지한다. */
