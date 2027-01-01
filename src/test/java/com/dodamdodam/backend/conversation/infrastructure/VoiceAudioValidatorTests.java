@@ -48,6 +48,13 @@ class VoiceAudioValidatorTests {
         assertThat(WebmHeader.declaredOpusTracks(audio)).isEqualTo(1);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"92", "ff"})
+    void permitsRootVoidBeforeSegment(String size) {
+        var bytes = HexFormat.of().parseHex(WEBM_HEADER + "ec80ec8100" + "18538067" + size + OPUS_TRACKS);
+        assertThat(WebmHeader.declaredOpusTracks(bytes)).isOne();
+    }
+
     @Test
     void permitsTrailingVoidOutsideSizedSegment() {
         byte[] audio = HexFormat.of().parseHex(WEBM_HEADER + "1853806792" + OPUS_TRACKS + "ec8100");
@@ -57,6 +64,10 @@ class VoiceAudioValidatorTests {
     @ParameterizedTest
     @ValueSource(strings = {
             "1a45dfa38b4282886d6174726f736b6118538067ff" + OPUS_TRACKS,
+            "1a45dfa38e4282847765626d4282847765626d18538067ff" + OPUS_TRACKS,
+            WEBM_HEADER + "ec8200",
+            WEBM_HEADER + "ecff18538067ff" + OPUS_TRACKS,
+            WEBM_HEADER + "1853806792" + OPUS_TRACKS + "ec8018538067ff" + OPUS_TRACKS,
             WEBM_HEADER + "1853806793" + OPUS_TRACKS,
             "1a45dfa3874282847765",
             WEBM_HEADER + "18538067ff1654ae6b80",

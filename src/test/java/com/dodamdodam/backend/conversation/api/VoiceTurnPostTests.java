@@ -66,6 +66,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -217,6 +218,41 @@ class VoiceTurnPostTests {
         // 같은 주소의 이전 테스트가 소비한 전역 예산을 다음 테스트에 넘기지 않는다.
         jdbc.update("DELETE FROM auth_rate_limits WHERE action = 'API_IP'");
         multipartRequests.clear();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"audio/wav", "application/xml", "text/plain", "application/json;q=0",
+            "application/json;q=0, */*;q=0.5", "application/*;q=0, */*;q=0.5", "application/*+json;q=0",
+            "application/json;charset=ISO-8859-1", "application/json;charset=UTF-8;q=0, application/json"})
+    void rejectsUnacceptableResponseBeforeAcceptingTurn(String accept) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var body = multipart(key, audio, "audio/webm", "");
+        var response = send(voiceUploadRequest(fixture, body, token, false).header(HttpHeaders.ACCEPT, accept));
+
+        // 406을 반환한 요청은 발화를 남기거나 재시도에서 기존 키로 취급되면 안 된다.
+        assertThat(response.statusCode()).as("Accept=%s, 저장한 발화 수=%d", accept, count(fixture)).isEqualTo(406);
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, turns, context, gateway);
+        assertUploadFilesCleaned();
+        accepted(post(fixture, key, audio), fixture, key);
+        verify(gateway).request(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"application/json", "*/*", "application/json;q=0.5, */*;q=0",
+            "application/json;charset=UTF-8", "application/json;charset=ISO-8859-1, application/json;q=0.5",
+            "application/json;charset=ISO-8859-1;q=0, application/json"})
+    void acceptsCompatibleJsonResponse(String accept) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var body = multipart(key, audio, "audio/webm", "");
+        var response = send(voiceUploadRequest(fixture, body, token, false).header(HttpHeaders.ACCEPT, accept));
+
+        accepted(response, fixture, key);
+        verify(gateway).request(any());
     }
 
     @ParameterizedTest
@@ -1434,6 +1470,52 @@ class VoiceTurnPostTests {
         verifyNoInteractions(context, gateway);
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"form-data", "form-data; name=\"\"", "attachment; name=\"button\"; filename=\"a.txt\""})
+    void rejectsPartsDiscardedByTomcatAndAllowsRetry(String disposition) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var header = disposition == null ? "" : "Content-Disposition: " + disposition + "\r\n";
+        var extra = "--" + BOUNDARY + "\r\n" + header + "Content-Type: text/plain\r\n\r\nclick\r\n";
+        var valid = multipart(key, audio, "audio/webm", "");
+        var first = new ByteArrayOutputStream();
+        first.writeBytes(extra.getBytes(StandardCharsets.US_ASCII));
+        first.writeBytes(valid);
+
+        assertBodyValidationError(sendVoiceUpload(fixture, multipart(key, audio, "audio/webm", extra), token, false));
+        assertBodyValidationError(sendVoiceUpload(fixture, first.toByteArray(), token, true));
+
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, turns, context, gateway);
+        verify(uploads, timeout(5000).times(2)).release();
+        assertUploadFilesCleaned();
+        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, valid, 4);
+    }
+
+    @Test
+    void ignoresBoundaryTextInsideAudioAndAfterClosingDelimiter() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var marker = ("--" + BOUNDARY + "\r\n").getBytes(StandardCharsets.US_ASCII);
+        // Void의 내부 문자열은 줄 시작에 없고, 종료 경계 뒤의 문자열은 epilogue다.
+        var bytes = paddedAudio(audio.length + 128);
+        System.arraycopy(marker, 0, bytes, audio.length + 10, marker.length);
+        var body = new ByteArrayOutputStream();
+        body.writeBytes("preamble\r\n".getBytes(StandardCharsets.US_ASCII));
+        body.writeBytes(multipart(key, bytes, "audio/webm", ""));
+        body.writeBytes(marker);
+
+        // 경계와 종료 기호가 여러 HTTP 청크로 나뉘어도 파트 수는 같다.
+        var payload = body.toByteArray();
+        var chunks = IntStream.range(0, payload.length).mapToObj(i -> new byte[] {payload[i]}).toList();
+        var request = voiceUploadRequest(fixture, payload, csrf(fixture), true)
+                .POST(HttpRequest.BodyPublishers.ofByteArrays(chunks));
+        accepted(send(request), fixture, key);
+        verify(gateway).request(any());
+    }
+
     @Test
     void rejectsExtraPartsInvalidPayloadAndOverLimitFileWithoutAcceptance() throws Exception {
         var fixture = fixture(true);
@@ -1840,6 +1922,43 @@ class VoiceTurnPostTests {
         assertUploadFilesCleaned();
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 4})
+    void acceptsWebmDocTypeWithTrailingZeros(int padding) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var bytes = audioWithDocType("webm" + "\0".repeat(padding));
+
+        accepted(post(fixture, key, bytes), fixture, key);
+
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(bytes);
+        verify(gateway).request(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"matroska", "webmX", "webm\0X", "web"})
+    void rejectsOtherDocTypesBeforeAcceptance(String docType) throws Exception {
+        var fixture = fixture(true);
+        error(post(fixture, UUID.randomUUID(), audioWithDocType(docType)), 415, "AUDIO_FORMAT_UNSUPPORTED");
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
+    /** FFmpeg 샘플에서 DocType과 이를 포함한 EBML 헤더의 1바이트 길이를 함께 갱신한다. */
+    private static byte[] audioWithDocType(String docType) {
+        int start = new String(audio, StandardCharsets.ISO_8859_1).indexOf("webm");
+        assertThat(start).isGreaterThan(5);
+        assertThat(audio[start - 1]).isEqualTo((byte) 0x84);
+        assertThat(audio[4] & 0x80).isEqualTo(0x80);
+        int delta = docType.length() - 4;
+        return ByteBuffer.allocate(audio.length + delta)
+                .put(audio, 0, start - 1).put((byte) (0x80 | docType.length()))
+                .put(docType.getBytes(StandardCharsets.US_ASCII))
+                .put(audio, start + 4, audio.length - start - 4)
+                .put(4, (byte) (audio[4] + delta)).array();
+    }
+
     @Test
     void rejectsWebmWithOpusAndVp8BeforeAcceptance(@TempDir Path directory) throws Exception {
         var mixed = encodeWebm(directory.resolve("audio-video-fixture.webm"), "0.15",
@@ -2116,8 +2235,12 @@ class VoiceTurnPostTests {
     }
 
     private HttpResponse<String> sendVoiceUpload(Fixture fixture, byte[] body, String csrf, boolean chunked) throws Exception {
-        return send(multipartRequest(fixture.path(), "POST", body, chunked)
-                .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + csrf).header("X-XSRF-TOKEN", csrf));
+        return send(voiceUploadRequest(fixture, body, csrf, chunked));
+    }
+
+    private HttpRequest.Builder voiceUploadRequest(Fixture fixture, byte[] body, String csrf, boolean chunked) {
+        return multipartRequest(fixture.path(), "POST", body, chunked)
+                .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + csrf).header("X-XSRF-TOKEN", csrf);
     }
 
     private void assertSaturated(Fixture fixture, UUID key, String csrf, AtomicInteger parts) throws Exception {

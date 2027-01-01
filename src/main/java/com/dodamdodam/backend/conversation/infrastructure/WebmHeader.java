@@ -22,13 +22,14 @@ final class WebmHeader {
     private static final int TRACK_TYPE = 0x83;
     private static final int CODEC_ID = 0x86;
     private static final int AUDIO_TRACK = 2;
+    private static final byte[] WEBM_DOC_TYPE = "webm".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] OPUS_CODEC = "A_OPUS".getBytes(StandardCharsets.US_ASCII);
     private static final long UNKNOWN_SIZE = -2;
 
     /** 하나의 WebM Segment에서 유효한 Opus 선언 수를 세고 검증 실패는 0으로 반환한다. */
     static int declaredOpusTracks(byte[] bytes) {
         var data = ByteBuffer.wrap(bytes);
-        if (!readWebmDocType(data) || readVint(data, true, 4) != SEGMENT) {
+        if (!readWebmDocType(data) || !skipRootVoid(data) || readVint(data, true, 4) != SEGMENT) {
             return 0;
         }
         long size = readVint(data, false, 8);
@@ -41,15 +42,13 @@ final class WebmHeader {
         }
         var segment = data.slice(data.position(), end - data.position());
         data.position(end);
-        return hasOnlyTrailingVoid(data) ? countSegmentTracks(segment) : 0;
+        return skipRootVoid(data) && !data.hasRemaining() ? countSegmentTracks(segment) : 0;
     }
 
-    /** 닫힌 Segment 뒤에는 루트 수준에서 허용된 Void 패딩만 읽는다. */
-    private static boolean hasOnlyTrailingVoid(ByteBuffer data) {
-        while (data.hasRemaining()) {
-            if (readVint(data, true, 4) != VOID) {
-                return false;
-            }
+    /** Segment 앞뒤에서 크기가 명시된 루트 Void만 건너뛴다. */
+    private static boolean skipRootVoid(ByteBuffer data) {
+        while (data.hasRemaining() && Byte.toUnsignedInt(data.get(data.position())) == VOID) {
+            data.get();
             int end = elementEnd(data, readVint(data, false, 8));
             if (end < 0) {
                 return false;
@@ -78,7 +77,7 @@ final class WebmHeader {
                 return false;
             }
             if (id == DOC_TYPE) {
-                if (webm || fieldEnd - header.position() != 4 || header.getInt() != 0x7765626D) {
+                if (webm || !matchesPaddedString(header, fieldEnd, WEBM_DOC_TYPE)) {
                     return false;
                 }
                 webm = true;
@@ -180,7 +179,7 @@ final class WebmHeader {
                 audio = true;
             }
             if (id == CODEC_ID) {
-                if (opus || !isOpusCodec(entry, end)) {
+                if (opus || !matchesPaddedString(entry, end, OPUS_CODEC)) {
                     return false;
                 }
                 opus = true;
@@ -203,12 +202,12 @@ final class WebmHeader {
         return value == AUDIO_TRACK;
     }
 
-    /** CodecID의 ASCII 값과 EBML에서 허용하는 끝의 0 패딩만 읽는다. */
-    private static boolean isOpusCodec(ByteBuffer data, int end) {
-        if (end - data.position() < OPUS_CODEC.length) {
+    /** DocType과 CodecID에서 정확한 ASCII 값 뒤의 0 패딩만 허용한다. */
+    private static boolean matchesPaddedString(ByteBuffer data, int end, byte[] value) {
+        if (end - data.position() < value.length) {
             return false;
         }
-        for (byte expected : OPUS_CODEC) {
+        for (byte expected : value) {
             if (data.get() != expected) {
                 return false;
             }
