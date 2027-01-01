@@ -220,8 +220,71 @@ class VoiceTurnPostTests {
         multipartRequests.clear();
     }
 
+    @Test
+    void ignoresUnsupportedProfileWhenRejectingRetryingAndReplayingTheSameTurn() throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var body = multipart(key, audio, "audio/webm", "");
+        var profile = "application/json;profile=\"urn:example:v2\";q=1";
+        var rejected = voiceUploadRequest(fixture, body, token, false)
+                .header(HttpHeaders.ACCEPT, profile + ", application/json;q=0");
+        var allowed = voiceUploadRequest(fixture, body, token, false)
+                .header(HttpHeaders.ACCEPT, profile + ", application/json;q=0.5");
+        var accesses = multipartRequests.watchRequest(fixture.path());
+
+        assertThat(send(rejected).statusCode()).isEqualTo(406);
+        assertThat(accesses.body().get()).isZero();
+        assertThat(accesses.partsAndParameters().get()).isZero();
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(validator, turns, context, gateway);
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
+
+        var first = accepted(send(allowed), fixture, key);
+        // 헤더를 여러 줄로 나눠도 기존 키의 응답을 거부하거나 재사용하는 기준은 같다.
+        var split = voiceUploadRequest(fixture, body, token, true).header(HttpHeaders.ACCEPT, profile);
+        assertThat(send(split.copy().header("accept", "application/json;q=0")).statusCode()).isEqualTo(406);
+        assertThat(accepted(send(split.header("accept", "application/json;q=0.5")), fixture, key)).isEqualTo(first);
+        assertThat(count(fixture)).isOne();
+        verify(validator).validate(audio);
+        verify(context).read(any());
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000).times(4)).release();
+        assertUploadFilesCleaned();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"application/json;charset=ISO-8859-1", "application/json;charset=UTF-16",
+            "application/json;profile=\"urn:example:v2\""})
+    void keepsJsonErrorsWhenOnlyTheFallbackRangeMatches(String preferred) throws Exception {
+        var fixture = fixture(true);
+        var token = csrf(fixture);
+        var accept = preferred + ", application/json;q=0.5";
+        var badKey = multipart("invalid", audio, "audio/webm", "");
+        var badType = multipart(UUID.randomUUID(), audio, "audio/ogg", "");
+
+        var validation = send(voiceUploadRequest(fixture, badKey, token, false).header(HttpHeaders.ACCEPT, accept));
+        var unsupported = send(voiceUploadRequest(fixture, badType, token, false).header(HttpHeaders.ACCEPT, accept));
+
+        error(validation, 400, "VALIDATION_FAILED");
+        error(unsupported, 415, "AUDIO_FORMAT_UNSUPPORTED");
+        for (var response : List.of(validation, unsupported)) {
+            var type = MediaType.parseMediaType(response.headers().firstValue(HttpHeaders.CONTENT_TYPE).orElseThrow());
+            assertThat(type.equalsTypeAndSubtype(MediaType.APPLICATION_JSON)).isTrue();
+            assertThat(type.getParameters().keySet()).isSubsetOf("charset");
+            assertThat(type.getCharset()).isIn(null, StandardCharsets.UTF_8);
+        }
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"audio/wav", "application/xml", "text/plain", "application/json;q=0",
+            "application/json;profile=\"urn:example:v2\"", "application/json;q=1;version=2, application/json;q=0",
+            "application/json;charset=UTF-8;profile=v1, application/json;q=0",
+            "application/*;level=1, */*;q=0", "*/*;version=2", "application/*+json, application/*;q=0",
+            "", ", ,", "application/json;q=1e0", "application/json;q=0.0001", "application/json;q=0;q=1",
             "application/json;q=0, */*;q=0.5", "application/*;q=0, */*;q=0.5", "application/*+json;q=0",
             "application/json;charset=ISO-8859-1", "application/json;charset=UTF-8;q=0, application/json"})
     void rejectsUnacceptableResponseBeforeAcceptingTurn(String accept) throws Exception {
@@ -232,7 +295,7 @@ class VoiceTurnPostTests {
         var response = send(voiceUploadRequest(fixture, body, token, false).header(HttpHeaders.ACCEPT, accept));
 
         // 406을 반환한 요청은 발화를 남기거나 재시도에서 기존 키로 취급되면 안 된다.
-        assertThat(response.statusCode()).as("Accept=%s, 저장한 발화 수=%d", accept, count(fixture)).isEqualTo(406);
+        assertThat(response.statusCode()).as("Accept=%s", accept).isEqualTo(406);
         assertThat(count(fixture)).isZero();
         verifyNoInteractions(validator, turns, context, gateway);
         assertUploadFilesCleaned();
@@ -241,7 +304,11 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"application/json", "*/*", "application/json;q=0.5, */*;q=0",
+    @ValueSource(strings = {"application/json", "*/*", "application/*", "application/json;q=0.5, */*;q=0",
+            "application/json;profile=\"a,b\";q=0, */*;q=0.1",
+            "application/json;charset=UTF-8;v=2;q=0, application/json;q=0.5",
+            "application/json;CHARSET=\"utf-8\";Q=0.001, application/json;q=0",
+            "application/json;q=0, application/*+json;q=0, application/json;charset=UTF-8;q=1.000",
             "application/json;charset=UTF-8", "application/json;charset=ISO-8859-1, application/json;q=0.5",
             "application/json;charset=ISO-8859-1;q=0, application/json"})
     void acceptsCompatibleJsonResponse(String accept) throws Exception {
@@ -815,6 +882,14 @@ class VoiceTurnPostTests {
 
         error(send(anonymous, body, token, true), 401, "AUTHENTICATION_REQUIRED");
         error(send(fixture, body, token, false), 403, "CSRF_INVALID");
+
+        // 응답 형식을 제공할 수 없어도 인증·CSRF 오류가 우선한다.
+        var accept = "application/json;profile=v2";
+        error(send(voiceUploadRequest(anonymous, body, token, false).header(HttpHeaders.ACCEPT, accept)),
+                401, "AUTHENTICATION_REQUIRED");
+        error(send(multipartRequest(fixture.path(), "POST", body, false)
+                .header(HttpHeaders.COOKIE, fixture.cookie() + "; XSRF-TOKEN=" + token)
+                .header(HttpHeaders.ACCEPT, accept)), 403, "CSRF_INVALID");
 
         assertVoiceUploadUnread(fixture, accesses);
     }

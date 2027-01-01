@@ -147,28 +147,32 @@ public class ConversationActionResponseFilter extends OncePerRequestFilter imple
                 });
     }
 
-    /** 인증 이후 MVC가 음성 파트를 읽기 전에 원본 보관 슬롯을 얻는다. */
+    /** 발화 POST는 인증 뒤 슬롯을 얻고 MVC가 파트를 읽기 전에 응답 형식을 확정한다. */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        boolean submitting = TURN.matches(request);
-        if (submitting) {
-            try {
-                uploads.acquire();
-            }
-            catch (VoiceValidationException busy) {
-                writeError(response, ApiErrorResponses.internalError(response));
-                return;
-            }
+        if (!TURN.matches(request)) {
+            filterResponse(request, response, chain, false);
+            return;
         }
         try {
-            filterResponse(request, response, chain, submitting);
+            uploads.acquire();
+        }
+        catch (VoiceValidationException busy) {
+            writeError(response, ApiErrorResponses.internalError(response));
+            return;
+        }
+        try {
+            var negotiated = VoiceTurnJsonRequest.negotiate(request);
+            if (negotiated == null) {
+                response.setStatus(HttpServletResponse.SC_NOT_ACCEPTABLE);
+                return;
+            }
+            filterResponse(negotiated, response, chain, true);
         }
         finally {
             // 지연 multipart 파싱과 DispatcherServlet의 파트 정리까지 같은 슬롯으로 보호한다.
-            if (submitting) {
-                uploads.release();
-            }
+            uploads.release();
         }
     }
 

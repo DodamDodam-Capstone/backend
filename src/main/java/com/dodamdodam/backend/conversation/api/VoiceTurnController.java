@@ -21,7 +21,6 @@ import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.tomcat.util.http.fileupload.impl.FileCountLimitExceededException;
@@ -30,13 +29,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.InsufficientAuthenticationException;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
@@ -71,11 +68,8 @@ class VoiceTurnController {
 
     /** 전송 헤더 검사를 통과한 요청에서 로그인 확인 뒤 원본 음성을 읽고 접수한다. */
     @PostMapping(value = ConversationActionResponseFilter.TURN_PATH, produces = MediaType.APPLICATION_JSON_VALUE)
-    ResponseEntity<Map<String, Accepted>> submit(HttpServletRequest request, @RequestHeader HttpHeaders headers,
-                                                  @PathVariable String childId, @PathVariable String conversationId) {
-        if (!acceptsJson(headers)) {
-            return ResponseEntity.status(HttpStatus.NOT_ACCEPTABLE).build();
-        }
+    ResponseEntity<Map<String, Accepted>> submit(HttpServletRequest request, @PathVariable String childId,
+                                                  @PathVariable String conversationId) {
         var session = authentication.requireAuthenticatedSession(request);
         var servletSession = request.getSession(false);
         if (servletSession == null) {
@@ -110,20 +104,6 @@ class VoiceTurnController {
         catch (VoiceValidationException failure) {
             throw mapVoiceFailure(failure);
         }
-    }
-
-    /** 접수 전에 최종 UTF-8 JSON 응답과 가장 구체적으로 일치하는 범위의 허용 여부를 확인한다. */
-    private boolean acceptsJson(HttpHeaders headers) {
-        var accepted = headers.getAccept();
-        return accepted.isEmpty() || accepted.stream()
-                .filter(type -> type.isCompatibleWith(MediaType.APPLICATION_JSON))
-                .filter(type -> type.getCharset() == null || StandardCharsets.UTF_8.equals(type.getCharset()))
-                .max(Comparator.comparing(MediaType::isConcrete)
-                        .thenComparing(type -> !type.isWildcardType())
-                        .thenComparing(type -> type.getCharset() != null)
-                        .thenComparingDouble(MediaType::getQualityValue))
-                .map(type -> type.getQualityValue() > 0)
-                .orElse(false);
     }
 
     /** 지연 파싱 실패로 남은 파트를 정리한 뒤 구조·크기·임시 저장 오류를 구분한다. */

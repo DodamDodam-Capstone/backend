@@ -836,6 +836,11 @@ DB 판정과 네트워크 전송을 하나의 원자적 작업으로 보장하�
 
 **음성 발화 POST 응답의 최종 검사**
 
+`ConversationActionResponseFilter`는 음성 발화 POST에서만 인증과 슬롯 확보 뒤, multipart 파싱 전에 `Accept`를 확인합니다.
+여러 헤더를 함께 읽고 UTF-8 JSON과 일치하는 범위 중 구체성이 높은 것을 우선합니다. 구체성이 같으면 높은 `q`를 사용합니다.
+빈 목록이나 잘못된 가중치, 허용되는 범위가 없는 요청은 `406`으로 거절하고 슬롯을 반환합니다.
+허용되면 MVC와 예외 처리기 모두 선택한 JSON을 사용하므로 다른 후보의 문자셋이나 프로필이 오류 응답에 섞이지 않습니다.
+
 `ConversationActionResponseFilter`는 보안 체인이 인증 문맥을 유지하는 동안 요청의 로그인 문맥을 확인하고 성공 본문을 보관합니다.
 Spring Session이 필터 반환 시 JDBC 세션을 저장하고 `SessionCookieRenewalFilter`가 저장 세션을 조회한 뒤,
 `TurnAcceptanceService.verifyResponse()`가 기존 대화 잠금으로 저장 세션·소유권·이용시간·대화 상태·연결을 판정합니다.

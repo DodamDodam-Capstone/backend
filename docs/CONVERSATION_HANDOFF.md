@@ -1116,7 +1116,7 @@ AI 호출 중에는 DB 트랜잭션·잠금을 유지하지 않는다. 응답 �
 | --- | --- |
 | 음성 입력 | WebM/Opus 실제 디코딩 검증. 파일당 10 MiB(10,485,760바이트) 이하, 음성 길이 30초 이하. `audio`와 `clientRequestId`만 허용한다. 파일명과 multipart boundary는 원본 해시 계산에서 제외한다. |
 | WebM 패딩 | `webm`과 `A_OPUS` 뒤의 0 바이트와 Segment 앞뒤의 유효한 Void를 허용한다. 파일 바이트는 그대로 해시하고 디코딩한다. |
-| 응답 형식 | `Accept`가 UTF-8 JSON 응답을 허용하지 않으면 접수 전에 `406`을 반환한다. 발화를 저장하거나 AI를 호출하지 않으며 같은 키로 다시 요청할 수 있다. |
+| 응답 형식 | `Accept`를 생략하면 UTF-8 JSON을 허용한다. 명시했다면 서버가 제공하는 매개변수와 일치하는 범위만 비교한다. 예를 들어 `profile`이 붙은 범위는 일반 JSON에 적용되지 않는다. 가장 구체적인 범위의 `q`가 0이거나 일치하는 범위가 없으면 저장·AI 호출 전에 `406`을 반환한다. 같은 키로 다시 요청할 수 있다. |
 | 파트 개수 | Tomcat이 이름 없는 파트를 생략하므로 업로드를 읽는 동안 원본 경계도 센다. 파서가 돌려준 개수와 다르면 `400 VALIDATION_FAILED`를 반환한다. |
 | 접수 순서 | 최상위 전송 형식·크기와 CSRF·로그인 확인 → 슬롯 확보 후 경로·파트 구조·UUID·바이트 한도 검증 및 해시 계산 → 잠금 후 접근·기존 키/해시·새 키의 처리 중 충돌 확인 → 충돌 없는 새 키의 잠금 밖 음성 검증 → 잠금 후 접근·키·충돌 재검사 및 최초 접수 커밋. |
 | 발화 처리 기한 | `TURN_PROCESSING_TIMEOUT=20s`를 명시한다. 최초 접수 시 계산한 `processing_deadline_at`을 AI에 전달하며 재전송 시에도 유지한다. 기한 도달 시 조건부 `FAILED/AI_TIMEOUT`을 적용한다. |
@@ -1145,6 +1145,7 @@ AI 호출 중에는 DB 트랜잭션·잠금을 유지하지 않는다. 응답 �
 주요 테스트:
 
 - [VoiceTurnPostTests](../src/test/java/com/dodamdodam/backend/conversation/api/VoiceTurnPostTests.java)
+- [VoiceTurnJsonRequestTests](../src/test/java/com/dodamdodam/backend/conversation/api/VoiceTurnJsonRequestTests.java)
 - [VoiceAudioValidatorTests](../src/test/java/com/dodamdodam/backend/conversation/infrastructure/VoiceAudioValidatorTests.java)
 - [VoiceAudioValidatorIntegrationTests](../src/test/java/com/dodamdodam/backend/conversation/infrastructure/VoiceAudioValidatorIntegrationTests.java)
 - [AiTurnContextServiceTests](../src/test/java/com/dodamdodam/backend/conversation/application/AiTurnContextServiceTests.java)
