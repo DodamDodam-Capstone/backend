@@ -181,7 +181,7 @@ class VoiceTurnController {
         return !directory.isDirectory() || !Files.isWritable(directory.toPath());
     }
 
-    /** 중복 파트와 종류를 확인한 뒤 원본 헤더의 선언·매개변수 개수와 타입·필드명을 검증한다. */
+    /** 중복 파트와 종류를 확인한 뒤 원본 헤더의 문법·선언 횟수와 파싱된 타입·필드명을 대조한다. */
     private Part requirePart(Collection<Part> parts, String name, boolean file) {
         var matches = parts.stream().filter(part -> part.getName().equals(name)).toList();
         if (matches.size() != 1 || (matches.getFirst().getSubmittedFileName() != null) != file) {
@@ -202,49 +202,11 @@ class VoiceTurnController {
         catch (IllegalArgumentException failure) {
             throw ConversationException.validation("body");
         }
-        if (!disposition.isFormData() || !name.equals(disposition.getName()) || !hasExpectedDispositionParameters(raw, file)) {
+        if (!disposition.isFormData() || !name.equals(disposition.getName())
+                || !VoiceMultipartHeaders.hasExpectedDispositionParameters(raw, file)) {
             throw ConversationException.validation(name);
         }
         return part;
-    }
-
-    /** 파서가 값을 합치기 전 원본에서 인용부 밖의 name과 파일명 선언을 센다. */
-    private boolean hasExpectedDispositionParameters(String header, boolean file) {
-        int parameterStart = header.indexOf(';') + 1;
-        if (parameterStart == 0) {
-            return false;
-        }
-
-        int names = 0;
-        int filenames = 0;
-        boolean quoted = false;
-        for (int end = parameterStart; end <= header.length(); end++) {
-            if (end < header.length()) {
-                char character = header.charAt(end);
-                if (quoted && character == '\\') {
-                    end++;
-                    continue;
-                }
-                if (character == '"') {
-                    quoted = !quoted;
-                }
-                if (quoted || character != ';') {
-                    continue;
-                }
-            }
-
-            int equals = header.indexOf('=', parameterStart, end);
-            if (equals >= 0) {
-                var parameter = header.substring(parameterStart, equals).trim();
-                if ("name".equalsIgnoreCase(parameter)) {
-                    names++;
-                } else if ("filename".equalsIgnoreCase(parameter) || "filename*".equalsIgnoreCase(parameter)) {
-                    filenames++;
-                }
-            }
-            parameterStart = end + 1;
-        }
-        return names == 1 && filenames == (file ? 1 : 0);
     }
 
     /** 생략 가능하거나 단일 text/plain인 키 헤더를 확인하고, UUID 읽기 실패는 저장소 장애로 처리한다. */
@@ -277,14 +239,14 @@ class VoiceTurnController {
         }
     }
 
-    /** MIME 파라미터는 허용하고 와일드카드와 다른 타입은 거부한다. */
+    /** 파트의 MIME 타입이 정확히 일치하고 모든 매개변수 값이 완전할 때만 허용한다. */
     private boolean hasMediaType(String contentType, MediaType expected) {
         if (contentType == null) {
             return false;
         }
         try {
             var actual = MediaType.parseMediaType(contentType);
-            return actual.equalsTypeAndSubtype(expected);
+            return actual.equalsTypeAndSubtype(expected) && VoiceMultipartHeaders.hasValidParameters(actual);
         }
         catch (IllegalArgumentException failure) {
             return false;

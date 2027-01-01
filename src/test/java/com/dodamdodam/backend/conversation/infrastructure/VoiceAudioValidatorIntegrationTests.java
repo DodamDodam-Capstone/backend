@@ -119,7 +119,9 @@ class VoiceAudioValidatorIntegrationTests {
     @Test
     void rejectsMatroskaOpusAndWebmVorbis() throws Exception {
         rejected(audio("matroska", "libopus", 4_800, false), INVALID_AUDIO);
-        byte[] vorbis = audio("webm", "libvorbis", 4_800, false);
+        // libvorbis가 없는 배포판에서도 실제 Vorbis를 생성하도록 2채널 전용 내장 인코더를 사용한다.
+        byte[] vorbis = media("webm", false, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                "-t", "0.1", "-c:a", "vorbis", "-strict", "experimental");
         assertThat(WebmHeader.declaredOpusTracks(vorbis)).isZero();
         rejected(vorbis, INVALID_AUDIO);
     }

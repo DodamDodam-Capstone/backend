@@ -150,6 +150,8 @@ class VoiceTurnPostTests {
     private static final String KEY_DISPOSITION = "form-data; name=\"clientRequestId\"";
     private static final String AUDIO_DISPOSITION = "form-data; name=\"audio\"; filename=\"test.webm\"";
     private static final String CONFLICTING_AUDIO_TYPES = "audio/webm\r\ncOnTeNt-TyPe: audio/ogg";
+    private static final String UNCLOSED_PARAMETER = "; ext=\"x\\\"";
+    private static final String THREE_BACKSLASHES = "; ext=\"x\\\\\\\"";
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
     private static byte[] audio;
@@ -217,8 +219,9 @@ class VoiceTurnPostTests {
         multipartRequests.clear();
     }
 
-    @Test
-    void realUploadCommitsBeforeMockAndReplaysBeforeDecoding() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/webm" + UNCLOSED_PARAMETER})
+    void realUploadCommitsBeforeMockAndReplaysBeforeDecoding(String invalidType) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
         var gatewayTransactionState = new AtomicReference<List<Boolean>>();
@@ -246,12 +249,12 @@ class VoiceTurnPostTests {
                 .containsExactly(false, false, false);
         doReturn(NOW.plusSeconds(4)).when(conversations).currentTime();
         var token = csrf(fixture);
-        var replayBody = multipart(key, audio, CONFLICTING_AUDIO_TYPES, "");
+        var replayBody = multipart(key, audio, invalidType, "");
         var retry = send(fixture, replayBody, token, true);
         assertThat(accepted(retry, fixture, key)).isEqualTo(first);
-        error(send(fixture, multipart(key, new byte[] {1, 2, 3}, CONFLICTING_AUDIO_TYPES, ""), token, true),
+        error(send(fixture, multipart(key, new byte[] {1, 2, 3}, invalidType, ""), token, true),
                 409, "IDEMPOTENCY_CONFLICT");
-        error(send(fixture, multipart(UUID.randomUUID(), audio, CONFLICTING_AUDIO_TYPES, ""), token, true),
+        error(send(fixture, multipart(UUID.randomUUID(), audio, invalidType, ""), token, true),
                 409, "TURN_IN_PROGRESS");
 
         assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
@@ -815,17 +818,20 @@ class VoiceTurnPostTests {
 
         assertVoiceHeaderRejected(send(request), fixture, accesses);
 
-        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, body);
+        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, body, 2);
     }
 
     @ParameterizedTest
     @NullSource
     @ValueSource(strings = {
+            VOICE_CONTENT_TYPE + UNCLOSED_PARAMETER, VOICE_CONTENT_TYPE + THREE_BACKSLASHES,
+            VOICE_CONTENT_TYPE + "; ext='a/b'", "multipart/form-data; boundary=",
+            VOICE_CONTENT_TYPE + "; BoUnDaRy=other",
             "multipart/form-data; boundary*=UTF-8''" + BOUNDARY,
             "multipart/form-data; boundary=other-boundary; BoUnDaRy*=UTF-8''" + BOUNDARY,
             "multipart/form-data; boundary*=UTF-8''other-boundary; boundary=" + BOUNDARY
     })
-    void rejectsMissingVoiceContentTypeOrExtendedBoundaryBeforeReadingUpload(String type) throws Exception {
+    void rejectsInvalidVoiceContentTypeBeforeReadingUpload(String type) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
         var token = csrf(fixture);
@@ -834,7 +840,34 @@ class VoiceTurnPostTests {
 
         assertVoiceHeaderRejected(send(fixture, body, token, true, type), fixture, accesses);
 
-        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, body);
+        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, body, 2);
+    }
+
+    @Test
+    void malformedVoiceParameterPrecedesSizeAndCsrf() throws Exception {
+        var fixture = fixture(true);
+        var accesses = multipartRequests.watchRequest(fixture.path());
+        var token = csrf(fixture);
+        for (int size : new int[] {0, 11 * 1024 * 1024 + 1}) {
+            var response = send(fixture, new byte[size], token, false, VOICE_CONTENT_TYPE + UNCLOSED_PARAMETER);
+            assertVoiceHeaderRejected(response, fixture, accesses);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "\\\\", "\\\\\\\\", "\\\"", "; part=demo"})
+    void acceptsCompleteQuotedParametersOnRequestAndBothParts(String suffix) throws Exception {
+        var fixture = fixture(true);
+        var key = UUID.randomUUID();
+        var parameter = "; ext=\"x" + suffix + "\"";
+        var body = multipart(key.toString(), audio, "audio/webm" + parameter, "",
+                KEY_DISPOSITION + parameter, AUDIO_DISPOSITION + parameter, "Content-Type: text/plain" + parameter + "\r\n");
+
+        accepted(send(fixture, body, csrf(fixture), true, VOICE_CONTENT_TYPE + parameter), fixture, key);
+
+        verify(gateway).request(any());
+        verify(uploads, timeout(5000)).release();
+        assertUploadFilesCleaned();
     }
 
     @Test
@@ -1504,6 +1537,26 @@ class VoiceTurnPostTests {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
+            "clientRequestId|" + KEY_DISPOSITION + "; ext=\"bad",
+            "clientRequestId|" + KEY_DISPOSITION + UNCLOSED_PARAMETER,
+            "audio|form-data; name=\"audio\"; filename=\"t.webm",
+            "audio|form-data; name=audio; filename=",
+            "audio|form-data; name=audio; filename*=",
+            "audio|form-data; name=audio; filename=bad value",
+            "audio|form-data; name=audio; filename=\"x\"junk",
+            "audio|" + AUDIO_DISPOSITION + "; ext=\"bad",
+            "audio|" + AUDIO_DISPOSITION + "; ext=\"bad\\",
+            "audio|" + AUDIO_DISPOSITION + "; =x",
+            "audio|" + AUDIO_DISPOSITION + "; bad key=x",
+            "audio|" + AUDIO_DISPOSITION + "; ext=",
+            "audio|" + AUDIO_DISPOSITION + "; ext='a/b'"
+    })
+    void rejectsMalformedDispositionParametersAndAllowsRetry(String field, String disposition) throws Exception {
+        assertInvalidDispositionAndRetry(field, disposition);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
             "clientRequestId|form-data; name=clientRequestId; name*=UTF-8''other",
             "audio|form-data; name=audio; name*=UTF-8''other; filename=test.webm"
     })
@@ -1532,17 +1585,7 @@ class VoiceTurnPostTests {
         verify(uploads).acquire();
         verify(uploads).release();
 
-        var valid = multipart(key, audio, "audio/webm", "");
-        var first = accepted(send(fixture, valid, token, true), fixture, key);
-        var firstDeadline = deadline(fixture);
-        doReturn(NOW.plusSeconds(4)).when(conversations).currentTime();
-        assertThat(accepted(send(fixture, valid, token, true), fixture, key)).isEqualTo(first);
-        assertThat(deadline(fixture)).isEqualTo(firstDeadline);
-        assertThat(count(fixture)).isOne();
-        verify(validator).validate(audio);
-        verify(gateway).request(any());
-        verify(uploads, timeout(5000).times(3)).release();
-        assertUploadFilesCleaned();
+        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, multipart(key, audio, "audio/webm", ""), 3);
     }
 
     @ParameterizedTest
@@ -1550,6 +1593,8 @@ class VoiceTurnPostTests {
             "FoRm-DaTa; name=\"clientRequestId\"|FoRm-DaTa; name=\"audio\"; filename=\"t.webm\"",
             "form-data \t; \tname=\"clientRequestId\"|form-data\t ;\t name=\"audio\" \t;\tfilename=\"t.webm\"",
             "|form-data; filename=\"t.webm\"; name=\"audio\"",
+            "|form-data; name=\"audio\"; filename=\"\"",
+            "|form-data; name=\"audio\"; filename=\"녹음.webm\"",
             "|form-data; name=\"audio\"; filename=\"clip; name=demo.webm\"",
             "|form-data; name=\"audio\"; filename=\"clip\\\"; name=demo\\\\take.webm\"",
             "|form-data; name=\"audio\"; filename*=UTF-8''clip%3Btake.webm",
@@ -1585,6 +1630,7 @@ class VoiceTurnPostTests {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
+            "text/plain" + UNCLOSED_PARAMETER + "|", "text/plain" + THREE_BACKSLASHES + "|", "text/plain; ext='a/b'|",
             "application/json|", "application/octet-stream|", "text/*|", "text/plain; charset=|",
             "text/plain, application/json|", "''|", "text/plain|application/json", "text/plain|TeXt/PLAIN"
     })
@@ -1592,6 +1638,7 @@ class VoiceTurnPostTests {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
         var token = csrf(fixture);
+        var filesAtRelease = uploadFilesAtSlotRelease();
         var invalid = secondType == null ? multipartWithKeyContentTypes(key, type)
                 : multipartWithKeyContentTypes(key, type, secondType);
 
@@ -1603,28 +1650,23 @@ class VoiceTurnPostTests {
         assertThat(fields.path(0).path("field").stringValue()).isEqualTo("clientRequestId");
         verifyNoInteractions(validator, turns, context, gateway);
         assertThat(count(fixture)).isZero();
+        assertThat(filesAtRelease.get(5, TimeUnit.SECONDS)).isZero();
         verify(uploads).acquire();
         verify(uploads, timeout(5000)).release();
         assertUploadFilesCleaned();
 
-        var valid = multipartWithKeyContentTypes(key, "text/plain");
-        var acceptedTurn = accepted(send(fixture, valid, token, true), fixture, key);
-        assertThat(accepted(send(fixture, valid, token, true), fixture, key)).isEqualTo(acceptedTurn);
-        assertThat(count(fixture)).isOne();
-        verify(validator).validate(audio);
-        verify(context).read(any());
-        verify(gateway).request(any());
-        verify(uploads, timeout(5000).times(3)).release();
-        assertUploadFilesCleaned();
+        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, multipartWithKeyContentTypes(key, "text/plain"), 3);
     }
 
     @ParameterizedTest
     @NullSource
-    @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/ogg\r\ncontent-type: audio/webm"})
-    void rejectsConflictingOrMissingAudioContentTypeBeforeDecodingAndAllowsRetry(String type) throws Exception {
+    @ValueSource(strings = {CONFLICTING_AUDIO_TYPES, "audio/ogg\r\ncontent-type: audio/webm",
+            "audio/webm; codecs=\"opus\\\"", "audio/webm" + THREE_BACKSLASHES, "audio/webm; ext='a/b'"})
+    void rejectsInvalidAudioContentTypeBeforeDecodingAndAllowsRetry(String type) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
         var token = csrf(fixture);
+        var filesAtRelease = uploadFilesAtSlotRelease();
 
         var rejected = send(fixture, multipart(key, audio, type, ""), token, true);
 
@@ -1637,16 +1679,12 @@ class VoiceTurnPostTests {
         verify(turns, never()).insertProcessing(any(), any(), any(), anyString(), anyInt(), any(), any());
         verifyNoInteractions(context, gateway);
         assertThat(count(fixture)).isZero();
+        assertThat(filesAtRelease.get(5, TimeUnit.SECONDS)).isZero();
         verify(uploads).acquire();
         verify(uploads, timeout(5000)).release();
         assertUploadFilesCleaned();
 
-        accepted(send(fixture, multipart(key, audio, "audio/webm", ""), token, true), fixture, key);
-        assertThat(count(fixture)).isOne();
-        verify(validator).validate(audio);
-        verify(gateway).request(any());
-        verify(uploads, timeout(5000).times(2)).release();
-        assertUploadFilesCleaned();
+        assertVoiceUploadAcceptedAndReplayed(fixture, key, token, multipart(key, audio, "audio/webm", ""), 3);
     }
 
     @ParameterizedTest
@@ -2058,7 +2096,8 @@ class VoiceTurnPostTests {
         assertUploadFilesCleaned();
     }
 
-    private void assertVoiceUploadAcceptedAndReplayed(Fixture fixture, UUID key, String token, byte[] body) throws Exception {
+    private void assertVoiceUploadAcceptedAndReplayed(Fixture fixture, UUID key, String token, byte[] body,
+                                                       int expectedReleases) throws Exception {
         var first = accepted(send(fixture, body, token, true), fixture, key);
         var firstDeadline = deadline(fixture);
         doReturn(NOW.plusSeconds(4)).when(conversations).currentTime();
@@ -2066,8 +2105,9 @@ class VoiceTurnPostTests {
         assertThat(deadline(fixture)).isEqualTo(firstDeadline);
         assertThat(count(fixture)).isOne();
         verify(validator).validate(audio);
+        verify(context).read(any());
         verify(gateway).request(any());
-        verify(uploads, timeout(5000).times(2)).release();
+        verify(uploads, timeout(5000).times(expectedReleases)).release();
         assertUploadFilesCleaned();
     }
 

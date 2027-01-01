@@ -1,5 +1,6 @@
 package com.dodamdodam.backend.global.web;
 
+import com.dodamdodam.backend.conversation.api.VoiceMultipartHeaders;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import com.dodamdodam.backend.global.error.ApiErrorResponses;
 import jakarta.servlet.FilterChain;
@@ -89,7 +90,8 @@ public class Part2ContentTypeGuardFilter extends OncePerRequestFilter {
             var type = MediaType.parseMediaType(contentType);
             if (voiceTurn) {
                 // Tomcat은 boundary*를 boundary와 같은 키로 해석한다.
-                return type.equalsTypeAndSubtype(MediaType.MULTIPART_FORM_DATA) && type.getParameter("boundary*") == null;
+                return type.equalsTypeAndSubtype(MediaType.MULTIPART_FORM_DATA)
+                        && type.getParameter("boundary*") == null && VoiceMultipartHeaders.hasValidParameters(type);
             }
             return type.equalsTypeAndSubtype(MediaType.APPLICATION_JSON)
                     && (type.getCharset() == null || StandardCharsets.UTF_8.equals(type.getCharset()));
