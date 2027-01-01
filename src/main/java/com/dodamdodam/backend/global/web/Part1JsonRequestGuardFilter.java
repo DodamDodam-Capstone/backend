@@ -41,6 +41,9 @@ public class Part1JsonRequestGuardFilter extends OncePerRequestFilter {
             .matcher(HttpMethod.POST, "/api/v1/auth/password-resets");
     private static final RequestMatcher PIN_SETUP = PathPatternRequestMatcher.withDefaults()
             .matcher(HttpMethod.POST, "/api/v1/guardian/pin");
+    // PIN 재설정 요청도 CSRF 검사 전에 본문 크기와 형식을 검사한다.
+    private static final RequestMatcher PIN_RESET = PathPatternRequestMatcher.withDefaults()
+            .matcher(HttpMethod.POST, "/api/v1/guardian/pin/reset");
     private static final RequestMatcher PIN_UNLOCK = PathPatternRequestMatcher.withDefaults()
             .matcher(HttpMethod.POST, "/api/v1/guardian/unlock");
     private static final RequestMatcher LOGIN = PathPatternRequestMatcher.withDefaults()
@@ -59,7 +62,8 @@ public class Part1JsonRequestGuardFilter extends OncePerRequestFilter {
             return false;
         }
         return !BODYLESS_POST.matches(request) && !CHILDREN.matches(request) && !EMAIL.matches(request)
-            && !EMAIL_VERIFY.matches(request) && !PIN_SETUP.matches(request) && !PIN_UNLOCK.matches(request)
+            && !EMAIL_VERIFY.matches(request) && !PIN_SETUP.matches(request)
+            && !PIN_RESET.matches(request) && !PIN_UNLOCK.matches(request)
             && !LOGIN.matches(request) && !PASSWORD_RESET.matches(request);
     }
 
