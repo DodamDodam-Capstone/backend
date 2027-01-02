@@ -53,7 +53,6 @@ public class CommonApiExceptionHandler {
                     response, "VALIDATION_FAILED", "입력값을 확인해 주세요.",
                     List.of(new FieldError(field, "유효하지 않은 값입니다."))));
         }
-        return ResponseEntity.internalServerError().body(ApiErrorResponses.body(
-                response, "INTERNAL_ERROR", "요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.", List.of()));
+        return ApiErrorResponses.internalError(response);
     }
 }

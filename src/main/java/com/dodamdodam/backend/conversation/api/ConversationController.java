@@ -48,7 +48,7 @@ public class ConversationController {
     public ResponseEntity<Map<String, StartConversationResult>> start(HttpServletRequest request,
             @PathVariable String childId, @RequestBody JsonNode body) {
         var prepared = prepareStart(request, childId, body);
-        var outcome = conversations.create(prepared.session(), prepared.childId(), prepared.input());
+        var outcome = conversations.create(prepared.session(), prepared.childId(), prepared.input(), requireSessionId(request));
         ConversationStartResponseFilter.protect(request, prepared.session(), prepared.childId(),
                 prepared.input().clientRequestId(), outcome.result().conversationId());
         var bodyData = Map.of("data", outcome.result());
@@ -80,16 +80,22 @@ public class ConversationController {
         return result instanceof EndPendingReceipt ? ResponseEntity.accepted().body(body) : ResponseEntity.ok(body);
     }
 
-    /** 이어하기와 종료 모두 기존 로그인과 세션을 확인한 뒤 경로 식별자를 검증한다. */
-    private PreparedAction prepareAction(HttpServletRequest request, String childId, String conversationId) {
-        var current = authentication.requireAuthenticatedSession(request);
+    /** 잠금 대기 후에도 요청을 시작한 저장 세션을 대조하며 새 세션을 만들지 않는다. */
+    private String requireSessionId(HttpServletRequest request) {
         var session = request.getSession(false);
         if (session == null) {
             throw new InsufficientAuthenticationException("로그인이 필요합니다.");
         }
+        return session.getId();
+    }
+
+    /** 이어하기와 종료 모두 기존 로그인과 세션을 확인한 뒤 경로 식별자를 검증한다. */
+    private PreparedAction prepareAction(HttpServletRequest request, String childId, String conversationId) {
+        var current = authentication.requireAuthenticatedSession(request);
+        var sessionId = requireSessionId(request);
         var child = StartConversationRequest.parseChildId(childId);
         var conversation = StartConversationRequest.parseUuid(conversationId, "conversationId");
-        return new PreparedAction(current, child, conversation, session.getId());
+        return new PreparedAction(current, child, conversation, sessionId);
     }
 
     /** 인증→구조→소유권 순서로 검증한 내부 입력을 준비하며 성공 응답이나 ID를 만들지 않는다. */

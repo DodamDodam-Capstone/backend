@@ -15,7 +15,7 @@
 <a id="section-9"></a>
 ## 9. 오류와 FE 복구
 
-오류 envelope는 closed ApiError다. ACTIVE_CONVERSATION_EXISTS만 별도 closed schema로 activeConversationId를 추가한다. 일반 ApiError에 임의 필드를 넣지 않는다. requestId는 서버 추적 UUID이며 clientRequestId와 다르다. 메시지/fields에 민감 원문을 복사하지 않는다.
+오류 본문은 closed ApiError를 따른다. 음성 발화 POST의 406에는 본문이 없다. ACTIVE_CONVERSATION_EXISTS만 별도 closed schema로 activeConversationId를 추가한다. 일반 ApiError에 임의 필드를 넣지 않는다. requestId는 서버 추적 UUID이며 clientRequestId와 다르다. 메시지/fields에 민감 원문을 복사하지 않는다.
 
 | 상태·코드 | 처리 |
 | --- | --- |
@@ -27,11 +27,12 @@
 |403 CHILD_SESSION_REQUIRED | 당일08\~24 ACTIVE만 명시 resume. ENDED는 새 세션 복구 불가 |
 |403 SERVICE_HOURS_CLOSED | 아이 입력/내용/음성 차단·Home 이용시간 표시 |
 |404 RESOURCE_NOT_FOUND | 부재·타인·리소스 조합 오류를 구분 노출하지 않음 |
+|406 본문 없음 | 음성 발화 POST에서 JSON 파싱을 생략하고 `X-Request-ID`로 추적한다. `Accept`를 생략하거나 `application/json`으로 바꿔 같은 키와 파일로 재시도한다. |
 |409 ACTIVE_CONVERSATION_EXISTS | activeConversationId로 당일 resume |
 |409 CONVERSATION_ENDED | 해당 종료 대화의 내용 복원·같은 시작 키 재사용 불가. 서비스 시간 안 새 키로 새 대화 가능 |
 |409 CONVERSATION_CLOSING | 입력·본문·음성 차단, 새 시작 대기. 기존 적격 연결은 동일 end 재확인, 새 로그인은 Home 재조회 |
 |202 EndPendingReceipt | Retry-After≥1 후 동일 end를 재확인. 완료200 뒤 홈으로 이동, 본문 복원 없음 |
-|409 TURN_IN_PROGRESS | 새 발화 키 접수와 기존 PROCESSING 충돌. 이미 접수된 키 유지 |
+|409 TURN_IN_PROGRESS | 전송·구조·접근 검사 후 새 키가 기존 PROCESSING과 충돌하면 오디오 파트 MIME·디코딩·길이 검사 전에 반환한다. 기존 발화 ID·요청 키·기한을 유지한다. |
 |409 IDEMPOTENCY_CONFLICT | 같은 키에 다른 파일. 기존 요청 복구 또는 새 녹음에 새 키 |
 |409 PIN_ALREADY_SET / PIN_NOT_SET / CHILD_LIMIT_REACHED / ACCOUNT_ALREADY_EXISTS | 실제 계정 상태에 맞는 설정·로그인·목록 흐름 사용 |
 |409 PASSWORD_RESET_NOT_AVAILABLE | 기존 비밀번호가 있는 계정에서만 재설정 가능. 토큰 미소비·기존 만료 유지 |
@@ -40,6 +41,7 @@
 |415 UNSUPPORTED_MEDIA_TYPE / AUDIO_FORMAT_UNSUPPORTED | 요청 Content-Type과 실제 디코딩 가능한 형식 확인 |
 |422 STT_NO_SPEECH | 이미 FAILED 저장된 최초 동기 결과. 다시 녹음하면 새 키 |
 |429 RATE_LIMITED | Retry-After 이후 재시도. 폐기된 challenge는 대기로 살아나지 않음 |
+|500 INTERNAL_ERROR | 음성 발화 업로드 슬롯 포화 및 내부 처리 장애는 기존 공통 서버 오류로 처리한다. `ApiError`의 `requestId`로 추적하며 응답에 내부 원인을 노출하지 않는다. |
 |502 AI_UPSTREAM_FAILED /504 AI_TIMEOUT | 접수 turn은FAILED. TTS실패도audio=null·허용텍스트만. 같은 키는 저장된 결과 |
 |503 AUTH_STATE_UNAVAILABLE / EMAIL_DELIVERY_UNAVAILABLE | 보안 상태 확인/메일 전달 장애. 권한 우회 없이 복구 안내 |
 

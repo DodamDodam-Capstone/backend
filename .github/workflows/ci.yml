@@ -70,6 +70,13 @@ jobs:
           github.event.pull_request.head.repo.id == github.event.repository.id &&
           startsWith(github.head_ref, 'dependabot/gradle/development/gradle-wrapper-')
         run: python3 .github/scripts/dependabot_merge.py prepare
+      - name: Install FFmpeg for voice validation tests
+        if: steps.build.outputs.system == 'gradle'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
       - name: Gradle checks
         if: steps.build.outputs.system == 'gradle'
         run: ./gradlew clean check --no-daemon

@@ -3,6 +3,7 @@ package com.dodamdodam.backend.conversation.infrastructure;
 import com.dodamdodam.backend.conversation.application.AllowedTextPolicy.AllowedText;
 import com.dodamdodam.backend.conversation.domain.TextVisibility;
 import com.dodamdodam.backend.conversation.domain.TurnStatus;
+import com.dodamdodam.backend.conversation.dto.AiTurnMetadata.PreviousTurn;
 import com.dodamdodam.backend.conversation.dto.TurnView;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import java.time.OffsetDateTime;
@@ -69,6 +70,27 @@ public class ConversationTurnRepository {
                 """, TURN_ROW, conversationId);
         }
         catch (DataAccessException | ConversionException failure) {
+            throw new ConversationException(failure);
+        }
+    }
+
+    /** 현재 발화 이전의 허용문만 필드별로 골라 순번대로 읽으며 실패 발화의 허용문도 포함한다. */
+    public List<PreviousTurn> listAiHistory(UUID conversationId, int acceptedSequence) {
+        // 저장·표시를 모두 허용한 원문 또는 가공문만 해당 visibility로 저장된다.
+        try {
+            return jdbc.query("""
+                    SELECT sequence,
+                        CASE WHEN child_text_visibility IN ('VISIBLE', 'REDACTED') THEN child_text END AS child_text,
+                        CASE WHEN reply_text_visibility IN ('VISIBLE', 'REDACTED') THEN reply_text END AS reply_text
+                    FROM conversation_turns
+                    WHERE conversation_id = ? AND sequence < ?
+                        AND ((child_text_visibility IN ('VISIBLE', 'REDACTED') AND child_text IS NOT NULL)
+                            OR (reply_text_visibility IN ('VISIBLE', 'REDACTED') AND reply_text IS NOT NULL))
+                    ORDER BY sequence ASC
+                    """, (row, _) -> new PreviousTurn(row.getInt("sequence"), row.getString("child_text"),
+                    row.getString("reply_text")), conversationId, acceptedSequence);
+        }
+        catch (DataAccessException failure) {
             throw new ConversationException(failure);
         }
     }

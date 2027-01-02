@@ -40,6 +40,7 @@ Part 2는 아이 Home, 음성 대화의 수명, AI 연동, 허용 결과 저장,
 - [ ] 두 탭·여러 서버 시작/종료 경합·처리 실패·재시작·late callback에 중복 행/AI 실행/요약 시도가 없는지 확인한다.
 - [ ] 복수 기존 유효 연결만 CLOSING 확인 및 endedAt+600초 미만 receipt, 새 로그인·정확한 만료 equality·경계 재설정 거부를 확인한다.
 - [ ] 동일 파일/동일 키·다른 파일·202 이후 FAILED·STT 무음·TTS 전체 실패·별도 음성 허용과 404/410을 확인한다.
+- [ ] 전송·구조·접근 검사를 통과한 새 키는 다른 발화가 PROCESSING이면 음성 파트 MIME·디코딩·길이 검사 전에 `409 TURN_IN_PROGRESS`를 반환한다. 충돌이 없을 때는 미지원 MIME·손상은 `415`, 길이 초과는 `400`으로 처리한다. 음성 검증 후에는 접근·키·충돌을 다시 검사한다.
 - [ ] 응답 직전 수동 종료·자정·로그아웃·password reset으로 무효화돼도 허용 저장과 아이 결과 전달을 분리한다.
 - [ ] 실제 FE 녹음→BE 디코딩→AI→브라우저 재생, D13·D14 형식/시간/용량/허용 계약과 D17 운영·보관을 별도 시험한다.
 
@@ -73,7 +74,9 @@ flowchart TD
 <!-- diagram: req-part2-voice-flow -->
 ```mermaid
 flowchart TD
-    Audio[음성과 clientRequestId] --> Access[로그인 CSRF 소유권 시간 상태 연결 검사]
+    Audio[음성과 clientRequestId] --> Transport[전송 형식·크기, CSRF·로그인 검사]
+    Transport --> Parts[업로드 슬롯 확보, 경로·파트·UUID·바이트 크기 검사 및 해시 계산]
+    Parts --> Access[잠금 후 소유권·세션·시간·상태·연결 검사]
     Access -->|거부| Error[공통 권한 또는 종료 오류]
     Access -->|허용| Key{기존 키}
     Key -->|있음| Hash{같은 파일 바이트 hash}
@@ -81,7 +84,11 @@ flowchart TD
     Hash -->|예| Previous[기존 PROCESSING 202 또는 완료 200]
     Key -->|없음| Busy{다른 PROCESSING}
     Busy -->|있음| Wait[409 TURN_IN_PROGRESS]
-    Busy -->|없음| Save[음성 검증 및 PROCESSING 접수 커밋]
+    Busy -->|없음| Validate[잠금 밖 음성 파트 MIME·디코딩·길이 검증]
+    Validate -->|실패| Invalid[400 길이 초과 또는 415 미지원·손상]
+    Validate -->|성공| RecheckNew[다시 잠그고 접근·기존 키·처리 중 충돌 재검사]
+    RecheckNew -->|신규 접수 가능| Save[PROCESSING 최초 접수 커밋]
+    RecheckNew -->|기존 키 또는 거부| Resolved[기존 결과 또는 해당 오류 반환]
     Save --> AI[잠금 밖 AI 1회 시도]
     AI --> Filter[필드별 저장 AND 표시 허용 검사]
     Filter --> Commit[PROCESSING 및 원래 deadline 조건부 저장]

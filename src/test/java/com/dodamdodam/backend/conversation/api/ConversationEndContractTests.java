@@ -123,6 +123,7 @@ class ConversationEndContractTests {
 
     @BeforeEach
     void prepare() throws Exception {
+        jdbc.update("DELETE FROM auth_rate_limits WHERE action = 'API_IP'");
         var accountId = createAccount();
         childId = createChild(accountId);
         // 미연결 오류를 피하도록 대화 시작과 종료에 같은 로그인 문맥을 사용한다.
@@ -509,6 +510,47 @@ class ConversationEndContractTests {
         } finally {
             responseGate.reset();
         }
+    }
+
+    @Test
+    @Timeout(30)
+    void rechecksEndRecoveryAfterCookieRenewalLookup() throws Exception {
+        var ended = beginEnd();
+        assertThat(ended.status()).isEqualTo("ENDED");
+        var until = ended.endedAt().plusSeconds(600);
+        doReturn(until.minusNanos(1_000)).when(repository).currentTime();
+        var before = snapshot();
+        // 조회 시작 시 유효했던 권한도 응답 전에 복구 기한에 도달하면 만료된다.
+        var response = CookieRenewalGate.send(sessions, sessionId, httpEnd(HttpRequest.BodyPublishers.noBody()),
+                client -> doReturn(until).when(repository).currentTime());
+
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertErrorBody(response.body(), response.headers().firstValue("X-Request-ID").orElseThrow(),
+                "CHILD_SESSION_REQUIRED");
+        assertThat(response.headers().allValues("Set-Cookie")).noneMatch(value -> value.startsWith("JSESSIONID="));
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    @Test
+    @Timeout(30)
+    void refreshesPendingEndAfterCookieRenewalLookup() throws Exception {
+        var turn = acceptAt(START.plusSeconds(1), UUID.randomUUID());
+        doReturn(START.plusSeconds(2)).when(repository).currentTime();
+        var call = httpEnd(HttpRequest.BodyPublishers.noBody());
+        var response = CookieRenewalGate.send(sessions, sessionId, call, client -> {
+            assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?",
+                    String.class, conversationId)).isEqualTo("CLOSING");
+            doReturn(START.plusSeconds(3)).when(repository).currentTime();
+            var text = new AllowedTextPolicy().select(TextVisibility.VISIBLE, true, true, "known-test-text");
+            assertThat(results.succeed(turn.completionPermit().orElseThrow(), text, null).changed()).isTrue();
+        });
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.headers().firstValue("Retry-After")).isEmpty();
+        Map<String, Object> body = json.readerFor(Map.class)
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(response.body());
+        assertThat(body).isEqualTo(Map.of("data", Map.of("conversationId", conversationId.toString(),
+                "status", "ENDED", "endedAt", "2026-10-03T09:00:03+09:00", "summaryStatus", "PENDING")));
     }
 
     private HttpRequest httpEnd(HttpRequest.BodyPublisher body) {

@@ -7,6 +7,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.net.HttpCookie;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
@@ -16,6 +17,8 @@ import org.springframework.session.Session;
 import org.springframework.session.web.http.CookieSerializer;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.ContentCachingResponseWrapper;
+import org.springframework.web.util.WebUtils;
 
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 2)
@@ -32,19 +35,34 @@ public class SessionCookieRenewalFilter extends OncePerRequestFilter {
         this.authentication = authentication;
     }
 
-    /** 응답 커밋 직전과 미커밋 반환 시점에 한 번만 쿠키 갱신을 시도한다. */
+    /** 보관한 본문을 세션 저장과 쿠키 갱신 뒤에 검증한다. 갱신 필터가 없으면 바로 검증한다. */
+    public static void afterRenewal(ContentCachingResponseWrapper cached, DeferredResponse writer) throws IOException {
+        var renewal = WebUtils.getNativeResponse(cached, RenewalResponse.class);
+        if (renewal == null) {
+            writer.write();
+            return;
+        }
+        if (renewal.deferred != null) {
+            throw new IllegalStateException("이미 보류한 응답이 있습니다.");
+        }
+        renewal.deferred = () -> {
+            // 이미 반환한 보안·세션 필터의 커밋 콜백을 다시 실행하지 않고 같은 본문 캐시를 사용한다.
+            cached.setResponse(renewal.response);
+            writer.write();
+        };
+    }
+
+    /** 일반 응답은 커밋 콜백에서, 보관된 응답은 하위 필터 반환 후 갱신한다. */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        // Spring Session의 native 저장/쿠키 기록 후, 실제 응답 커밋 전에 갱신한다.
-        filterChain.doFilter(request, new OnCommittedResponseWrapper(response) {
-            @Override
-            protected void onResponseCommitted() {
-                renew(request, response);
-            }
-        });
+        var wrapped = new RenewalResponse(request, response);
+        filterChain.doFilter(request, wrapped);
         if (!response.isCommitted()) {
             renew(request, response);
+            if (wrapped.deferred != null) {
+                wrapped.deferred.write();
+            }
         }
     }
 
@@ -76,6 +94,32 @@ public class SessionCookieRenewalFilter extends OncePerRequestFilter {
         var value = new CookieSerializer.CookieValue(request, response, sessionId);
         value.setCookieMaxAge(31536000);
         cookies.writeCookieValue(value);
+    }
+
+    /** 갱신 후 바깥 응답에 최종 검증 결과만 쓴다. */
+    @FunctionalInterface
+    public interface DeferredResponse {
+        void write() throws IOException;
+    }
+
+    /** 일반 응답의 커밋 콜백과 보관 응답의 요청별 전송 작업을 유지한다. */
+    private final class RenewalResponse extends OnCommittedResponseWrapper {
+        private final HttpServletRequest request;
+        private final HttpServletResponse response;
+        private @Nullable DeferredResponse deferred;
+
+        /** Spring Session과 보안 필터 바깥의 응답으로 쿠키를 기록한다. */
+        private RenewalResponse(HttpServletRequest request, HttpServletResponse response) {
+            super(response);
+            this.request = request;
+            this.response = response;
+        }
+
+        /** 하위 커밋 콜백이 일반 응답을 전송할 때 기존 쿠키 갱신 정책을 적용한다. */
+        @Override
+        protected void onResponseCommitted() {
+            renew(request, response);
+        }
     }
 
     /** MVC가 소비하지 않고 외곽 필터의 본문 초기화·401 변환으로 넘겨야 하는 재검사 실패다. */

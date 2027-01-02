@@ -11,6 +11,8 @@ import com.dodamdodam.backend.auth.session.SessionLifecycleService;
 import com.dodamdodam.backend.child.api.ChildExceptionHandler;
 import com.dodamdodam.backend.conversation.application.ConversationEndService;
 import com.dodamdodam.backend.conversation.application.ConversationResumeService;
+import com.dodamdodam.backend.conversation.application.TurnAcceptanceService;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceUploadAdmission;
 import com.dodamdodam.backend.conversation.domain.ConversationStatus;
 import com.dodamdodam.backend.conversation.domain.SummaryStatus;
 import com.dodamdodam.backend.conversation.dto.EndConversationResult;
@@ -60,6 +62,7 @@ class ConversationEndResponseFilterTests {
     private final JsonMapper json = JsonMapper.builder().build();
     private final ConversationActionResponseFilter filter = new ConversationActionResponseFilter(
             new SecurityFilterProperties(), authentication, resumes, ends,
+            mock(TurnAcceptanceService.class), mock(VoiceUploadAdmission.class),
             new ChildExceptionHandler(), new ConversationExceptionHandler(), json);
     private final MockHttpServletRequest request = new MockHttpServletRequest("POST", PATH);
     private final MockHttpServletResponse response = new MockHttpServletResponse() {

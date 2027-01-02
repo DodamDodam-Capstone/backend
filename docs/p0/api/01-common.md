@@ -26,7 +26,7 @@
 | 인증 | HttpOnly 세션 쿠키. JSESSIONID·Spring Session JDBC를 공통 기준으로 사용. FE `credentials` 포함, 운영 Secure 및 실제 SameSite/CORS/origin은 배포 환경과 확정 |
 | CSRF | 공개 인증을 포함한 모든 POST는 `X-XSRF-TOKEN`. 최초 진입·로그인·로그아웃 후 GET auth/csrf로 재획득. OAuth GET은 state/nonce |
 | 성공 | `{ "data": ... }`. 201은 Location, 204는 본문 없음. CSRF 응답·OAuth 302·음성 GET 바이너리만 예외 |
-| 오류 | `{ "error": { "code", "message", "requestId", "fields" } }`. fields는 `{field,reason}` 배열, 없으면 `[]`. ACTIVE_CONVERSATION_EXISTS 오류만 activeConversationId 확장 |
+| 오류 | `{ "error": { "code", "message", "requestId", "fields" } }`. fields는 `{field,reason}` 배열, 없으면 `[]`. ACTIVE_CONVERSATION_EXISTS 오류만 activeConversationId 확장. [음성 발화 POST](07-voice.md#section-7-4)의 `406`은 본문 없이 공통 헤더를 반환한다. |
 | 헤더 | 명세된 모든 응답에 `Cache-Control: no-store`와 `X-Request-ID` 적용(공개 인증·실패·204·302·바이너리 포함). error.requestId는 같은 추적 ID. 429는 초 단위 `Retry-After`(최소 1) |
 | ID·시각 | 모든 업무 ID·clientRequestId UUID 문자열. 날짜 YYYY-MM-DD. 시각 YYYY-MM-DDTHH:mm:ss+09:00, DB timestamptz. 이메일 인증번호·토큰의 만료 시각은 600초 기한을 보존하도록 소수 초를 최대 6자리까지 허용한다. 외부 시각은 같은 순간을 KST로 변환 |
 | NULL | 응답 명세에 있는 null 필드를 생략하지 않음. 요청은 허용한다고 명시한 경우만 null. 현재 요청 DTO에는 null 허용 필드 없음 |

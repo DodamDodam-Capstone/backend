@@ -8,6 +8,8 @@ import com.dodamdodam.backend.child.api.ChildExceptionHandler;
 import com.dodamdodam.backend.child.exception.ChildException;
 import com.dodamdodam.backend.conversation.application.ConversationEndService;
 import com.dodamdodam.backend.conversation.application.ConversationResumeService;
+import com.dodamdodam.backend.conversation.application.TurnAcceptanceService;
+import com.dodamdodam.backend.conversation.infrastructure.VoiceUploadAdmission;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.http.HttpServletResponse;
@@ -51,6 +53,7 @@ class ConversationResumeResponseFilterTests {
         var security = new SecurityFilterProperties();
         security.setOrder(-170);
         filter = new ConversationActionResponseFilter(security, authentication, resumes, ends,
+                mock(TurnAcceptanceService.class), mock(VoiceUploadAdmission.class),
                 new ChildExceptionHandler(), new ConversationExceptionHandler(), json);
         request.setSession(new MockHttpSession(null, "current"));
         response.setHeader("X-Request-ID", "request-id");

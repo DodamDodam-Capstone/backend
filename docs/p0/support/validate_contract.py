@@ -527,6 +527,16 @@ def main(api_only=False):
     response_case('submitVoiceTurn', '200', pending_body, False)
     response_case('submitVoiceTurn', '202', pending_body, False)
     response_case('submitVoiceTurn', '200', failed_body, True)
+    voice_post = next(o for _, _, o in operations if o['operationId'] == 'submitVoiceTurn')
+    # JSON을 받을 수 없는 요청에는 공통 오류 본문도 보내지 않는다.
+    assert 'content' not in deref(voice_post['responses']['406'])
+    voice_encoding = voice_post['requestBody']['content']['multipart/form-data']['encoding']
+    assert voice_encoding['clientRequestId']['contentType'] == 'text/plain'
+    assert voice_encoding['audio']['contentType'] == 'audio/webm'
+    internal_error = {'code': 'INTERNAL_ERROR', 'message': '요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.',
+                      'requestId': '99999999-9999-4999-8999-999999999999', 'fields': []}
+    response_case('submitVoiceTurn', '500', {'error': internal_error}, True)
+    response_case('submitVoiceTurn', '500', {'error': dict(internal_error, code='AUDIO_FORMAT_UNSUPPORTED')}, False)
     response_case('getVoiceTurn', '200', pending_body, True)
 
     conversation = {'conversationId': '33333333-3333-4333-8333-333333333333',

@@ -51,7 +51,9 @@ class Part1JsonRequestGuardTests {
     @ParameterizedTest
     @NullSource
     @ValueSource(strings = {"text/plain", "application/problem+json", "application/*", "*/*", "not a media type",
-            "application/json;charset=ISO-8859-1", "application/json;charset=unknown-charset", ""})
+            "application/json;charset=ISO-8859-1", "application/json;charset=unknown-charset",
+            "application/json;charset='UTF-8'", "application/json;charset =UTF-8", "application/json;charset= UTF-8",
+            "application/json;ext=\"abc\\\"", "application/json;ext='a/b'", ""})
     void unsupportedMediaTypeRejected(String type) throws Exception {
         for (var path : new String[]{CHILDREN, LOGOUT}) {
             var request = request(path, "{}");
@@ -61,7 +63,8 @@ class Part1JsonRequestGuardTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"application/json", "application/json;charset=UTF-8", "APPLICATION/JSON;charset=utf-8"})
+    @ValueSource(strings = {"application/json", "application/json;charset=UTF-8", "APPLICATION/JSON;charset=utf-8",
+            "application/json; ext=\"x = y\""})
     void acceptsJsonWithImplicitOrExplicitUtf8(String type) throws Exception {
         var request = request(CHILDREN, "{}");
         request.setContentType(type);

@@ -89,15 +89,7 @@ public class ConversationEndService {
                 session.securityContextId()
         );
 
-        try {
-            children.requireChildAccessForUpdate(session.accountId(), childId);
-        } catch (ChildException failure) {
-            // 잠금 대기 중 세션이 무효화되었다면 미소유·미존재 응답보다 인증 오류를 우선한다.
-            if ("RESOURCE_NOT_FOUND".equals(failure.code())) {
-                requireCurrent(session, sessionId);
-            }
-            throw failure;
-        }
+        children.requireChildAccessForUpdate(session.accountId(), childId, () -> requireCurrent(session, sessionId));
 
         var state = closureRepository.findForUpdate(childId, conversationId);
         requireCurrent(session, sessionId);

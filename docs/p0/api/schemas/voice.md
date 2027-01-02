@@ -38,12 +38,12 @@
     "clientRequestId": {
       "type": "string",
       "format": "uuid",
-      "description": "multipart text part. 전송 재시도는 같은 키·같은 파일, 새 녹음은 새 UUID."
+      "description": "UUID 문자열 파트. Content-Type은 생략하거나 text/plain을 사용한다. charset은 생략하거나 UTF-8 또는 US-ASCII를 사용한다. 재전송은 같은 키·같은 파일, 새 녹음은 새 UUID를 사용한다."
     },
     "audio": {
       "type": "string",
       "format": "binary",
-      "description": "필수 음성 파일. 텍스트/버튼 발화는 받지 않는다."
+      "description": "필수 WebM/Opus 음성 파일. 파트 Content-Type은 audio/webm이며 codecs를 명시하면 대소문자를 구분하지 않고 opus 또는 \"opus\"만 허용한다. 텍스트/버튼 발화는 받지 않는다."
     }
   },
   "required": [
@@ -52,7 +52,7 @@
   ],
   "additionalProperties": false,
   "x-owner": "Part 2",
-  "description": "multipart audio+clientRequestId 두필드만. 실제 audio바이트 SHA-256 소문자hex64; 파일명/boundary/clientRequestId 제외. 실제파일디코딩검사. 의미있는추가처리옵션은P0없음. MIME/codec/용량/시간한도는D13/14대기."
+  "description": "multipart는 audio와 clientRequestId 두 필드만 허용한다. 해시는 실제 audio 바이트의 SHA-256 소문자 hex64이며 파일명·boundary·키를 제외한다. 기존 키와 처리 중 발화 충돌을 확인한 뒤 접수 가능한 새 키의 실제 파일을 디코딩한다. 추가 처리 옵션은 P0 범위에서 제외하며 MIME·코덱·용량·시간 한도는 D13·D14에서 확정한다."
 }
 ```
 

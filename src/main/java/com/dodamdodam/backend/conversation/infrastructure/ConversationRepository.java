@@ -1,10 +1,12 @@
 package com.dodamdodam.backend.conversation.infrastructure;
 
 import com.dodamdodam.backend.conversation.domain.ConversationServiceHours.ServiceWindow;
+import com.dodamdodam.backend.conversation.dto.AiTurnMetadata.PreviousSummary;
 import com.dodamdodam.backend.conversation.dto.StartConversationResult;
 import com.dodamdodam.backend.conversation.exception.ConversationException;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
@@ -33,6 +35,29 @@ public class ConversationRepository {
     public OffsetDateTime currentTime() {
         try {
             return jdbc.queryForObject("SELECT clock_timestamp()", (row, _) -> row.getObject(1, OffsetDateTime.class));
+        }
+        catch (DataAccessException failure) {
+            throw new ConversationException(failure);
+        }
+    }
+
+    /** 문맥 스냅샷에서 같은 아이의 이전 READY 요약을 대화 시작 최신순으로 최대 세 개 읽는다. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public List<PreviousSummary> listPreviousReadySummaries(UUID childId, UUID conversationId) {
+        // READY에 저장된 허용 주제와 요약만 전송 대상으로 삼는다.
+        try {
+            return jdbc.query("""
+                    SELECT previous.topic, previous.summary
+                    FROM conversations current_session
+                    JOIN conversations previous ON previous.child_id = current_session.child_id
+                        AND previous.started_at <= current_session.started_at AND previous.id <> current_session.id
+                    WHERE current_session.id = ? AND current_session.child_id = ?
+                        AND previous.status = 'ENDED' AND previous.summary_status = 'READY'
+                        AND btrim(previous.topic) <> '' AND btrim(previous.summary) <> ''
+                    ORDER BY previous.started_at DESC, previous.id DESC
+                    LIMIT 3
+                    """, (row, _) -> new PreviousSummary(row.getString("topic"), row.getString("summary")),
+                    conversationId, childId);
         }
         catch (DataAccessException failure) {
             throw new ConversationException(failure);

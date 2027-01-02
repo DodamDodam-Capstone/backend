@@ -248,6 +248,40 @@ class ConversationResumeServiceTests {
                 .containsExactly(started.owner().securityContextId());
     }
 
+    @ParameterizedTest
+    @CsvSource({"false,OWNER", "true,OWNER", "false,DELETED", "true,DELETED"})
+    @Timeout(25)
+    void deletedSessionWinsOverMissingResourceAfterLockWait(boolean verifying, String change) throws Exception {
+        if (verifying) {
+            service.resume(login, started.childId(), started.id(), sessionId);
+        }
+        var before = links(started.id());
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var pending = transaction.execute(_ -> {
+                if ("OWNER".equals(change)) {
+                    var other = UUID.randomUUID();
+                    jdbc.update("INSERT INTO accounts (id, email) VALUES (?, ?)", other, other + "@example.invalid");
+                    jdbc.update("UPDATE children SET account_id = ? WHERE id = ?", other, started.childId());
+                } else {
+                    jdbc.update("DELETE FROM conversation_session_links WHERE conversation_id = ?", started.id());
+                    jdbc.update("DELETE FROM conversations WHERE id = ?", started.id());
+                }
+                var request = worker.submit(() -> assertThrows(InsufficientAuthenticationException.class, () -> {
+                    if (verifying) {
+                        service.verifyResumeResponse(login, started.childId(), started.id(), sessionId);
+                    } else {
+                        service.resume(login, started.childId(), started.id(), sessionId);
+                    }
+                }));
+                awaitBlockedResume();
+                sessions.deleteById(sessionId);
+                return request;
+            });
+            pending.get(10, TimeUnit.SECONDS);
+        }
+        assertThat(links(started.id())).isEqualTo("OWNER".equals(change) ? before : List.of());
+    }
+
     private void awaitBlockedResume() {
         var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < deadline) {
@@ -258,7 +292,7 @@ class ConversationResumeServiceTests {
                 return;
             }
         }
-        throw new AssertionError("이어하기가 종료 트랜잭션의 잠금을 기다리지 않았습니다.");
+        throw new AssertionError("이어하기가 다른 트랜잭션의 잠금을 기다리지 않았습니다.");
     }
 
     private void assertRejectedWithoutBinding(String code) {

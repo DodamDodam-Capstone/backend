@@ -62,6 +62,20 @@ public class AuthenticatedSessionService {
         return validateCurrentStoredSession(sessionId, expected).stored();
     }
 
+    /** 기존 업무 잠금을 모두 획득한 Tx에서 저장 세션을 잠근 뒤 기존 인증 검사를 적용한다. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Session requireCurrentStoredSessionWithKeyShare(String sessionId, AuthenticatedSession expected) {
+        try {
+            if (!transactionalSessions.lockForKeyShare(sessionId)) {
+                throw new InsufficientAuthenticationException("로그인이 필요합니다.");
+            }
+        }
+        catch (DataAccessException | TransactionException failure) {
+            throw new AuthStateUnavailableException(failure);
+        }
+        return requireCurrentStoredSession(sessionId, expected);
+    }
+
     /** 기존 업무 Tx에서 저장 세션 조회 후 문맥을 검증한 DB 시각을 반환하며 새 Tx·커넥션을 열지 않는다. */
     @Transactional(propagation = Propagation.MANDATORY)
     public OffsetDateTime requireCurrentStoredSessionCheckedAt(String sessionId, AuthenticatedSession expected) {

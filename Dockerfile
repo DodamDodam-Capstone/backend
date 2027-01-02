@@ -2,7 +2,7 @@ FROM eclipse-temurin:25-jdk AS build
 
 WORKDIR /workspace
 
-COPY gradlew gradlew.bat build.gradle.kts settings.gradle.kts gradle.properties ./
+COPY gradlew gradlew.bat build.gradle.kts settings.gradle.kts gradle.properties VERSION ./
 COPY gradle ./gradle
 RUN ./gradlew dependencies --no-daemon
 
@@ -11,7 +11,13 @@ RUN ./gradlew bootJar --no-daemon
 RUN cp build/libs/*.jar application.jar
 RUN java -Djarmode=tools -jar application.jar extract --layers --destination extracted
 
-FROM eclipse-temurin:25-jre
+FROM eclipse-temurin:25-jre AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && ffmpeg -version >/dev/null \
+    && ffprobe -version >/dev/null \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /application
 

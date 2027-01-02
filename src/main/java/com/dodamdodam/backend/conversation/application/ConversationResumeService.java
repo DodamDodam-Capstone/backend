@@ -49,7 +49,8 @@ public class ConversationResumeService {
         var conversation = lockConversation(
                 session,
                 childId,
-                conversationId
+                conversationId,
+                sessionId
         );
 
         requireResumable(session, sessionId, conversation);
@@ -94,7 +95,8 @@ public class ConversationResumeService {
         var conversation = lockConversation(
                 session,
                 childId,
-                conversationId
+                conversationId,
+                sessionId
         );
 
         requireResumable(session, sessionId, conversation);
@@ -116,19 +118,20 @@ public class ConversationResumeService {
     private StoredConversation lockConversation(
             AuthenticatedSession session,
             UUID childId,
-            UUID conversationId) {
+            UUID conversationId,
+            String sessionId) {
         security.requireCurrentContextForUpdate(
                 session.accountId(),
                 session.securityContextId()
         );
 
-        children.requireChildAccessForUpdate(
-                session.accountId(),
-                childId
-        );
-
-        return repository.findForUpdate(childId, conversationId)
-                .orElseThrow(ChildException::notFound);
+        // 잠금 대기 중 저장 세션이 삭제되면 자녀·대화의 미존재보다 인증 실패를 우선한다.
+        Runnable recheck = () -> authentication.requireCurrentStoredSession(sessionId, session);
+        children.requireChildAccessForUpdate(session.accountId(), childId, recheck);
+        return repository.findForUpdate(childId, conversationId).orElseThrow(() -> {
+            recheck.run();
+            return ChildException.notFound();
+        });
     }
 
     /** 동일 트랜잭션에서 잠근 로그인 문맥과 대화의 이어하기 가능 상태를 다시 확인한다. */

@@ -45,7 +45,7 @@ public class ChildHomeService {
     public ChildHome getHome(AuthenticatedSession session, UUID childId, String sessionId) {
         // 계정→보안 문맥→아이→대화→발화→연결 순서로 필요한 행만 잠근다.
         security.requireCurrentContextForUpdate(session.accountId(), session.securityContextId());
-        children.requireChildAccessForUpdate(session.accountId(), childId);
+        children.requireChildAccessForUpdate(session.accountId(), childId, () -> requireCurrentSession(session, sessionId));
         var context = children.getChildContext(childId);
         var unended = conversations.findUnendedForUpdate(childId);
         var checkedAt = checkedTime(session, sessionId);

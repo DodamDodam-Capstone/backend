@@ -15,12 +15,6 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 @RestControllerAdvice(basePackages = "com.dodamdodam.backend")
 public class ConversationExceptionHandler {
 
-    /** 응답 전 재검사 실패는 MVC에서 출력하지 않고 전용 필터가 성공 응답부터 비우게 한다. */
-    @ExceptionHandler(ConversationStartResponseFilter.ResponseRejected.class)
-    void propagateResponseRejection(ConversationStartResponseFilter.ResponseRejected rejection) {
-        throw rejection;
-    }
-
     /** 대화 업무 오류만 변환하고 인증·소유권·JSON 읽기 오류는 기존 처리기에 맡긴다. */
     @ExceptionHandler(ConversationException.class)
     public ResponseEntity<?> handle(ConversationException exception, HttpServletResponse response) {
@@ -28,7 +22,12 @@ public class ConversationExceptionHandler {
             case "VALIDATION_FAILED" -> HttpStatus.BAD_REQUEST;
             case "RESOURCE_NOT_FOUND" -> HttpStatus.NOT_FOUND;
             case "SERVICE_HOURS_CLOSED", "CHILD_SESSION_REQUIRED" -> HttpStatus.FORBIDDEN;
-            case "ACTIVE_CONVERSATION_EXISTS", "CONVERSATION_CLOSING", "CONVERSATION_ENDED" -> HttpStatus.CONFLICT;
+            case "ACTIVE_CONVERSATION_EXISTS", "CONVERSATION_CLOSING", "CONVERSATION_ENDED",
+                    "IDEMPOTENCY_CONFLICT", "TURN_IN_PROGRESS" -> HttpStatus.CONFLICT;
+            case "AUDIO_TOO_LARGE" -> HttpStatus.CONTENT_TOO_LARGE;
+            case "AUDIO_FORMAT_UNSUPPORTED" -> HttpStatus.UNSUPPORTED_MEDIA_TYPE;
+            case "AI_UPSTREAM_FAILED" -> HttpStatus.BAD_GATEWAY;
+            case "AI_TIMEOUT" -> HttpStatus.GATEWAY_TIMEOUT;
             default -> HttpStatus.INTERNAL_SERVER_ERROR;
         };
         var error = ApiErrorResponses.body(response, exception.code(), exception.getMessage(), exception.fields());

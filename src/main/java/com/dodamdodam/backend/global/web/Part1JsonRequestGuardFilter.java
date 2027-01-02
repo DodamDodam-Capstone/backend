@@ -15,7 +15,6 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import org.springframework.http.HttpMethod;
-import org.springframework.http.MediaType;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.web.util.matcher.OrRequestMatcher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
@@ -90,13 +89,10 @@ public class Part1JsonRequestGuardFilter extends OncePerRequestFilter {
 
     /** JSON·UTF-8을 허용하고, Content-Type 없는 빈 본문은 로그아웃과 보호자 잠금에 허용한다. */
     private boolean supportsContentType(HttpServletRequest request, boolean emptyBody) {
-        if (request.getContentType() == null) {
-            return emptyBody && BODYLESS_POST.matches(request);
-        }
         try {
-            var type = MediaType.parseMediaType(request.getContentType());
-            return type.getType().equals("application") && type.getSubtype().equals("json")
-                    && (type.getCharset() == null || StandardCharsets.UTF_8.equals(type.getCharset()));
+            var contentType = HttpMediaTypes.singleContentType(request);
+            return contentType == null ? emptyBody && BODYLESS_POST.matches(request)
+                    : HttpMediaTypes.isUtf8Json(HttpMediaTypes.parseContentType(contentType));
         }
         catch (IllegalArgumentException invalid) {
             return false;

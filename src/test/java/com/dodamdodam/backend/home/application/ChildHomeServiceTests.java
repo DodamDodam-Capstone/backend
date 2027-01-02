@@ -114,7 +114,7 @@ class ChildHomeServiceTests {
 
         var order = inOrder(security, children, conversations, expiration, authentication);
         order.verify(security).requireCurrentContextForUpdate(SESSION.accountId(), SESSION.securityContextId());
-        order.verify(children).requireChildAccessForUpdate(SESSION.accountId(), CHILD);
+        order.verify(children).requireChildAccessForUpdate(eq(SESSION.accountId()), eq(CHILD), any(Runnable.class));
         order.verify(children).getChildContext(CHILD);
         order.verify(conversations).findUnendedForUpdate(CHILD);
         order.verify(security).requireCurrentContextAfterLock(SESSION.accountId(), SESSION.securityContextId());
@@ -158,7 +158,7 @@ class ChildHomeServiceTests {
     @Test
     void missingOrUnownedChildStopsBeforeContextAndConversationReads() {
         var denied = ChildException.notFound();
-        doThrow(denied).when(children).requireChildAccessForUpdate(SESSION.accountId(), CHILD);
+        doThrow(denied).when(children).requireChildAccessForUpdate(eq(SESSION.accountId()), eq(CHILD), any(Runnable.class));
 
         assertThatThrownBy(() -> service.getHome(SESSION, CHILD, SESSION_ID)).isSameAs(denied);
 

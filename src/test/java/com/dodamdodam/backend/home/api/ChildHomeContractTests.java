@@ -5,6 +5,7 @@ import com.dodamdodam.backend.auth.session.AuthenticatedSession;
 import com.dodamdodam.backend.auth.session.AuthenticatedSessionService;
 import com.zaxxer.hikari.HikariDataSource;
 import com.dodamdodam.backend.auth.session.SessionSecurityRepository;
+import com.dodamdodam.backend.conversation.api.CookieRenewalGate;
 import com.dodamdodam.backend.conversation.application.AllowedTextPolicy;
 import com.dodamdodam.backend.conversation.application.ConversationClosureCoordinator;
 import com.dodamdodam.backend.conversation.application.ConversationClosureCoordinator.Trigger;
@@ -109,7 +110,7 @@ class ChildHomeContractTests {
     private static final OffsetDateTime MIDNIGHT = OffsetDateTime.parse("2026-10-04T00:00:00+09:00");
     private static final OffsetDateTime JOINED = OffsetDateTime.parse("2026-10-01T06:00:00+09:00");
     @Autowired private JdbcTemplate jdbc;
-    @Autowired private JdbcIndexedSessionRepository sessions;
+    @MockitoSpyBean private JdbcIndexedSessionRepository sessions;
     @Autowired @Qualifier("cookieSerializer") private CookieSerializer cookies;
     @Autowired private SessionSecurityRepository security;
     @MockitoSpyBean private ConversationClosureCoordinator closure;
@@ -616,6 +617,30 @@ class ChildHomeContractTests {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"GET", "HEAD"})
+    void rechecksHomeAfterCookieRenewalLookup(String method) throws Exception {
+        var browser = authenticated();
+        var child = child(browser.accountId(), JOINED);
+        var conversation = start(browser, child);
+        var call = HttpRequest.newBuilder(homeRequest(browser, child), (name, _) -> !name.equalsIgnoreCase("Origin"))
+                .method(method, HttpRequest.BodyPublishers.noBody()).build();
+        var response = CookieRenewalGate.send(sessions, browser.sessionId(), call,
+                _ -> end(browser, child, conversation, NOW.plusSeconds(10)));
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        var latest = home(browser, child);
+        assertOk(latest);
+        assertThat(object(latest, "$.data")).containsEntry("activeConversationId", null);
+        if ("HEAD".equals(method)) {
+            assertThat(response.body()).isEmpty();
+            assertThat(response.headers().firstValueAsLong("Content-Length").orElseThrow())
+                    .isEqualTo(latest.body().getBytes(StandardCharsets.UTF_8).length);
+        } else {
+            assertThat(response.body()).isEqualTo(latest.body()).doesNotContain(conversation.toString());
+        }
+    }
+
     /** 최초 조회가 성공한 GET도 자녀 삭제 후에는 공통 404 JSON만 전송한다. */
     @Test
     void getReturnsTheExistingNotFoundErrorWhenTheChildIsDeletedAfterLookup() throws Exception {
@@ -842,6 +867,28 @@ class ChildHomeContractTests {
         assertThat(results.succeed(pending.completionPermit().orElseThrow(), null, null).changed()).isFalse();
         assertThat(turn(pending.turn().turnId())).isEqualTo(timedOut).containsEntry("status", "FAILED")
                 .containsEntry("error_code", "AI_TIMEOUT");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void homeChecksStoredSessionBeforeNotFoundAfterChildLockWait(boolean deleteSession) throws Exception {
+        var browser = authenticated();
+        var child = child(browser.accountId(), JOINED);
+        var pending = new TransactionTemplate(transactions).execute(_ -> {
+            jdbc.queryForList("SELECT id FROM children WHERE id = ? FOR UPDATE", UUID.class, child);
+            int blocker = Objects.requireNonNull(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+            var waiting = client.sendAsync(homeRequest(browser, child), HttpResponse.BodyHandlers.ofString());
+            awaitDatabaseWait(blocker);
+            assertThat(jdbc.update("DELETE FROM children WHERE id = ?", child)).isEqualTo(1);
+            if (deleteSession) {
+                sessions.deleteById(browser.sessionId());
+            }
+            return waiting;
+        });
+
+        var response = Objects.requireNonNull(pending).get(20, TimeUnit.SECONDS);
+        assertError(response, deleteSession ? 401 : 404, deleteSession ? "AUTHENTICATION_REQUIRED" : "RESOURCE_NOT_FOUND");
+        assertNoRenewalCookie(response);
     }
 
     @ParameterizedTest

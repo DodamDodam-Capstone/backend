@@ -274,10 +274,14 @@ sequenceDiagram
     participant DB as PostgreSQL
     participant AI as AI 서비스
     FE->>P2: POST turns, multipart audio + clientRequestId
-    P2->>P2: CSRF·유효 로그인·소유권·전송 제한 검사
-    P2->>DB: 대화 잠금 후 최신 시각·상태·당일·연결·기존 키 검사
+    P2->>P2: 전송 형식·크기, CSRF·로그인 검사
+    P2->>P2: 슬롯 확보 후 경로·파트·UUID·바이트 크기 확인 및 해시 계산
+    P2->>DB: 대화 잠금 후 접근·기존 키/해시·새 키의 PROCESSING 충돌 검사
     Note over P2,DB: 23:59 업로드라도 잠금 후 판정이 00:00이면 접수 거부
-    Note over P2,DB: 아래는 새 키이며 음성 검증과 PROCESSING 충돌 검사를 통과한 경우
+    Note over FE,P2: 기존 키는 해시로 판정하고 새 키의 처리 중 충돌은 음성 검사 전에 409 반환 (도식09)
+    P2->>P2: 충돌 없는 새 키만 잠금 밖 음성 파트 MIME·디코딩·길이 검증
+    P2->>DB: 다시 잠그고 접근·기존 키·처리 중 충돌 재검사
+    Note over P2,DB: 아래는 음성 검증과 최종 재검사를 통과해 새로 접수하는 경우
     P2->>DB: sequence·created_at·최초 deadline·PROCESSING을 저장하고 커밋
     P2->>AI: 접수 커밋 실행자만 1회 호출 시도, DB 잠금 없음
     alt 최초 HTTP 대기 구간 안에 처리 완료
@@ -321,16 +325,21 @@ TTS 실패에서도 저장·표시가 모두 허용된 childText/replyText는 �
 <!-- diagram: api-integrated-idempotency-recovery -->
 ```mermaid
 flowchart TD
-    POST["발화 POST<br/>도식02의 시간·권한 검사 통과"] --> KEY{"같은 clientRequestId의 turn 있음?"}
+    POST["발화 POST<br/>전송 형식·크기, CSRF·로그인 검사"] --> PARTS["슬롯 확보 후 경로·파트·UUID·바이트 크기 확인 및 해시 계산"]
+    PARTS --> ACCESS["대화 잠금 후 세션·소유권·시간·상태·연결 검사"]
+    ACCESS --> KEY{"같은 clientRequestId의 turn 있음?"}
     KEY -->|"예"| HASH{"실제 audio 바이트의<br/>SHA-256 해시가 같음?"}
     HASH -->|"아니오"| CONFLICT["409 IDEMPOTENCY_CONFLICT"]
     HASH -->|"예"| STATUS{"기존 turn 상태"}
     STATUS -->|"PROCESSING"| ACCEPTED["202 TurnAccepted<br/>기존 turnId와 statusUrl"]
     STATUS -->|"SUCCEEDED / FAILED"| RESULT["200 저장된 ChildTurnResult<br/>AI 재호출 없음"]
-    KEY -->|"아니오"| VALID["새 음성 유효성 검사<br/>크기·형식 오류 413 / 415"]
-    VALID --> BUSY{"다른 PROCESSING 있음?"}
+    KEY -->|"아니오"| BUSY{"다른 PROCESSING 있음?"}
     BUSY -->|"예"| WAIT["409 TURN_IN_PROGRESS"]
-    BUSY -->|"아니오"| NEW["새 발화 접수<br/>도식08"]
+    BUSY -->|"아니오"| VALID["잠금 밖 음성 파트 MIME·디코딩·길이 검사"]
+    VALID -->|"실패"| INVALID["400 길이 초과 또는 415 미지원·손상"]
+    VALID -->|"성공"| RECHECK["다시 잠그고 접근·기존 키·처리 중 충돌 재검사"]
+    RECHECK -->|"신규 접수 가능"| NEW["새 발화 접수 커밋 및 AI 1회 호출<br/>도식08"]
+    RECHECK -->|"기존 키 또는 거부"| RESOLVED["기존 결과 또는 해당 오류 반환"]
     LOST["응답 유실"] --> ID{"turnId를 받았음?"}
     ID -->|"예"| GET["GET turns/turnId"]
     ID -->|"아니오"| REQUEST["GET turn-requests/clientRequestId"]
@@ -341,7 +350,7 @@ flowchart TD
     FIND -->|"아니오"| MISSING["404 RESOURCE_NOT_FOUND<br/>진행 중 POST와의 경쟁 고려"]
 ```
 
-기존 키/해시를 새 PROCESSING 충돌보다 먼저 검사한다. 해시는 실제 파일 바이트의 SHA-256을 소문자 64자리 hex로 저장하며 multipart boundary, 파일명, clientRequestId를 제외한다. Content-Type만 믿지 않고 실제 파일을 디코딩해 검사한다. 전송량 제한은 중복 요청에도 적용한다.
+기존 키/해시를 새 키의 PROCESSING 충돌보다 먼저 검사한다. 충돌이면 오디오 파트의 MIME·디코딩·길이 검사 전에 409를 반환하고 최초 발화 ID·기한을 보존한다. 해시는 실제 파일 바이트의 SHA-256을 소문자 64자리 hex로 저장하며 multipart boundary, 파일명, clientRequestId를 제외한다. 전송 형식·바이트 한도는 중복 요청에도 적용한다.
 
 동일 업로드 재시도에는 같은 키와 같은 파일을 보존하고 다시 녹음한 발화는 새 키를 쓴다. requestId는 서버 추적 ID이며 복구 키는 clientRequestId다. GET 404만으로 진행 중인 POST가 미접수라고 단정하지 않는다. 기존 결과도 CLOSING 또는 자정 이후 시간·상태 검사를 우회해 읽을 수 없다.
 
