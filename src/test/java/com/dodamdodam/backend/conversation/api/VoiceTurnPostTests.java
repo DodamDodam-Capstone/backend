@@ -164,7 +164,7 @@ class VoiceTurnPostTests {
 
     @LocalServerPort private int port;
     @Autowired private JdbcTemplate jdbc;
-    @Autowired private JdbcIndexedSessionRepository sessions;
+    @MockitoSpyBean private JdbcIndexedSessionRepository sessions;
     @Autowired private TurnAcceptanceService acceptance;
     @MockitoSpyBean private TurnResultService results;
     @Autowired private VoiceTurnSubmissionService submissions;
@@ -1535,8 +1535,56 @@ class VoiceTurnPostTests {
     }
 
     @ParameterizedTest
-    @CsvSource({"true, false", "false, true", "true, true"})
-    void rechecksAccessAfterWaitingForTimeoutUpdate(boolean deleteSession, boolean closeHours) throws Exception {
+    @CsvSource({"19,false", "20,false", "21,false", "20,true"})
+    void commitsReplayTimeoutBeforeLogoutDuringRenewal(int seconds, boolean afterDecode) throws Exception {
+        var fixture = fixture(true);
+        var peer = linkedSession(fixture);
+        var key = UUID.randomUUID();
+        var token = csrf(fixture);
+        var checkedAt = NOW.plusSeconds(seconds);
+        if (afterDecode) {
+            // 첫 조회 뒤 다른 세션이 같은 키를 먼저 접수하면 디코딩 후 재검사에서만 기존 발화를 만난다.
+            doAnswer(invocation -> {
+                accepted(post(peer, key, audio), peer, key);
+                doReturn(checkedAt).when(conversations).currentTime();
+                return invocation.callRealMethod();
+            }).doCallRealMethod().when(validator).validate(any(byte[].class));
+        } else {
+            accepted(post(fixture, key, audio), fixture, key);
+            doReturn(checkedAt).when(conversations).currentTime();
+        }
+        var replay = voiceUploadRequest(fixture, multipart(key, audio, "audio/webm", ""), token, false).build();
+        var logout = HttpRequest.newBuilder(uri("/api/v1/auth/logout")).timeout(Duration.ofSeconds(5))
+                .header("Cookie", fixture.cookie() + "; XSRF-TOKEN=" + token).header("X-XSRF-TOKEN", token)
+                .POST(HttpRequest.BodyPublishers.noBody()).build();
+        var response = CookieRenewalGate.send(sessions, fixture.sessionId(), replay, client -> {
+            var loggedOut = client.sendAsync(logout, HttpResponse.BodyHandlers.discarding()).join();
+            assertThat(loggedOut.statusCode()).isEqualTo(204);
+        });
+        var turn = turnId(fixture);
+        error(response, 401, "AUTHENTICATION_REQUIRED");
+        assertThat(response.body()).doesNotContain(turn.toString(), "AI_TIMEOUT", "statusUrl");
+        assertThat(response.headers().allValues("Set-Cookie")).noneMatch(value -> value.contains("Max-Age=31536000"));
+        assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
+        verify(gateway).request(any());
+        if (seconds < 20) {
+            assertThat(state(fixture)).isEqualTo("PROCESSING");
+            error(post(peer, UUID.randomUUID(), audio), 409, "TURN_IN_PROGRESS");
+            assertThat(count(fixture)).isOne();
+            return;
+        }
+        assertThat(state(fixture)).isEqualTo("FAILED");
+        assertThat(turnError(fixture)).isEqualTo("AI_TIMEOUT");
+        assertThat(jdbc.queryForObject("SELECT completed_at FROM conversation_turns WHERE id = ?",
+                OffsetDateTime.class, turn)).isEqualTo(checkedAt);
+        assertNextTurnAfterTimeout(peer, turn);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false,false", "false,true,false", "true,true,false",
+            "true,false,true", "false,true,true", "true,true,true"})
+    void rechecksAccessAfterWaitingForTimeoutUpdate(boolean deleteSession, boolean closeHours, boolean dueDuringRenewal)
+            throws Exception {
         var fixture = fixture(true);
         var peer = linkedSession(fixture);
         var key = UUID.randomUUID();
@@ -1544,7 +1592,8 @@ class VoiceTurnPostTests {
         var body = multipart(key, audio, "audio/webm", "");
         accepted(send(fixture, body, token, true), fixture, key);
         var turn = turnId(fixture);
-        var clock = new AtomicReference<>(NOW.plusSeconds(21));
+        var expired = NOW.plusSeconds(21);
+        var clock = new AtomicReference<>(dueDuringRenewal ? NOW.plusSeconds(19) : expired);
         doAnswer(_ -> clock.get()).when(conversations).currentTime();
 
         try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -1552,7 +1601,14 @@ class VoiceTurnPostTests {
                 // SELECT FOR UPDATE는 통과시키고 만료 UPDATE만 대기시킨다.
                 jdbc.execute("LOCK TABLE conversation_turns IN SHARE MODE");
                 int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
-                var attempt = worker.submit(() -> send(fixture, body, token, true));
+                var attempt = worker.submit(() -> {
+                    if (!dueDuringRenewal) {
+                        return send(fixture, body, token, true);
+                    }
+                    // 갱신 중 기한을 넘기면 응답 검증 트랜잭션에서 처음 만료를 확인한다.
+                    var replay = voiceUploadRequest(fixture, body, token, false).build();
+                    return CookieRenewalGate.send(sessions, fixture.sessionId(), replay, _ -> clock.set(expired));
+                });
                 await().atMost(Duration.ofSeconds(10)).until(() -> jdbc.queryForObject("""
                         SELECT EXISTS (SELECT FROM pg_locks WHERE relation = 'conversation_turns'::regclass
                         AND mode = 'RowExclusiveLock' AND NOT granted AND ? = ANY(pg_blocking_pids(pid)))
@@ -1575,22 +1631,27 @@ class VoiceTurnPostTests {
         assertThat(turnError(fixture)).isEqualTo("AI_TIMEOUT");
         assertThat(deadline(fixture)).isEqualTo(NOW.plusSeconds(20));
         assertThat(jdbc.queryForObject("SELECT completed_at FROM conversation_turns WHERE id = ?",
-                OffsetDateTime.class, turn)).isEqualTo(NOW.plusSeconds(21));
+                OffsetDateTime.class, turn)).isEqualTo(expired);
         verify(gateway).request(any());
 
         if (closeHours && !deleteSession) {
             assertMidnightEnd(fixture, MIDNIGHT, 2);
         }
         // 유효한 세션이 처음 자정을 관측하면 403, 종료 커밋 이후의 요청은 409다.
-        var nextKey = UUID.randomUUID();
-        var next = post(peer, nextKey, audio);
         if (closeHours) {
+            var next = post(peer, UUID.randomUUID(), audio);
             error(next, deleteSession ? 403 : 409, deleteSession ? "SERVICE_HOURS_CLOSED" : "CONVERSATION_ENDED");
             assertMidnightEnd(fixture, MIDNIGHT, 2);
             assertThat(count(fixture)).isOne();
             verify(gateway).request(any());
             return;
         }
+        assertNextTurnAfterTimeout(peer, turn);
+    }
+
+    private void assertNextTurnAfterTimeout(Fixture fixture, UUID turn) throws Exception {
+        var nextKey = UUID.randomUUID();
+        var next = post(fixture, nextKey, audio);
         assertThat(next.statusCode()).as(next.body()).isEqualTo(202);
         var data = JSON.readTree(next.body()).path("data");
         assertThat(data.path("clientRequestId").stringValue()).isEqualTo(nextKey.toString());
@@ -1710,13 +1771,15 @@ class VoiceTurnPostTests {
         verify(gateway).request(any());
     }
 
-    @Test
-    void rechecksLinkAfterTimeoutCommitBeforeReturningTurn() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rechecksLinkAfterTimeoutCommitBeforeReturningTurn(boolean dueDuringRenewal) throws Exception {
         var fixture = fixture(true);
         var key = UUID.randomUUID();
         accepted(post(fixture, key, audio), fixture, key);
         var turn = turnId(fixture);
-        doReturn(NOW.plusSeconds(21)).when(conversations).currentTime();
+        var expired = NOW.plusSeconds(21);
+        doReturn(dueDuringRenewal ? NOW.plusSeconds(19) : expired).when(conversations).currentTime();
         var unlink = new TransactionTemplate(transactions);
         unlink.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         doAnswer(invocation -> {
@@ -1732,7 +1795,11 @@ class VoiceTurnPostTests {
         }).doCallRealMethod().when(AopTestUtils.<ConversationTurnRepository>getUltimateTargetObject(turns))
                 .findForUpdate(fixture.conversationId(), turn);
 
-        var response = post(fixture, key, audio);
+        var request = voiceUploadRequest(fixture, multipart(key, audio, "audio/webm", ""), csrf(fixture), false);
+        var response = CookieRenewalGate.send(sessions, fixture.sessionId(), request.build(), _ -> {
+            assertThat(state(fixture)).isEqualTo(dueDuringRenewal ? "PROCESSING" : "FAILED");
+            doReturn(expired).when(conversations).currentTime();
+        });
         error(response, 403, "CHILD_SESSION_REQUIRED");
         assertThat(response.body()).doesNotContain(turn.toString(), "AI_TIMEOUT");
         assertThat(state(fixture)).isEqualTo("FAILED");

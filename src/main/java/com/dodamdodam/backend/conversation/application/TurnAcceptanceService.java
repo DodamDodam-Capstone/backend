@@ -174,6 +174,11 @@ public class TurnAcceptanceService {
             if (!stored.requestHash().equals(hash)) {
                 throw ConversationException.idempotencyConflict();
             }
+            // HTTP 응답 검증은 쿠키 갱신 중 로그아웃으로 생략될 수 있어 이미 확인한 만료는 여기서 확정한다.
+            if (sessionId != null && expireIfDue(conversationId, stored, checkedAt)) {
+                return Optional.of(turns.findForUpdate(conversationId, stored.view().turnId())
+                        .orElseThrow(ConversationException::notFound));
+            }
             return existing;
         }
         if (processing) {
@@ -202,7 +207,8 @@ public class TurnAcceptanceService {
         var conversation = lockAcceptingConversation(session, sessionId, childId, conversationId);
         var turn = turns.findForUpdate(conversationId, turnId);
         boolean linked = turn.isPresent() && conversations.hasLinkForUpdate(session.securityContextId(), conversationId);
-        if (afterExpiration) {
+        // 접수와 응답 검증 중 어느 쪽에서 만료를 커밋했든 저장 세션 삭제와 최종 확인을 직렬화한다.
+        if (afterExpiration || turn.filter(row -> "AI_TIMEOUT".equals(row.view().errorCode())).isPresent()) {
             authentication.requireCurrentStoredSessionWithKeyShare(sessionId, session);
         } else {
             authentication.requireCurrentStoredSession(sessionId, session);
@@ -213,13 +219,21 @@ public class TurnAcceptanceService {
         if (!linked) {
             throw ConversationException.childSessionRequired();
         }
-        if (stored.view().status() == TurnStatus.PROCESSING && !checkedAt.isBefore(stored.processingDeadlineAt())) {
-            if (afterExpiration || closure.expireProcessing(conversationId, checkedAt) != 1) {
-                throw new IllegalStateException("잠근 발화의 만료를 확정할 수 없습니다.");
-            }
-            return Optional.empty();
+        if (afterExpiration && stored.view().status() == TurnStatus.PROCESSING) {
+            throw new IllegalStateException("만료를 확정한 발화가 아직 처리 중입니다.");
         }
-        return Optional.of(stored.view());
+        return expireIfDue(conversationId, stored, checkedAt) ? Optional.empty() : Optional.of(stored.view());
+    }
+
+    /** 대화와 원래 발화를 잠근 상태에서 최초 기한에 도달한 발화 한 건만 만료시킨다. */
+    private boolean expireIfDue(UUID conversationId, StoredTurn stored, OffsetDateTime checkedAt) {
+        if (stored.view().status() != TurnStatus.PROCESSING || checkedAt.isBefore(stored.processingDeadlineAt())) {
+            return false;
+        }
+        if (closure.expireProcessing(conversationId, checkedAt) != 1) {
+            throw new IllegalStateException("잠근 발화의 만료를 확정할 수 없습니다.");
+        }
+        return true;
     }
 
     /** 아이 내용 경로의 ENDED→이용시간→CLOSING/날짜 경계 우선순위를 유지한다. */
