@@ -302,11 +302,11 @@ SCRUM-88의 내부 저장 구현 완료와 원격 PR의 CI·리뷰·병합/Jira 
 코드 HEAD `10e0053`에서 2026-11-11 아래 관련 테스트를 실행했다. JDK 25 및 기존 PostgreSQL `postgres:18.6-alpine` Testcontainers 구성을 사용했다.
 
 ```powershell
-.\gradlew.bat test --tests 'com.dodamdodam.backend.conversation.*' --tests '*Part2ContentTypeGuardFilterTests' --tests '*Part1JsonRequestGuardTests' --tests '*CsrfLifecycleContractTests' --tests '*SecurityConfigTests' --tests '*CommonApiErrorContractTests' --tests '*LogoutContractTests' --tests '*ChildRegistrationContractTests' --no-daemon --no-build-cache --console=plain
+.\gradlew.bat test --tests 'com.dodamdodam.backend.conversation.*' --tests '*Part2JsonRequestGuardFilterTests' --tests '*Part1JsonRequestGuardTests' --tests '*CsrfLifecycleContractTests' --tests '*SecurityConfigTests' --tests '*CommonApiErrorContractTests' --tests '*LogoutContractTests' --tests '*ChildRegistrationContractTests' --no-daemon --no-build-cache --console=plain
 ```
 
 **BUILD SUCCESSFUL: 17 suites / 572 tests / failures 0 / errors 0 / skipped 0**.
-이 수치는 SCRUM-86 당시 관련 검증 기록이며 현재 브랜치의 전체 검증은 §11을 따른다.
+이 수치는 SCRUM-86 당시 결과다. SCRUM-88의 검증 기록은 §11, SCRUM-87의 검증 범위는 §16에 있다.
 
 테스트 파일은 아래에서 바로 찾을 수 있다. 개수는 당시 XML 결과 기준이다.
 
@@ -321,7 +321,7 @@ SCRUM-88의 내부 저장 구현 완료와 원격 PR의 CI·리뷰·병합/Jira 
 | [StartConversationDtoTests](../src/test/java/com/dodamdodam/backend/conversation/dto/StartConversationDtoTests.java) | 47 | UUID·필수/추가 필드·공개 JSON 필드/정밀도 |
 | [ConversationServiceHoursTests](../src/test/java/com/dodamdodam/backend/conversation/domain/ConversationServiceHoursTests.java) | 14 | KST 08:00 포함·자정 제외·날짜 경계 |
 | [ConversationClosurePropertiesTests](../src/test/java/com/dodamdodam/backend/conversation/infrastructure/ConversationClosurePropertiesTests.java) | 8 | 기본값 없는 설정·양수/정밀도 |
-| [Part2ContentTypeGuardFilterTests](../src/test/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilterTests.java) | 23 | JSON/UTF-8·415·본문 미소비·경로 격리·Part 1 크기 제한 미전용 |
+| `Part2JsonRequestGuardFilterTests` (현재 [Part2ContentTypeGuardFilterTests](../src/test/java/com/dodamdodam/backend/global/web/Part2ContentTypeGuardFilterTests.java)) | 23 | JSON/UTF-8·415·본문 미소비·경로 격리·Part 1 크기 제한 미전용 |
 | [ConversationMediaTypeExceptionHandlerTests](../src/test/java/com/dodamdodam/backend/conversation/api/ConversationMediaTypeExceptionHandlerTests.java) | 4 | MVC 미디어 타입 415·다른 컨트롤러 처리 보존 |
 | 관련 기존 보안/자녀 테스트 6 suites | 132 | Part1JsonRequestGuard 33, CsrfLifecycle 7, SecurityConfig 13, CommonApiErrorContract 14, Logout 33, ChildRegistrationContract 32 |
 
