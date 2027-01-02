@@ -232,7 +232,7 @@ class ConversationCreationContractTests {
             committed.countDown();
             assertThat(deliver.await(10, TimeUnit.SECONDS)).isTrue();
             return outcome;
-        }).when(service).create(any(), any(), any());
+        }).when(service).create(any(), any(), any(), any());
         try (var worker = Executors.newSingleThreadExecutor()) {
             var pending = worker.submit(() -> mockMvc.perform(call).andReturn().getResponse());
             UUID storedId;
@@ -726,8 +726,8 @@ class ConversationCreationContractTests {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void replayCannotSucceedOrReportMissingLinkAfterCrossingMidnight(boolean linked) throws Exception {
+    @CsvSource({"true,false", "false,false", "true,true"})
+    void replayCannotSucceedOrReportMissingLinkAfterCrossingMidnight(boolean linked, boolean duringResponse) throws Exception {
         var original = authenticated();
         var childId = child(original.accountId());
         var key = UUID.randomUUID();
@@ -736,9 +736,24 @@ class ConversationCreationContractTests {
         var call = request(caller, childId, key);
         var before = jdbc.queryForMap("SELECT * FROM conversations WHERE child_id = ?", childId);
         var late = OPEN_AT.withHour(23).withMinute(59).withSecond(59);
-        doReturn(late, late, OPEN_AT.plusDays(1).withHour(0)).when(repository).currentTime();
+        var midnight = OPEN_AT.plusDays(1).withHour(0);
+        if (duringResponse) {
+            doAnswer(invocation -> {
+                // 응답 재검사의 연결 잠금 전후에만 자정을 넘긴다.
+                doReturn(late, midnight).when(repository).currentTime();
+                return invocation.callRealMethod();
+            }).when(service).verifyStartResponse(any(), any(), any(), any(), any());
+        }
+        else {
+            doReturn(late, late, midnight).when(repository).currentTime();
+        }
         error(call, 403, "SERVICE_HOURS_CLOSED");
-        assertThat(jdbc.queryForMap("SELECT * FROM conversations WHERE child_id = ?", childId)).isEqualTo(before);
+        assertThat(jdbc.queryForMap("SELECT * FROM conversations WHERE child_id = ?", childId))
+                .containsEntry("id", before.get("id")).containsEntry("client_request_id", key)
+                .containsEntry("status", "ENDED").containsEntry("end_reason", "MIDNIGHT")
+                .containsEntry("end_requested_at", before.get("scheduled_end_at"));
+        assertThat(jdbc.queryForObject("SELECT end_recovery_until FROM conversation_session_links WHERE session_security_id = ?",
+                OffsetDateTime.class, original.contextId())).isEqualTo(midnight.plusSeconds(600));
         assertCounts(1, 1);
     }
 
@@ -754,6 +769,38 @@ class ConversationCreationContractTests {
         assertThat(jdbc.queryForMap("SELECT status, summary_status, end_reason FROM conversations WHERE child_id = ?", childId))
                 .containsEntry("status", "ENDED").containsEntry("summary_status", "EMPTY").containsEntry("end_reason", "MIDNIGHT");
         assertCounts(1, 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(25)
+    void rejectsDeletedSessionWhileStartReplayWaitsForLinksAtMidnight(boolean duringCleanup) throws Exception {
+        var current = authenticated();
+        var childId = child(current.accountId());
+        var key = UUID.randomUUID();
+        mockMvc.perform(request(current, childId, key)).andExpect(status().isCreated());
+        var call = httpStart(current, childId, key);
+        var midnight = OPEN_AT.plusDays(1).withHour(0);
+        var clock = new AtomicReference<>(duringCleanup ? midnight : midnight.minusSeconds(1));
+        doAnswer(_ -> clock.get()).when(repository).currentTime();
+        try (var client = HttpClient.newHttpClient()) {
+            var pending = transaction.execute(_ -> {
+                // 재전송의 연결 확인 또는 종료 조정기의 연결 잠금에서 대기시킨다.
+                jdbc.queryForList("SELECT session_security_id FROM conversation_session_links WHERE session_security_id = ? FOR UPDATE",
+                        current.contextId());
+                var result = client.sendAsync(call, HttpResponse.BodyHandlers.ofString());
+                deleteSessionWhileBlocked(current.sessionId());
+                clock.set(midnight);
+                return result;
+            });
+            var response = pending.get(10, TimeUnit.SECONDS);
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(401);
+            assertThat(response.body()).contains("AUTHENTICATION_REQUIRED").doesNotContain("startedAt");
+        }
+        assertThat(jdbc.queryForObject("""
+                SELECT c.status = 'ACTIVE' AND c.end_requested_at IS NULL AND l.end_recovery_until IS NULL
+                FROM conversations c JOIN conversation_session_links l ON l.conversation_id = c.id WHERE c.child_id = ?
+                """, Boolean.class, childId)).isTrue();
     }
 
     @ParameterizedTest

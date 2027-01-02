@@ -148,6 +148,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 class VoiceTurnPostTests {
 
     private static final OffsetDateTime NOW = OffsetDateTime.parse("2026-10-03T13:00:00.123456+09:00");
+    private static final OffsetDateTime MIDNIGHT = OffsetDateTime.parse("2026-10-04T00:00:00+09:00");
     private static final String BOUNDARY = "scrum-87-test-boundary";
     private static final String VOICE_CONTENT_TYPE = "multipart/form-data; boundary=" + BOUNDARY;
     private static final String KEY_DISPOSITION = "form-data; name=\"clientRequestId\"";
@@ -1432,7 +1433,7 @@ class VoiceTurnPostTests {
                 awaitStage(waitingForLock);
                 assertDatabaseWaiters(List.of(waiter.get()), blocker.get());
                 // 업무 문맥을 유지한 채 자정에 도달하고, 만료 사례에서만 JDBC 세션의 유휴 시간을 초과시킨다.
-                clock.set(OffsetDateTime.parse("2026-10-04T00:00:00+09:00"));
+                clock.set(MIDNIGHT);
                 if (expireSession) {
                     long accessedAt = Instant.now().minusSeconds(60).toEpochMilli();
                     assertThat(jdbc.update("""
@@ -1445,9 +1446,12 @@ class VoiceTurnPostTests {
                 var response = pending.get(5, TimeUnit.SECONDS);
                 if (expireSession) {
                     error(response, 401, "AUTHENTICATION_REQUIRED");
+                    assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?",
+                            String.class, fixture.conversationId())).isEqualTo("ACTIVE");
                 }
                 else {
                     error(response, 403, "SERVICE_HOURS_CLOSED");
+                    assertMidnightEnd(fixture, MIDNIGHT, 1);
                 }
             }
             finally {
@@ -1557,7 +1561,7 @@ class VoiceTurnPostTests {
                     sessions.deleteById(fixture.sessionId());
                 }
                 if (closeHours) {
-                    clock.set(OffsetDateTime.parse("2026-10-04T00:00:00+09:00"));
+                    clock.set(MIDNIGHT);
                 }
                 return attempt;
             });
@@ -1574,11 +1578,15 @@ class VoiceTurnPostTests {
                 OffsetDateTime.class, turn)).isEqualTo(NOW.plusSeconds(21));
         verify(gateway).request(any());
 
-        // 다른 세션이 원래 키를 재전송하지 않아도 바로 다음 발화를 접수할 수 있어야 한다.
+        if (closeHours && !deleteSession) {
+            assertMidnightEnd(fixture, MIDNIGHT, 2);
+        }
+        // 유효한 세션이 처음 자정을 관측하면 403, 종료 커밋 이후의 요청은 409다.
         var nextKey = UUID.randomUUID();
         var next = post(peer, nextKey, audio);
         if (closeHours) {
-            error(next, 403, "SERVICE_HOURS_CLOSED");
+            error(next, deleteSession ? 403 : 409, deleteSession ? "SERVICE_HOURS_CLOSED" : "CONVERSATION_ENDED");
+            assertMidnightEnd(fixture, MIDNIGHT, 2);
             assertThat(count(fixture)).isOne();
             verify(gateway).request(any());
             return;
@@ -1597,6 +1605,81 @@ class VoiceTurnPostTests {
                 """, UUID.class, fixture.conversationId(), nextKey)).containsExactly(turn, nextTurn);
         assertThat(count(fixture)).isEqualTo(2);
         verify(gateway, times(2)).request(any());
+    }
+
+    @Test
+    void rollsBackMidnightClosureIfSessionDisappearsWhileWaitingForLinks() throws Exception {
+        var fixture = fixture(true);
+        var peer = linkedSession(fixture);
+        var token = csrf(fixture);
+        var body = multipart(UUID.randomUUID(), audio, "audio/webm", "");
+        doReturn(MIDNIGHT).when(conversations).currentTime();
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            var pending = new TransactionTemplate(transactions).execute(_ -> {
+                // 첫 시각 판정은 통과시키고 종료 조정기의 연결 잠금만 대기시킨다.
+                jdbc.queryForList("SELECT session_security_id FROM conversation_session_links WHERE conversation_id = ? FOR UPDATE",
+                        fixture.conversationId());
+                var attempt = worker.submit(() -> send(fixture, body, token, true));
+                int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                await().atMost(Duration.ofSeconds(10)).until(() -> jdbc.queryForObject("""
+                        SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND ? = ANY(pg_blocking_pids(pid)))
+                        """, Boolean.class, blocker));
+                sessions.deleteById(fixture.sessionId());
+                return attempt;
+            });
+            error(pending.get(5, TimeUnit.SECONDS), 401, "AUTHENTICATION_REQUIRED");
+        }
+        assertThat(jdbc.queryForObject("SELECT status FROM conversations WHERE id = ?", String.class, fixture.conversationId()))
+                .isEqualTo("ACTIVE");
+        error(post(peer, UUID.randomUUID(), audio), 403, "SERVICE_HOURS_CLOSED");
+        assertMidnightEnd(fixture, MIDNIGHT, 2);
+        assertThat(count(fixture)).isZero();
+        verifyNoInteractions(context, gateway);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void drainsTurnAcrossMidnightWithoutExtendingDeadlineOrRecovery(boolean duringDispatch) throws Exception {
+        var fixture = fixture(true);
+        var peer = linkedSession(fixture);
+        var clock = new AtomicReference<>(MIDNIGHT.minusSeconds(5));
+        doAnswer(_ -> clock.get()).when(conversations).currentTime();
+        if (duringDispatch) {
+            doAnswer(invocation -> {
+                clock.set(MIDNIGHT);
+                return invocation.callRealMethod();
+            }).when(gateway).request(any());
+        }
+        var key = UUID.randomUUID();
+        var first = post(fixture, key, audio);
+        if (duringDispatch) {
+            error(first, 403, "SERVICE_HOURS_CLOSED");
+            assertThat(first.body()).doesNotContain("statusUrl", turnId(fixture).toString());
+        }
+        else {
+            accepted(first, fixture, key);
+            clock.set(MIDNIGHT);
+            error(post(peer, UUID.randomUUID(), audio), 403, "SERVICE_HOURS_CLOSED");
+        }
+        var originalDeadline = MIDNIGHT.plusSeconds(15);
+        assertThat(deadline(fixture)).isEqualTo(originalDeadline);
+        assertThat(state(fixture)).isEqualTo("PROCESSING");
+        assertThat(jdbc.queryForObject("""
+                SELECT status = 'CLOSING' AND end_reason = 'MIDNIGHT' AND end_requested_at = scheduled_end_at
+                    AND ended_at IS NULL FROM conversations WHERE id = ?
+                """, Boolean.class, fixture.conversationId())).isTrue();
+        assertThat(jdbc.queryForObject("SELECT count(end_recovery_until) FROM conversation_session_links WHERE conversation_id = ?",
+                Integer.class, fixture.conversationId())).isZero();
+
+        clock.set(originalDeadline);
+        error(post(peer, key, audio), 403, "SERVICE_HOURS_CLOSED");
+        assertThat(turnError(fixture)).isEqualTo("AI_TIMEOUT");
+        assertThat(deadline(fixture)).isEqualTo(originalDeadline);
+        assertMidnightEnd(fixture, originalDeadline, 2);
+        clock.set(originalDeadline.plusSeconds(1));
+        error(post(fixture, key, audio), 409, "CONVERSATION_ENDED");
+        assertMidnightEnd(fixture, originalDeadline, 2);
+        verify(gateway).request(any());
     }
 
     @ParameterizedTest
@@ -2933,6 +3016,17 @@ class VoiceTurnPostTests {
 
     private String turnError(Fixture fixture) {
         return jdbc.queryForObject("SELECT error_code FROM conversation_turns WHERE conversation_id = ?", String.class, fixture.conversationId());
+    }
+
+    private void assertMidnightEnd(Fixture fixture, OffsetDateTime endedAt, int sessions) {
+        assertThat(jdbc.queryForObject("""
+                SELECT status = 'ENDED' AND end_reason = 'MIDNIGHT' AND end_requested_at = scheduled_end_at
+                    AND ended_at = ? AND summary_status = 'EMPTY' FROM conversations WHERE id = ?
+                """, Boolean.class, endedAt, fixture.conversationId())).isTrue();
+        assertThat(jdbc.queryForList("""
+                SELECT end_recovery_until FROM conversation_session_links WHERE conversation_id = ?
+                """, OffsetDateTime.class, fixture.conversationId())).hasSize(sessions)
+                .allSatisfy(deadline -> assertThat(deadline).isEqualTo(endedAt.plusSeconds(600)));
     }
 
     private OffsetDateTime deadline(Fixture fixture) {

@@ -600,6 +600,11 @@ class TurnAcceptanceTests {
                 .when(conversations).currentTime();
         assertCode("SERVICE_HOURS_CLOSED", () -> accept(fixture, UUID.randomUUID(), AUDIO));
         assertCount(0);
+        assertThat(jdbc.queryForObject("""
+                SELECT c.status = 'ENDED' AND c.end_reason = 'MIDNIGHT' AND c.end_requested_at = c.scheduled_end_at
+                    AND c.ended_at = c.scheduled_end_at AND l.end_recovery_until = c.ended_at + interval '600 seconds'
+                FROM conversations c JOIN conversation_session_links l ON l.conversation_id = c.id WHERE c.id = ?
+                """, Boolean.class, fixture.conversationId())).isTrue();
     }
 
     private TurnAcceptanceService.Acceptance accept(Fixture fixture, UUID key, byte[] audio) {

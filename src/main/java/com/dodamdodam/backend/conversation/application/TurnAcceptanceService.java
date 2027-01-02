@@ -25,10 +25,8 @@ import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 @EnableConfigurationProperties(TurnProcessingProperties.class)
@@ -41,12 +39,12 @@ public class TurnAcceptanceService {
     private final ConversationTurnRepository turns;
     private final ConversationClosureRepository closure;
     private final TurnProcessingProperties properties;
-    private final TransactionTemplate transaction;
+    private final ConversationAccessTransaction transaction;
 
     /** 공통 접근·DB 시각과 발화 저장소를 하나의 짧은 접수 트랜잭션에 연결한다. */
     public TurnAcceptanceService(SessionSecurityRepository security, AuthenticatedSessionService authentication,
             ChildService children, ConversationRepository conversations, ConversationTurnRepository turns,
-            ConversationClosureRepository closure, TurnProcessingProperties properties, PlatformTransactionManager transactions) {
+            ConversationClosureRepository closure, TurnProcessingProperties properties, ConversationAccessTransaction transaction) {
         this.security = security;
         this.authentication = authentication;
         this.children = children;
@@ -54,7 +52,7 @@ public class TurnAcceptanceService {
         this.turns = turns;
         this.closure = closure;
         this.properties = properties;
-        this.transaction = new TransactionTemplate(transactions);
+        this.transaction = transaction;
     }
 
     /** 검증된 서버 로그인 문맥과 원본 audio 바이트를 받으며 신규 실행 자격은 접수 커밋 이후에만 반환한다. */
@@ -83,7 +81,7 @@ public class TurnAcceptanceService {
         // 파일 처리·해시는 업무 잠금 전에 끝내며 메타데이터나 재인코딩 결과를 입력에 섞지 않는다.
         var hash = audioHash(Objects.requireNonNull(originalAudio, "원본 음성 바이트가 필요합니다."));
         if (validateNewAudio != null) {
-            var previous = Objects.requireNonNull(transaction.execute(_ -> {
+            var previous = Objects.requireNonNull(transaction.execute(session, sessionId, childId, _ -> {
                 var conversation = lockAcceptingConversation(session, sessionId, childId, conversationId);
                 return findExistingOrCheckNew(session, sessionId, conversation, clientRequestId, hash);
             }));
@@ -93,7 +91,7 @@ public class TurnAcceptanceService {
             }
             validateNewAudio.run();
         }
-        var decision = Objects.requireNonNull(transaction.execute(
+        var decision = Objects.requireNonNull(transaction.execute(session, sessionId, childId,
                 _ -> acceptInTransaction(session, sessionId, childId, conversationId, clientRequestId, hash)));
         // 커밋 성공 후에만 최초 실행자에게 외부 입력으로 만들 수 없는 결과 저장 문맥을 발급한다.
         var permit = decision.created()
@@ -189,12 +187,12 @@ public class TurnAcceptanceService {
     @Transactional(propagation = Propagation.NEVER)
     public TurnView verifyResponse(AuthenticatedSession session, String sessionId, UUID childId, UUID conversationId,
                                    UUID turnId) {
-        var response = Objects.requireNonNull(transaction.execute(_ ->
+        var response = Objects.requireNonNull(transaction.execute(session, sessionId, childId, _ ->
                 checkResponse(session, sessionId, childId, conversationId, turnId, false)));
         if (response.isPresent()) {
             return response.orElseThrow();
         }
-        return Objects.requireNonNull(transaction.execute(_ ->
+        return Objects.requireNonNull(transaction.execute(session, sessionId, childId, _ ->
                 checkResponse(session, sessionId, childId, conversationId, turnId, true))).orElseThrow();
     }
 
@@ -229,9 +227,13 @@ public class TurnAcceptanceService {
         if ("ENDED".equals(conversation.status())) {
             throw ConversationException.ended();
         }
+        if (!checkedAt.isBefore(conversation.scheduledEndAt())) {
+            var rejection = ConversationServiceHours.isOpen(checkedAt)
+                    ? ConversationException.closing() : ConversationException.serviceHoursClosed();
+            throw new ConversationAccessTransaction.MidnightReached(conversation.conversationId(), rejection);
+        }
         var window = ConversationServiceHours.requireOpen(checkedAt);
-        if (!"ACTIVE".equals(conversation.status()) || !window.serviceDate().equals(conversation.serviceDate())
-                || !checkedAt.isBefore(conversation.scheduledEndAt())) {
+        if (!"ACTIVE".equals(conversation.status()) || !window.serviceDate().equals(conversation.serviceDate())) {
             throw ConversationException.closing();
         }
     }

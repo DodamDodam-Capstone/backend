@@ -171,9 +171,10 @@ SCRUM-88은 기존 conversation_turns를 재사용하고 중복 CREATE migration
 
 | 호출·경계 | 반드시 유지할 동작 |
 | --- | --- |
-| `ConversationService.create(session, childId, request)` | HTTP 진입에서 외부 업무 Tx 없이 호출. 내부 TransactionTemplate으로 종료 정리·대화·현재 link를 처리하며 `StartOutcome(result, created)` 반환 |
+| `ConversationService.create(session, childId, request, sessionId)` | HTTP 진입에서 외부 업무 Tx 없이 호출. 잠금 대기 후 저장 세션을 다시 확인하고 종료 정리·대화·현재 link를 처리하며 `StartOutcome(result, created)` 반환 |
 | 생성 업무 Tx | ACTIVE/NOT_STARTED, 종료·요약 결과 필드 NULL로 생성. serviceDate는 시작 KST 날짜, scheduledEndAt은 다음 KST 자정. link 저장 실패·저장 중 자정 경과·저장 장애는 같은 Tx 전체 rollback |
 | 정상 시작 거부 | 종료 정리 뒤 시간외/상태 거부는 StartDecision으로 정리를 커밋한 다음 403/409를 전달. 예외 변환 때문에 정리를 되돌리지 않음 |
+| 시작 키 재전송과 발화의 자정 경합 | 기존 대화가 연결 잠금 대기나 발화 저장 중 예정 종료 시각에 도달하면 해당 요청의 쓰기와 잠금을 먼저 롤백한다. `ConversationAccessTransaction`이 별도 트랜잭션에서 권한을 다시 확인하고 공통 조정기의 `OBSERVE`를 커밋한 뒤 최초 거부를 전달한다. |
 | `verifyStartResponse(...)` | 생성 Tx 이후 응답 필터가 호출. 새 Tx로 반환 대상만 검사하고 필요한 정리 수행. 정상 종료 정리의 403/409는 정리 커밋 후 전달하며 생성 Tx는 보존 |
 | 종료 조정 Tx | 최초 경계·기한 만료·ENDED·요약 접수·복구기한은 함께 성공/rollback. 내부 조정은 caller Tx에 REQUIRED로 참여 |
 | DB 최종 안전장치 | insertActive의 ON CONFLICT는 미종료 부분 UNIQUE만 지정. 충돌 시 실제 현재 상태 확인. 무관한 UNIQUE/FK/CHECK·저장 장애를 일괄 409로 바꾸지 않음 |
@@ -1144,6 +1145,7 @@ AI 호출 중에는 DB 트랜잭션·잠금을 유지하지 않는다. 응답 �
 | 문맥 조회 | 단일 스냅샷의 일관성, 필드별 재사용 정책, 동시 갱신 및 AI 요청 중 DB 잠금 해제 |
 | 응답 계약 | 202 필수 필드·statusUrl 검증, 동일 키의 완료 결과 반환 |
 | 처리 기한 | 최초 기한 유지, 조건부 만료, 반복 만료의 멱등성 및 늦은 AI 결과에 의한 terminal 상태 변경 방지. 만료를 먼저 커밋하고 원래 발화의 전달 권한을 다시 확인한다. 응답이 거절돼도 `FAILED/AI_TIMEOUT`은 유지되며 이용 시간 안에는 다른 연결 세션이 새 키로 다음 발화를 접수할 수 있다. |
+| 자정 경계 | 발화 접수와 응답 재검사에서 자정을 관측한 미종료 대화는 최초 403을 유지한다. 처리 기한이 남으면 CLOSING, 남지 않으면 ENDED로 전환하고 적격 연결마다 실제 종료 시각부터 600초간 복구를 허용한다. 종료 후 발화 재전송은 409이며 복구 기한을 연장하지 않는다. |
 
 주요 테스트:
 
